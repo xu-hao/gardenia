@@ -99,11 +99,12 @@ or `howhard`, and never calls `agc` recursively from inside an already admitted 
    signal when host controls substitute or override a model.
 4. **Integer resource claims, local vs. overflow execution, and single landing barrier (`agcoord`)** —
    `agc` resource claims use exact integer bytes for `memory` and `tmpfs` (with `tmpfs`
-   paired with `tmpfs_inodes`, rendered as `tmpfs_inodes=262144` by `gardenia`). Jobs run
+   paired with `tmpfs_inodes`). These claims are `agcoord` settings; `gardenia` neither
+   defines nor renders them. Jobs run
    locally first under delegated `cgroup-v2` slices on managed Linux hosts and can spill
    onto configured remote overflow pools (`agc overflow-ssh`, `agc overflow-gcp-batch`,
    `agc overflow-gcp-run`) when `.agcoord/overflow.json` is present, while `--no-overflow`
-   pins repository gates to local execution when configured (the `gardenia` default).
+   pins repository gates to local execution when configured.
    `agc land <pr>` is the sole repository merge barrier for code, test, config, or
    packaging changes; a documentation-only pull request whose changed file list stays
    strictly within the repository's `AGENTS.md` exemption skips `agc` and merges directly
@@ -121,11 +122,11 @@ synchronizes, and audits the environment around that loop:
   installed and version-aligned.
 - **Repository (`gardenia repo`)** — `gardenia repo init` and `gardenia repo check`
   render and verify the delimited `<!-- gardenia:begin --> ... <!-- gardenia:end -->`
-  contract inside `AGENTS.md` (encoding the gate command, integer byte `agc` resource
-  claims, and documentation-only exemption from `gardenia.toml` or `[tool.gardenia]`),
-  stamp one sibling block per active plugin from its `AGENTS.snippet.md` (`agrein`, the
-  `routing` plugin, and `agcoord`), maintain `CLAUDE.md -> AGENTS.md`, and inspect
-  `<git-common-dir>/{howhard,agroute}/` read-only.
+  contract inside `AGENTS.md` (encoding the gate rule and documentation-only exemption
+  from `gardenia.toml` or `[tool.gardenia]`), stamp one sibling block per active plugin
+  from its `AGENTS.snippet.md` (`agrein`, the `routing` plugin, and `agcoord`), filling in
+  any [typed plugin parameters](reference.md#typed-plugin-parameters), maintain
+  `CLAUDE.md -> AGENTS.md`, and inspect `<git-common-dir>/{howhard,agroute}/` read-only.
 - **Workstation fleet (`gardenia repos` & `gardenia check`)** — `gardenia check` reports
   host and repository findings together with `"scope": "host"` or `"scope": "repo"`, while
   `gardenia repos` (`scan`, `list`, `check`, `upgrade`) audits all registered primary

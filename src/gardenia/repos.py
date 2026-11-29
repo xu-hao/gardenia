@@ -23,8 +23,8 @@ from gardenia.host import (
     verify_repo_tools,
 )
 from gardenia.models import (
+    AGCOORD_CONFIG_FILENAME,
     DEFAULT_TIMEOUT_SECONDS,
-    DEFAULT_TMPFS_INODES,
     MANAGED_BEGIN,
     REPOS_CHECK_FORMAT,
     REPOS_LIST_FORMAT,
@@ -53,6 +53,8 @@ REGISTRY_ALLOWED_KEYS = frozenset({"format", "repos"})
 SKIP_SCAN_DIR_NAMES = frozenset({"node_modules", "__pycache__"})
 UPGRADE_CMD_TIMEOUT_SECONDS = 300.0
 GATE_TIMEOUT_SECONDS = 7200.0
+# Used only for repositories without ``agcoord.toml`` so their gate is still admitted by ``agc``.
+AGC_FALLBACK_ARGS = ("--no-overflow", "--resource", "cpu=4", "--resource", "memory=4294967296")
 DOCS_EXEMPT_ROOT_FILES = frozenset({"README.md", "CHANGELOG.md", "AGENTS.md", "CLAUDE.md"})
 _PYPROJECT_EXTRA_KEYS: tuple[str, ...] = ("test", "docs", "dev")
 _PYPROJECT_GROUP_KEYS: tuple[str, ...] = ("dev", "test", "docs")
@@ -709,18 +711,21 @@ def check_repos(
         tracked = res["repo"]["tracked"]
         tools = tracked["config"]["values"]["tools"]
         builtin = [name for name in tracked["sibling_blocks"] if name not in tools]
+        params = tracked["config"]["values"]["params"]
         if tracked["config"]["valid"] and (tools or (builtin and not tracked["stealth"])):
             repo_root = Path(tracked["root"])
             try:
                 if inventory is None:
                     inventory = HostInventory(effective_env)
                 tool_findings = (
-                    verify_repo_tools(tools, inventory, repo_root=repo_root, stealth=tracked["stealth"])
+                    verify_repo_tools(
+                        tools, inventory, repo_root=repo_root, stealth=tracked["stealth"], params=params
+                    )
                     if tools
                     else []
                 )
                 tool_findings += verify_builtin_blocks(
-                    builtin, inventory, repo_root=repo_root, stealth=tracked["stealth"]
+                    builtin, inventory, repo_root=repo_root, stealth=tracked["stealth"], params=params
                 )
             except GardeniaError as exc:
                 # Built-in drift needs host state, but only declared tools require it.
@@ -790,8 +795,17 @@ def validate_packages(packages: Sequence[str] | None) -> list[str]:
     return validated
 
 
-def _is_docs_only_path(rel_path: str) -> bool:
+def is_docs_exempt_path(rel_path: str, *, changelog: bool = True, docs_exemption: bool = True) -> bool:
+    """Return True if one changed path is covered by the repository's documentation-only exemption.
+
+    ``changelog`` and ``docs_exemption`` are the resolved ``[params.gardenia]`` values.
+    """
+
+    if not docs_exemption:
+        return False
     normalized = rel_path.replace("\\", "/").lstrip("./")
+    if normalized == "CHANGELOG.md" and not changelog:
+        return False
     if normalized in DOCS_EXEMPT_ROOT_FILES:
         return True
     if normalized.startswith("docs/") and normalized.endswith(".md"):
@@ -801,23 +815,29 @@ def _is_docs_only_path(rel_path: str) -> bool:
     return False
 
 
-def qualifies_for_docs_exemption(changed_files: Sequence[str]) -> bool:
+def qualifies_for_docs_exemption(
+    changed_files: Sequence[str],
+    *,
+    changelog: bool = True,
+    docs_exemption: bool = True,
+) -> bool:
     """Return True if every changed path qualifies for the documentation-only exemption."""
 
-    return bool(changed_files) and all(_is_docs_only_path(path) for path in changed_files)
+    return bool(changed_files) and all(
+        is_docs_exempt_path(path, changelog=changelog, docs_exemption=docs_exemption) for path in changed_files
+    )
 
 
-def _build_agc_resource_args(profile: RepoProfile) -> list[str]:
-    args: list[str] = []
-    if profile.no_overflow:
-        args.append("--no-overflow")
-    args.extend(["--resource", f"cpu={profile.cpu}"])
-    args.extend(["--resource", f"memory={profile.memory_bytes()}"])
-    tmpfs = profile.tmpfs_bytes()
-    if tmpfs is not None:
-        args.extend(["--resource", f"tmpfs={tmpfs}"])
-        args.extend(["--resource", f"tmpfs_inodes={DEFAULT_TMPFS_INODES}"])
-    return args
+def _agc_worker_args(checkout: Path, gate: str) -> list[str]:
+    """Return what follows ``--label`` in ``agc run`` / ``agc land`` for one checkout.
+
+    With a repository ``agcoord.toml``, the gate and its resource claims belong to ``agc``,
+    so nothing is added. Without one, pass the profile gate with a minimal local claim.
+    """
+
+    if (checkout / AGCOORD_CONFIG_FILENAME).is_file():
+        return []
+    return [*AGC_FALLBACK_ARGS, "--", "bash", "-lc", gate]
 
 
 def _should_use_agc(profile: RepoProfile, *, cwd: Path, env: Mapping[str, str]) -> tuple[bool, str | None]:
@@ -1675,6 +1695,8 @@ def _execute_single_repo_upgrade(
                 upgrade_actions=upgrade_actions,
             )
         profile: RepoProfile = cfg["profile"]
+        gardenia_params = profile.gardenia_params()
+        docs_policy = {key: gardenia_params[key] for key in ("changelog", "docs_exemption")}
 
         # 3. Optional lockfile / dependency upgrades.
         gate_env = dict(env)
@@ -1745,7 +1767,7 @@ def _execute_single_repo_upgrade(
         if sync_policy and not upgrade_locks:
             if not changed_files:
                 skip_reason = "up_to_date"
-            elif profile.docs_exemption and qualifies_for_docs_exemption(changed_files):
+            elif qualifies_for_docs_exemption(changed_files, **docs_policy):
                 skip_reason = "docs_exemption"
 
         use_agc = False
@@ -1815,11 +1837,7 @@ def _execute_single_repo_upgrade(
                     "run",
                     "--label",
                     f"upgrade gate ({repo_name})",
-                    *_build_agc_resource_args(profile),
-                    "--",
-                    "bash",
-                    "-lc",
-                    profile.gate,
+                    *_agc_worker_args(wt_dir, profile.gate),
                 ]
             else:
                 bash_exe = shutil.which("bash", path=gate_env.get("PATH")) or shutil.which("bash") or "/bin/bash"
@@ -2037,7 +2055,7 @@ def _execute_single_repo_upgrade(
         pr_number = _extract_trailing_number(pr_url)
         pr_ref = str(pr_number) if pr_number is not None else (pr_url or branch_name)
 
-        is_docs_only = profile.docs_exemption and qualifies_for_docs_exemption(changed_files)
+        is_docs_only = qualifies_for_docs_exemption(changed_files, **docs_policy)
         if is_docs_only or not use_agc:
             land_method = "gh_pr_merge_docs_exemption" if is_docs_only else "gh_pr_merge"
             land_cmd = [gh_bin, "pr", "merge", pr_ref, "--merge", "--delete-branch"]
@@ -2055,11 +2073,7 @@ def _execute_single_repo_upgrade(
                 pr_ref,
                 "--label",
                 land_label,
-                *_build_agc_resource_args(profile),
-                "--",
-                "bash",
-                "-lc",
-                profile.gate,
+                *_agc_worker_args(wt_dir, profile.gate),
             ]
             land_res = run_cmd(land_cmd, cwd=wt_dir, timeout=gate_timeout, env=gate_env)
 

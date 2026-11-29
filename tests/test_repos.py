@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tomllib
 
+import pytest
+
 from conftest import (
     init_git_repo,
     make_isolated_env,
@@ -77,7 +79,8 @@ def _init_repo_with_bare_origin(
             gate,
             "--agcoord",
             agcoord,
-            *(["--docs-exemption"] if docs_exemption else ["--no-docs-exemption"]),
+            "--param",
+            f"gardenia.docs_exemption={'true' if docs_exemption else 'false'}",
             "--save-config",
             "--no-register",
             "--json",
@@ -101,33 +104,39 @@ def _init_repo_with_bare_origin(
     return repo, bare
 
 
-def _install_agc_shim(bin_dir: Path, log_path: Path) -> None:
-    """Install a fake agc shim supporting broker probe, agc run, and agc land."""
+def _install_agc_shim(bin_dir: Path, log_path: Path, *, reads_repo_config: bool = True) -> None:
+    """Install a fake agc shim supporting broker probe, agc run, and agc land.
+
+    With ``reads_repo_config``, a command-less submission runs ``[gate] command`` from the
+    checkout's ``agcoord.toml``. Otherwise every submission needs a command after ``--``.
+    """
 
     make_python_shim(
         bin_dir,
         "agc",
-        """
-        import json, os, subprocess, sys
+        f"""
+        import json, os, pathlib, shlex, subprocess, sys, tomllib
+        reads_repo_config = {reads_repo_config!r}
         argv = sys.argv[1:]
         if argv[:2] == ["--json", "list"]:
-            print(json.dumps({
+            print(json.dumps({{
                 "protocol": 5,
                 "broker_pid": 4242,
-                "capacities": {"cpu": 8, "jobs": 8, "memory": 17179869184},
-                "resource_bindings": {
-                    "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"},
-                    "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
-                },
+                "capacities": {{"cpu": 8, "jobs": 8, "memory": 17179869184}},
+                "resource_bindings": {{
+                    "cpu": {{"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"}},
+                    "memory": {{"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"}},
+                }},
                 "active": [],
                 "queued": [],
-            }))
+            }}))
             sys.exit(0)
         if argv and argv[0] in ("run", "land"):
-            if "--" not in argv:
-                print("missing -- separator", file=sys.stderr)
+            config = pathlib.Path("agcoord.toml")
+            if "--" not in argv and not (reads_repo_config and config.is_file()):
+                print(f"error: agc {{argv[0]}} needs a command after --", file=sys.stderr)
                 sys.exit(2)
-            sep = argv.index("--")
+            sep = argv.index("--") if "--" in argv else len(argv)
             pre_sep = argv[:sep]
             label_val = None
             if "--label" in pre_sep:
@@ -140,9 +149,11 @@ def _install_agc_shim(bin_dir: Path, log_path: Path) -> None:
                         label_val = arg.split("=", 1)[1]
                         break
             if label_val is None or not label_val.strip():
-                print(f"agc {argv[0]} requires a non-empty --label before --", file=sys.stderr)
+                print(f"agc {{argv[0]}} requires a non-empty --label before --", file=sys.stderr)
                 sys.exit(2)
             cmd = argv[sep + 1 :]
+            if not cmd:
+                cmd = shlex.split(tomllib.loads(config.read_text(encoding="utf-8"))["gate"]["command"])
             proc = subprocess.run(cmd, env=os.environ)
             sys.exit(proc.returncode)
         sys.exit(0)
@@ -1315,57 +1326,81 @@ def test_repos_upgrade_gate_timeout_cli_forwarding_and_validation(tmp_path: Path
     assert list(wt_root.iterdir()) == []
 
 
-def test_repos_upgrade_agc_includes_tmpfs_inodes_when_tmpfs_gb_set(tmp_path: Path) -> None:
+def _agc_submissions(log_path: Path, verb: str) -> list[list[str]]:
+    return [c["argv"][1:] for c in _read_jsonl(log_path) if len(c["argv"]) > 1 and c["argv"][1] == verb]
+
+
+@pytest.mark.parametrize("has_agcoord_toml", [True, False])
+def test_repos_upgrade_leaves_gate_and_resources_to_agcoord_toml_when_present(
+    tmp_path: Path, has_agcoord_toml: bool
+) -> None:
+    env, _, bin_dir = make_isolated_env(tmp_path)
+    _ensure_bash_in_bin(bin_dir)
+
+    agc_log = tmp_path / "agc.jsonl"
+    _install_agc_shim(bin_dir, agc_log)
+    _install_gh_shim(bin_dir, tmp_path / "gh-state.json", tmp_path / "gh.jsonl")
+
+    profile_marker = tmp_path / "profile-gate.log"
+    config_marker = tmp_path / "config-gate.log"
+    extra_files = None
+    if has_agcoord_toml:
+        write_executable(tmp_path / "config-gate", f"#!{sys.executable}\nopen({str(config_marker)!r}, 'a').write('ran\\n')\n")
+        extra_files = {"agcoord.toml": f'[gate]\ncommand = "{tmp_path / "config-gate"}"\n'}
+    repo, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "gated",
+        env,
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{profile_marker}'\n",
+        agcoord="required",
+        docs_exemption=False,
+        extra_files=extra_files,
+        stale_agents=True,
+    )
+
+    entry = _run_upgrade(tmp_path, env, [repo], "--land")["gated"]
+    assert entry["status"] == "landed"
+    assert entry["land_method"] == "agc_land"
+
+    pr_num = str(entry["pr_number"])
+    worker = [] if has_agcoord_toml else [
+        "--no-overflow", "--resource", "cpu=4", "--resource", "memory=4294967296",
+        "--", "bash", "-lc", "bash scripts/check",
+    ]
+    assert _agc_submissions(agc_log, "run") == [["run", "--label", "upgrade gate (gated)", *worker]]
+    assert _agc_submissions(agc_log, "land") == [
+        ["land", pr_num, "--label", f"land #{pr_num} upgrade sweep (gated)", *worker]
+    ]
+    ran, idle = (config_marker, profile_marker) if has_agcoord_toml else (profile_marker, config_marker)
+    assert ran.read_text(encoding="utf-8") == "ran\nran\n"
+    assert not idle.exists()
+    _assert_no_upgrade_leftovers(tmp_path, env, [repo])
+
+
+def test_repos_upgrade_fails_closed_when_agc_cannot_read_agcoord_toml(tmp_path: Path) -> None:
     env, _, bin_dir = make_isolated_env(tmp_path)
     _ensure_bash_in_bin(bin_dir)
 
     agc_log = tmp_path / "agc.jsonl"
     gh_log = tmp_path / "gh.jsonl"
-    gh_state = tmp_path / "gh-state.json"
-    _install_agc_shim(bin_dir, agc_log)
-    _install_gh_shim(bin_dir, gh_state, gh_log)
-
-    repo, _ = _init_repo_with_bare_origin(
+    _install_agc_shim(bin_dir, agc_log, reads_repo_config=False)
+    _install_gh_shim(bin_dir, tmp_path / "gh-state.json", gh_log)
+    repo, bare = _init_repo_with_bare_origin(
         tmp_path,
-        "tmpfs-repo",
+        "needs-newer-agc",
         env,
         agcoord="required",
         docs_exemption=False,
+        extra_files={"agcoord.toml": '[gate]\ncommand = "bash scripts/check"\n'},
         stale_agents=True,
     )
-    run_cli(
-        ["repo", "init", "--repo", str(repo), "--agcoord", "required", "--tmpfs-gb", "2", "--save-config", "--no-register"],
-        cwd=tmp_path,
-        env=env,
-    )
-    (repo / "AGENTS.md").write_text(f"# tmpfs-repo\n\n{MANAGED_BEGIN}\nstale\n{MANAGED_END}\n", encoding="utf-8")
-    _git(repo, env, "add", "-A")
-    _git(repo, env, "commit", "-m", "Configure tmpfs_gb=2 with stale AGENTS.md")
-    _git(repo, env, "push", "origin", "main")
 
-    wt_root = tmp_path / "wt-root"
-    proc = run_cli(
-        ["repos", "upgrade", "--repo", str(repo), "--land", "--worktree-root", str(wt_root), "--json"],
-        cwd=tmp_path,
-        env=env,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    entry = json.loads(proc.stdout)["repos"][0]
-    assert entry["status"] == "landed"
-    assert entry["land_method"] == "agc_land"
-
-    agc_calls = _read_jsonl(agc_log)
-    run_calls = [c["argv"] for c in agc_calls if len(c["argv"]) > 1 and c["argv"][1] == "run"]
-    land_calls = [c["argv"] for c in agc_calls if len(c["argv"]) > 1 and c["argv"][1] == "land"]
-    assert len(run_calls) == 1
-    assert len(land_calls) == 1
-    assert run_calls[0][1:4] == ["run", "--label", "upgrade gate (tmpfs-repo)"]
-    pr_num = entry["pr_number"]
-    assert land_calls[0][1:5] == ["land", str(pr_num), "--label", f"land #{pr_num} upgrade sweep (tmpfs-repo)"]
-    for argv in (run_calls[0], land_calls[0]):
-        assert "tmpfs=2147483648" in argv
-        assert "tmpfs_inodes=262144" in argv
-    assert list(wt_root.iterdir()) == []
+    entry = _run_upgrade(tmp_path, env, [repo], "--land", expect_exit=1)["needs-newer-agc"]
+    assert entry["status"] == "gate_failed"
+    assert "needs a command after --" in entry["log_excerpt"]
+    assert _read_jsonl(gh_log) == []
+    assert _git(bare, env, "branch", "--list", "gardenia-upgrade-*") == ""
+    _assert_no_upgrade_leftovers(tmp_path, env, [repo])
 
 
 def _install_venv_uv_shim(bin_dir: Path, log_path: Path, *, install_debris: bool = False) -> None:

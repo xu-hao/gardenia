@@ -20,7 +20,17 @@ assert sdist.is_file(), f"Missing sdist: {sdist}"
 
 with zipfile.ZipFile(wheel) as archive:
     names = archive.namelist()
-    for mod in ("__init__.py", "__main__.py", "cli.py", "host.py", "models.py", "repo.py", "repos.py", "snippets.py"):
+    for mod in (
+        "__init__.py",
+        "__main__.py",
+        "cli.py",
+        "host.py",
+        "models.py",
+        "params.py",
+        "repo.py",
+        "repos.py",
+        "snippets.py",
+    ):
         assert f"gardenia/{mod}" in names, f"Missing module in wheel: {mod}"
     assert not any(name.startswith("tests/") for name in names), "tests/ must not be inside wheel"
     assert not any(name.startswith("scripts/") for name in names), "scripts/ must not be inside wheel"
@@ -86,14 +96,17 @@ with tempfile.TemporaryDirectory(prefix="gardenia-wheel-") as tmpdir:
     ).strip()
     assert cli_version == f"gardenia {expected}"
 
+    # An empty HOME and PATH keep the render from inspecting this machine's agent clients.
+    (root / "home").mkdir()
     rendered = subprocess.check_output(
-        [str(gardenia_bin), "repo", "render", "--gate", "pytest -q", "--cpu", "2", "--memory-gb", "2"],
+        [str(gardenia_bin), "repo", "render", "--gate", "pytest -q", "--param", "gardenia.changelog=false"],
         cwd=root,
-        env=env,
+        env={"HOME": str(root / "home"), "PATH": str(root / "home")},
         text=True,
     )
     assert "<!-- gardenia:begin -->" in rendered
     assert "<!-- gardenia:end -->" in rendered
-    assert "--resource cpu=2 --resource memory=2147483648 -- pytest -q" in rendered
+    assert "elsewhere, run `pytest -q` and merge via the forge" in rendered
+    assert "CHANGELOG.md" not in rendered
 
 print(f"Verified gardenia {expected} sdist and clean installed wheel")

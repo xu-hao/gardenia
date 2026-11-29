@@ -4,11 +4,41 @@ All notable changes to `gardenia` are documented in this file.
 
 ## Unreleased
 
+- **Breaking profile change:** removed the `cpu`, `memory_gb`, `tmpfs_gb`, `no_overflow`,
+  and `docs_exemption` profile keys and the `--cpu`, `--memory-gb`, `--tmpfs-gb`,
+  `--no-overflow` / `--allow-overflow`, and `--docs-exemption` / `--no-docs-exemption`
+  flags (including the `--docs-only-exemption` aliases). A profile that still sets a removed
+  key is rejected with exit code `2`. To migrate, delete the resource keys (gate and resource
+  settings belong to `agcoord`), delete `docs_exemption = true`, and move
+  `docs_exemption = false` into a `[params.gardenia]` table (`#40`).
+- **Breaking template change:** the `gardenia` block no longer embeds `agc --resource`
+  claims. `agcoord = "auto"` and `agcoord = "required"` now render a one-line gate rule;
+  the `required` rule does not name the profile's `gate` command. Run `gardenia repo init`
+  or `gardenia repos upgrade` to refresh existing repositories (`#40`).
+- Added generic typed plugin parameters. A plugin may ship `gardenia.plugin.toml` with
+  `[params.<key>]` schemas (`bool`, `int`, `float`, `str`, `list[str]`, with `required`,
+  `default`, and `choices`); repositories set `[params.<plugin>]` tables or pass the
+  repeatable `--param <plugin>.<key>=<value>` flag to `repo init` / `repo render`. Invalid
+  params exit `2` there and are `repo` errors in `repo check`. `{{<key>}}` placeholders in
+  that plugin's `AGENTS.snippet.md` are substituted. `gardenia` itself declares
+  `[params.gardenia] changelog` and `docs_exemption` (both default `true`) (`#40`).
+- `repo check` and `repo render` now read plugin manifests from the host to validate
+  params, which includes running `claude plugin list --json` and `agy plugin list --json`
+  when those clients are on `PATH`. A missing plugin or broken host configuration still
+  never fails them (`#40`).
+- `gardenia repo check` validates the TOML syntax of `<repo>/agcoord.toml` when present,
+  without inspecting its keys (`#40`).
+- `gardenia repos upgrade` runs `agc run` / `agc land` with only `--label` when the
+  repository has `agcoord.toml`, leaving the gate and resources to `agc`. This needs an
+  `agc` release that reads that file and supplies the command for both; `agc` 0.10.6
+  refuses such a submission, so the sweep fails without publishing. Repositories without
+  the file get `--no-overflow --resource cpu=4 --resource memory=4294967296` and the profile
+  gate (`#40`).
 - **Breaking template change:** the `<!-- gardenia:begin --> ... <!-- gardenia:end -->`
-  block is now compact. For the default profile it drops from 59 to 17 lines and keeps
+  block is now compact. For the default profile it drops from 59 to 15 lines and keeps
   only repository policy and profile parameters: issue-first tracking, `/var/tmp`
   worktrees with a read-only primary checkout, complete check logs, behavioral testing,
-  the documentation-only exemption, the gate command with integer byte `agc` claims,
+  the documentation-only exemption, the gate rule,
   hermetic tests, no references to private projects or other repositories' issues, and
   per-operation approval for PyPI and live changes. Step-by-step `agr`, `howhard`, and
   `agc` CLI details now come only from each tool's installed skill. Run
@@ -22,7 +52,7 @@ All notable changes to `gardenia` are documented in this file.
   blocks are inserted right after the `gardenia` block instead of at the end of the file,
   and `repo init` removes the block of a built-in plugin the profile no longer activates
   (`#35`).
-- `gardenia repo check` still reads repository files only. It warns when an active
+- `gardenia repo check` judges blocks from repository files alone. It warns when an active
   built-in block is missing or a deactivated one remains, while `gardenia check` and
   `gardenia repos check` also flag built-in blocks that drift from the snippet this host
   would stamp. `gardenia repo render --json` and `gardenia repo init --json` list the
@@ -68,8 +98,6 @@ Then opt a repository in through `gardenia.toml` and run `gardenia repo init`:
 
 ```toml
 gate = "bash scripts/check"
-cpu = 2
-memory_gb = 4
 tools = ["hotgate"]
 ```
 
