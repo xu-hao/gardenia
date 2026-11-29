@@ -1,4 +1,4 @@
-"""Built-in fallback copies of each built-in plugin's root ``AGENTS.snippet.md``.
+"""Built-in fallback copies of each built-in plugin's root ``AGENTS.snippet.md`` and manifest.
 
 ``gardenia repo init`` and ``gardenia repos upgrade`` prefer the snippet shipped by an installed
 plugin. These verbatim copies are stamped only when no installed client cache (or local
@@ -61,3 +61,14 @@ BUILTIN_SNIPPETS: Mapping[str, str] = MappingProxyType(
         "agcoord": _AGCOORD,
     }
 )
+
+# Parameters of the managed ``gardenia`` block itself.
+_GARDENIA_MANIFEST = """\
+[params]
+changelog = { type = "bool", default = true }
+docs_exemption = { type = "bool", default = true }
+"""
+
+# Built-in fallback ``gardenia.plugin.toml`` copies. A built-in plugin without an entry here
+# declares no parameters unless an installed copy ships its own manifest.
+BUILTIN_PLUGIN_MANIFESTS: Mapping[str, str] = MappingProxyType({"gardenia": _GARDENIA_MANIFEST})

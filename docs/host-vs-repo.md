@@ -22,8 +22,8 @@ modules:
 | User-scoped Claude Code plugins | **Per-Host** | `~/.claude/plugins/` (`--scope user`) | `gardenia host setup --clients claude` / `host check` | All Claude Code sessions |
 | User-scoped Antigravity plugins | **Per-Host** | `~/.gemini/config/plugins/` | `gardenia host setup --clients agy` / `host check` | All Antigravity sessions |
 | Subscription plans, quota cutoffs & credit reserves | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` | `gardenia host setup --reserve-*` / `host check` | All repos for OS user |
-| User-configured tools & plugins | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` (or `GARDENIA_HOST_CONFIG`) | Read by `gardenia host`, `gardenia check`, `gardenia repos check`, and, for repos declaring `tools`, `repo init` / `repos upgrade` | All repos for OS user |
-| Installed plugin `AGENTS.snippet.md` files | **Per-Host** | Each client's installed plugin root, or a local-directory plugin source (built-in plugins fall back to a copy inside `gardenia`) | Read by `repo init`, `repos upgrade`, `gardenia check`, and `repos check`; never by `repo check` / `repo render` | All repos using the plugin or tool |
+| User-configured tools & plugins | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` (or `GARDENIA_HOST_CONFIG`) | Read by `gardenia host`, `gardenia check`, `repo init` / `render` / `check`, and `gardenia repos check` / `upgrade` | All repos for OS user |
+| Installed plugin `AGENTS.snippet.md` and optional `gardenia.plugin.toml` files | **Per-Host** | Each client's installed plugin root, or a local-directory plugin source (built-in plugins fall back to copies inside `gardenia`) | Read by `repo init`, `repos upgrade`, `gardenia check`, and `repos check`; read by `repo check` / `repo render` to validate `[params]`, where host problems are never fatal | All repos using the plugin or tool |
 | Managed repository registry | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (or `GARDENIA_REPOS_CONFIG`) | `gardenia repos` (`list`, `add`, `remove`, `scan`, `prune`) and primary `repo init` | All fleet sweeps for OS user |
 | Upgrade sweep failure logs | **Per-Host** | `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs/` (or `GARDENIA_LOG_DIR`) | `gardenia repos upgrade` | Local diagnostics only |
 | Contributor guardrails (managed block + project rules) | **Per-Repo Tracked** | `<repo>/AGENTS.md` | `gardenia repo init` / `repo render` / `repo check` | All contributors via Git |
@@ -33,6 +33,8 @@ modules:
 | Stealth repository profile (`repo init --stealth`) | **Per-Repo Local `.git/`** | `<git-common-dir>/gardenia/gardenia.toml` | `gardenia repo init` / `repo check` | Primary checkout + all linked worktrees of one clone |
 | Optional project `howhard` policy/inventories | **Per-Repo Tracked** | `<repo>/howhard.toml` | Validated by `gardenia repo check` | All contributors via Git |
 | Optional project `agroute` overrides | **Per-Repo Tracked** | `<repo>/agroute.toml` | Validated by `gardenia repo check` | All contributors via Git |
+| Optional gate command & resource claims | **Per-Repo Tracked** | `<repo>/agcoord.toml` | Owned by `agc`; `gardenia repo check` validates TOML syntax only, and `repos upgrade` [leaves the gate to `agc`](reference.md#how-repos-upgrade-invokes-agc) when it exists | All contributors via Git |
+| Per-plugin repository arguments | **Per-Repo Tracked** | `[params.<plugin>]` in the gardenia repository profile | Validated by `gardenia repo init` / `render` / `check` against each plugin's schema | All contributors via Git |
 | `howhard` learned store, payloads, & semantic memory | **Per-Repo Local `.git/`** | `<git-common-dir>/howhard/` (`store.json`, `payloads.sqlite3`, `memory.sqlite3`) | Inspected read-only by `gardenia repo check` | Primary checkout + all linked worktrees of one clone |
 | `agroute` route history, usage, & resolved prices | **Per-Repo Local `.git/`** | `<git-common-dir>/agroute/` (`routes.sqlite3`, `prices.json`, `usage.json`) | Inspected read-only by `gardenia repo check` (`agr prices pending --json`) | Primary checkout + all linked worktrees of one clone |
 
@@ -89,15 +91,34 @@ The file holds the block body only. It may optionally be wrapped in its own
 Claude Code and Codex install a plugin as `<name>@<name>`, so the marketplace name in the
 plugin repository must equal the plugin `name`.
 
+To let each repository pass arguments, the plugin can also declare typed parameters in
+`gardenia.plugin.toml` next to the snippet, and use them as `{{<key>}}` placeholders:
+
+```toml
+# gardenia.plugin.toml
+[params.profile]
+type = "str"
+default = "standard"
+choices = ["standard", "strict"]
+```
+
+```markdown
+- Run `hotgate verify --profile {{profile}}` before asking to land a change.
+```
+
+`gardenia` only checks types and substitutes values; what `profile` means stays inside
+`hotgate`. See [Typed plugin parameters](reference.md#typed-plugin-parameters).
+
 ### 3. Opt a repository in
 
 `gardenia.toml` (or `[tool.gardenia]`):
 
 ```toml
 gate = "bash scripts/check"
-cpu = 2
-memory_gb = 4
 tools = ["hotgate"]
+
+[params.hotgate]
+profile = "strict"
 ```
 
 `gardenia repo init` and `gardenia repos upgrade` then write or refresh this sibling block,
@@ -105,7 +126,7 @@ leaving all other content in `AGENTS.md` alone:
 
 ```markdown
 <!-- hotgate:begin -->
-- Run `hotgate verify` before asking to land a change.
+- Run `hotgate verify --profile strict` before asking to land a change.
 <!-- hotgate:end -->
 ```
 
@@ -120,13 +141,15 @@ one), and are removed by `repo init` when a profile change deactivates them. See
 
 ### What each check reads
 
-| Command | `gardenia` managed block | Sibling blocks | Host installation |
-| --- | --- | --- | --- |
-| `gardenia repo check` | Exact match against the profile | Present, well formed, non-overlapping | Never read |
-| `gardenia check`, `gardenia repos check` | Same | Same, plus content compared with the snippet `repo init` would stamp on this host | Verified for the declared tools |
+| Command | `gardenia` managed block | Sibling blocks | `[params]` | Host installation |
+| --- | --- | --- | --- | --- |
+| `gardenia repo check` | Exact match against the profile | Present, well formed, non-overlapping | Validated against the schemas this host can read | Read only for those schemas, never verified |
+| `gardenia check`, `gardenia repos check` | Same | Same, plus content compared with the snippet `repo init` would stamp on this host | Same | Verified for the declared tools |
 
-`repo render` and `repo check` never read the host `config.toml` or any plugin directory, so
-CI and machines without a private plugin still pass `repo check`.
+`repo render` and `repo check` read the host `config.toml` and plugin directories only to
+find parameter schemas. A missing plugin or broken host configuration never fails them, and
+params that cannot be validated are reported as information, so CI and machines without a
+private plugin still pass `repo check`.
 
 ### External or shared repositories: stealth profiles
 

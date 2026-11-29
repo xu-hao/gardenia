@@ -9,7 +9,7 @@
 | ---: | --- |
 | `0` | Success; checks found no errors (and no warnings when `--strict` is set). |
 | `1` | Check found one or more errors (or warnings under `--strict`), or a host setup command failed. |
-| `2` | Invalid CLI usage, invalid configuration, or safety precondition refusal (for example: invalid host `config.toml`, `--stealth` over a tracked profile, non-Git directory, linked worktree without `--allow-worktree`, `--broker user` against an active `cgroup-v2` enforced broker without `--force-broker`, broker mutation when the `agc --json list --limit 1` probe timed out without `--broker skip` or `--force-broker`, or overwriting an existing `~/.config/agroute/config.toml` without `--overwrite-config`). |
+| `2` | Invalid CLI usage, invalid configuration, or safety precondition refusal (for example: invalid host `config.toml`, `--stealth` over a tracked profile, non-Git directory, linked worktree without `--allow-worktree`, invalid [plugin params](#typed-plugin-parameters), `--broker user` against an active `cgroup-v2` enforced broker without `--force-broker`, broker mutation when the `agc --json list --limit 1` probe timed out without `--broker skip` or `--force-broker`, or overwriting an existing `~/.config/agroute/config.toml` without `--overwrite-config`). |
 
 ## Global options
 
@@ -87,6 +87,101 @@ directory is read from that directory. When neither exists, a built-in plugin (`
 inside `gardenia`, so an offline host stamps the same block every time. A snippet file
 that exists but is invalid is reported instead of replaced by the fallback.
 
+### Typed plugin parameters
+
+A plugin can accept per-repository arguments without `gardenia` knowing what they mean. It
+declares them in an optional `<plugin_root>/gardenia.plugin.toml`, and each repository sets
+values in `[params.<plugin>]`.
+
+```toml
+# <plugin_root>/gardenia.plugin.toml
+[params.command]
+type = "str"
+required = true
+
+[params.level]
+type = "int"
+default = 1
+choices = [1, 2, 3]
+
+[params.paths]
+type = "list[str]"
+default = ["src"]
+```
+
+| Schema key | Required | Description |
+| --- | --- | --- |
+| `type` | yes | `"bool"`, `"int"`, `"float"`, `"str"`, or `"list[str]"`. |
+| `required` | no | Boolean, default `false`. |
+| `default` | no | A value of `type`. Not allowed when `required = true`. |
+| `choices` | no | Non-empty list of allowed values; `"str"` and `"int"` only. A `default` must be one of them. |
+
+Parameter names use letters, digits, `_`, and `-`, and start with a letter or digit. The
+manifest accepts no other top-level keys. A plugin with no manifest, or with one that
+declares nothing, accepts no parameters.
+
+**Where the schema comes from.** It is read from the same plugin root as the
+[snippet](#agentssnippetmd-resolution), so a newer installed copy without a manifest declares
+no parameters. When no root ships a snippet, the most preferred root that ships a manifest
+supplies the schema. A built-in plugin with neither uses the manifest shipped inside
+`gardenia`; none of `agrein`, `agroute`, `howhard`, or `agcoord` declares parameters there.
+An invalid installed manifest is handled like an invalid snippet: `repo init` leaves the
+block unchanged, warns, and lists the plugin in `unresolved_tools`, while `gardenia check`
+and `repos check` report a `host` error for its block.
+
+**Setting values.** Use `[params.<plugin>]` in `gardenia.toml`, `[tool.gardenia.params.<plugin>]`
+in `pyproject.toml`, or the same table in a stealth profile. Quote a plugin name that
+contains a dot (`[params."acme.gate"]`). The repeatable
+`--param <plugin>.<key>=<value>` flag on `repo init` and `repo render` merges over the
+profile one key at a time; a repeated key takes its last value. The key is everything
+after the last `.` before the first `=`. A `str` parameter takes the value verbatim. Every
+other type needs a TOML literal (JSON arrays of strings qualify):
+
+```sh
+gardenia repo init --tool hotgate --save-config \
+  --param "hotgate.command=make check" \
+  --param hotgate.level=2 \
+  --param 'hotgate.paths=["src", "tests"]' \
+  --param gardenia.changelog=false
+```
+
+Only explicit values are saved; defaults stay in the schema. As with other profile flags,
+add `--save-config` (or use a stealth profile) to persist them.
+
+**Validation.** `params` are accepted for `gardenia`, active built-in plugins, and declared
+`tools`. `repo init` and `repo render` exit `2`, writing nothing, on any other plugin name
+(including an inactive built-in), an unknown parameter, a missing required parameter, a
+wrong type (a boolean is not an `int` or `float`; an integer is a valid `float`; `nan` and
+`inf` are rejected), or a value outside `choices`. `repo check` reports the same problems
+as `"scope": "repo"` errors with component `params:<plugin>`. Errors that need no schema
+from the host, such as an invalid `[params.gardenia]` value or an unsupported value type,
+make the whole profile invalid (component `gardenia-config`).
+
+When this host cannot determine a plugin's schema (a custom plugin that is not configured
+or installed, an invalid installed manifest, or an unreadable host `config.toml`), its
+params are not validated: `repo check` adds an `info` finding that never fails the check,
+and `repo init` / `repo render` add a warning. `--param` then keeps a value that parses as
+a supported TOML literal typed, and treats anything else as a string. CI without a private
+plugin therefore still passes.
+
+**Substitution.** When a plugin declares parameters, stamping its `AGENTS.snippet.md`
+replaces each exact `{{<key>}}` placeholder for a declared key with the explicit value or
+default. Booleans render as `true` / `false`, lists are joined with `, `, and a declared
+key with neither value nor default renders as empty text. Substitution is a single pass.
+Undeclared names, spaced forms such as `{{ key }}`, and every placeholder in a plugin that
+declares no parameters stay verbatim. A result that is empty or contains a block marker is
+rejected as a `params:<plugin>` error. `gardenia check` and `repos check` compare committed
+blocks against the substituted text.
+
+#### Built-in `[params.gardenia]`
+
+These shape the managed `gardenia` block:
+
+| Parameter | Type | Default | Effect when `false` |
+| --- | --- | --- | --- |
+| `changelog` | `bool` | `true` | The block asks for canonical docs without a `CHANGELOG.md` entry, and `CHANGELOG.md` is no longer a documentation-exempt path. |
+| `docs_exemption` | `bool` | `true` | The block omits the documentation-only exemption, and `repos upgrade` treats no change as exempt. |
+
 ### Managed `AGENTS.md` blocks
 
 `gardenia` owns one `<!-- gardenia:begin --> ... <!-- gardenia:end -->` block plus one
@@ -94,7 +189,7 @@ sibling `<!-- <name>:begin --> ... <!-- <name>:end -->` block per active plugin 
 
 | Block | Present when | Content |
 | --- | --- | --- |
-| `gardenia` | always (outside stealth mode) | Rendered from the repository profile alone: issue and `/var/tmp` worktree rules, behavioral testing, the documentation-only exemption (`docs_exemption`), the gate command with integer byte `agc` claims (`gate`, `cpu`, `memory_gb`, `tmpfs_gb`, `no_overflow`, `agcoord`), hermetic tests, and approval rules. |
+| `gardenia` | always (outside stealth mode) | Rendered from the repository profile alone: issue and `/var/tmp` worktree rules, behavioral testing and `CHANGELOG.md` entries (`[params.gardenia] changelog`), the documentation-only exemption (`[params.gardenia] docs_exemption`), the gate rule (`gate`, `agcoord`), hermetic tests, and approval rules. |
 | `agrein` | always | The plugin's `AGENTS.snippet.md`. |
 | `agroute` | `routing = "agroute"` | The plugin's `AGENTS.snippet.md`. |
 | `howhard` | `routing = "howhard"` | The plugin's `AGENTS.snippet.md`. |
@@ -103,14 +198,25 @@ sibling `<!-- <name>:begin --> ... <!-- <name>:end -->` block per active plugin 
 
 Listing a built-in name in `tools` keeps its block regardless of `routing` or `agcoord`
 (for example `tools = ["howhard"]` alongside `routing = "agroute"`). Tool usage, CLI flags,
-and step-by-step procedures stay in each plugin's installed skills; the `gardenia` block
-only names the repository's concrete parameters. For the default profile, its gate rule
-renders as:
+and step-by-step procedures stay in each plugin's installed skills. Gate resource claims
+are `agc` settings, so the block never lists them; keep them in the repository's
+`agcoord.toml`. The gate rule renders according to `agcoord`; for the default profile
+(`auto`) it is:
 
 ```markdown
-- Gate through `agc run` / `agc land <pr>` where `agc` is available, passing
-  `--no-overflow --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`; elsewhere,
-  run `bash scripts/check` and merge via the forge after it passes.
+- Gate through `agc run` / `agc land <pr>` where `agc` is available; elsewhere, run `bash scripts/check` and merge via the forge after it passes.
+```
+
+With `agcoord = "required"`:
+
+```markdown
+- Gate and land only through `agc run` / `agc land <pr>`.
+```
+
+With `agcoord = "none"`:
+
+```markdown
+- Run `bash scripts/check` before every merge, and merge via the forge only after it passes.
 ```
 
 ## `gardenia host check`
@@ -217,7 +323,10 @@ alone, with component `agents-md:<name>`:
 - A leftover block for a built-in plugin that the profile no longer activates is a
   `warning`.
 
-Block content is not compared, and no host configuration or plugin directory is read.
+Block content is not compared. To validate [`[params]`](#typed-plugin-parameters), `repo
+check` reads plugin manifests the same way `repo init` does: it reads the host
+`config.toml` and plugin directories, and runs `claude plugin list --json` and
+`agy plugin list --json` when those clients are on `PATH`. Host problems never fail it.
 
 Under a [stealth profile](host-vs-repo.md#external-or-shared-repositories-stealth-profiles),
 `config.source` is `stealth`, `agents_md.in_sync` is `null`, and tracked blocks and the
@@ -229,7 +338,9 @@ Reports:
 - `repo.tracked`: `stealth`, `sibling_blocks` (`present` and `malformed` per expected block), `root`, `is_linked_worktree`, `config` (`gardenia.toml`, `[tool.gardenia]`,
   or `defaults`), `agents_md` (presence, managed block markers, drift vs. rendered block,
   referenced layers), `claude_md` (`symlink_to_agents`, `symlink_other`, `regular_file`,
-  `missing`), and optional `howhard.toml` / `agroute.toml` TOML validity.
+  `missing`), and optional `howhard.toml` / `agroute.toml` / `agcoord.toml` TOML validity
+  (`howhard_toml`, `agroute_toml`, `agcoord_toml`). Only TOML syntax is checked;
+  `gardenia` never inspects the keys of `agcoord.toml`.
 - `repo.local_state`: `git_dir`, `git_common_dir`, `howhard_store` (`store.json`,
   `payloads.sqlite3`, and non-destructive counts of legacy loose `requests/*.json` /
   `decisions/*.json`), and `agroute_store` (directory presence and non-mutating
@@ -248,15 +359,11 @@ Shared profile options:
 | --- | --- | --- |
 | `--repo PATH` | current Git top-level | Target Git repository (`repo render` also works outside a Git repo using defaults when `--repo` is omitted). |
 | `--gate CMD` | `bash scripts/check` | Full validation command for checks and landing. |
-| `--cpu INT` | `4` | CPU claim for `agc run` / `agc land`. |
-| `--memory-gb FLOAT` | `4.0` | Memory claim in GiB (rendered as exact integer bytes for `agc --resource memory=<bytes>`). |
-| `--tmpfs-gb FLOAT` | unset | Optional tmpfs claim in GiB (rendered as exact integer bytes alongside `--resource tmpfs_inodes=262144` when set). |
-| `--no-overflow` / `--allow-overflow` | `--no-overflow` | Include or omit `--no-overflow` in `agc` commands. |
 | `--routing MODE` | `agroute` | `agroute` (stamp the `agroute` block), `howhard` (stamp the `howhard` block), or `none` (neither). |
 | `--agcoord MODE` | `auto` | `auto` (gate through `agc` where available, directly elsewhere), `required` (always through `agc`), or `none` (direct gate). `auto` and `required` also stamp the `agcoord` block. |
-| `--docs-exemption` / `--no-docs-exemption` | enabled | Include or omit the documentation-only exemption clause (aliases: `--docs-only-exemption` / `--no-docs-only-exemption`). |
 | `--claude-symlink` / `--no-claude-symlink` | enabled | Manage `CLAUDE.md -> AGENTS.md`. |
 | `--tool NAME` | profile `tools` | Declare a tool with its own `AGENTS.md` block. Repeatable; when passed, replaces the profile's list. Add `--save-config` or `--stealth` to persist it. |
+| `--param PLUGIN.KEY=VALUE` | profile `[params]` | Set one [plugin parameter](#typed-plugin-parameters). Repeatable; merges over the profile per key. Add `--save-config` or `--stealth` to persist it. |
 
 Additional `gardenia repo init` options:
 
@@ -282,8 +389,10 @@ still succeeds, leaves that block untouched, adds a `warnings` entry, and lists 
 `config.toml`, fail with exit `2` before anything is written. The JSON result lists the
 expected `sibling_blocks`.
 
-`repo render` prints only the `gardenia` block and never reads host state; its JSON output
-adds the expected `sibling_blocks` names.
+`repo render` prints only the `gardenia` block, whose content depends only on the profile
+and flags. It reads plugin manifests from the host (as `repo check` does) to validate
+`[params]`, and host problems never fail it. Its JSON output adds the expected
+`sibling_blocks` names and `warnings`; human output prints warnings to stderr.
 
 ## `gardenia repos`
 
@@ -378,7 +487,7 @@ gardenia repos upgrade \
 | `--package PKG` | unset | Specific package to upgrade (repeatable; validated against whitespace and shell metacharacters). |
 | `--sync-policy` / `--no-sync-policy` | enabled | Refresh `AGENTS.md` / `CLAUDE.md` via `init_repo(..., allow_worktree=True, register=False)` inside the temporary worktree. |
 | `--upgrade-locks` / `--no-upgrade-locks` | enabled | Refresh `uv.lock` (`uv lock --upgrade` / `--upgrade-package`) and `Cargo.lock` (`cargo update` / `-p`), and upgrade test-virtualenv dependencies. `--no-upgrade-locks` disables those upgrades only; it does not disable virtualenv provisioning, and with `--sync-policy` it enables the gate bypass described below. |
-| `--land` | disabled | Push the verified candidate commit on `gardenia-upgrade-<timestamp>` to `origin`, open a tracking issue and PR (`Closes #<N>`), and land via `agc land` (or `gh pr merge --merge --delete-branch` when all changed files qualify under `docs_exemption` or `agc` is not active). |
+| `--land` | disabled | Push the verified candidate commit on `gardenia-upgrade-<timestamp>` to `origin`, open a tracking issue and PR (`Closes #<N>`), and land via [`agc land`](#how-repos-upgrade-invokes-agc) (or `gh pr merge --merge --delete-branch` when all changed files qualify under the documentation-only exemption or `agc` is not active). |
 | `--file-issues` | disabled | When a repository gate fails, open a GitHub issue via `gh` (or reuse an existing open issue with the same upgrade-failure title). |
 | `--gate-timeout SECONDS` | `7200.0` | Timeout in seconds for each repository validation gate and `agc land` invocation (must be finite and `> 0`). |
 | `--worktree-root DIR` | `/var/tmp` (or temp dir) | Base directory for temporary isolated worktrees (cleaned up unconditionally in `finally`). |
@@ -410,6 +519,25 @@ Virtual environment provisioning for `pyproject.toml` repositories without `uv.l
 - When `[project]` is absent from `pyproject.toml` (PEP 735 tool/plugin repositories), editable installation (`-e .`) is skipped; instead, requirements from present `("dev", "test", "docs")` entries in `[dependency-groups]` (plus `-r docs/requirements.txt` if present) are installed with `uv pip install --python <venv_python>`, adding `--upgrade` only under `--upgrade-locks`.
 - When `uv` is not on `PATH`, the equivalent `python -m venv` and `pip install` commands are used.
 
+#### How `repos upgrade` invokes `agc`
+
+When the profile routes the gate through `agc`, the arguments depend on whether the
+isolated worktree contains `agcoord.toml` at its root:
+
+| `agcoord.toml` | Commands |
+| --- | --- |
+| present | `agc run --label <label>` and `agc land <pr> --label <label>`. `gardenia` passes no resource claims, overflow flag, or command; `agc` takes them from the file. The profile `gate` is not passed. |
+| absent | The same commands followed by `--no-overflow --resource cpu=4 --resource memory=4294967296 -- bash -lc <gate>`. |
+
+**Compatibility:** the first form needs an `agc` release that reads `agcoord.toml` and
+supplies the gate command for both `agc run` and `agc land`. `agc` 0.10.6 does not: it
+refuses a submission without a command. The sweep then fails closed (`gate_failed`, with
+the `agc` message in the log) and publishes nothing. `gardenia host check` does not detect
+this, so do not add `agcoord.toml` to a swept repository until your `agc` supports it.
+
+Direct runs (`agcoord = "none"`, or `auto` without a usable `agc`) always use the profile
+`gate`.
+
 #### Gate bypass under `--no-upgrade-locks`
 
 When `--no-upgrade-locks` is combined with `--sync-policy` (the default policy setting), the
@@ -419,11 +547,11 @@ two cases. `agcoord = "required"` does not require `agc` for a skipped gate.
 | Condition after policy sync | Result | `upgrade_actions` entry |
 | --- | --- | --- |
 | No files changed | `up_to_date` | `skip_gate:up_to_date` |
-| `docs_exemption = true` and every changed file is documentation-exempt | `changes_verified`, or with `--land`, `landed` via `gh_pr_merge_docs_exemption` | `skip_gate:docs_exemption` |
+| `[params.gardenia] docs_exemption` is `true` and every changed file is documentation-exempt | `changes_verified`, or with `--land`, `landed` via `gh_pr_merge_docs_exemption` | `skip_gate:docs_exemption` |
 
 A `skip_gate:docs_exemption` result means the documentation-only exemption applied, not
 that the gate passed. In every other case the gate runs: changes that do not qualify (including any
-drift when `docs_exemption = false`), a gate-only sweep with
+drift when `docs_exemption = false`, or a `CHANGELOG.md` change when `changelog = false`), a gate-only sweep with
 `--no-sync-policy --no-upgrade-locks`, and every run with `--upgrade-locks`.
 
 #### Clean candidate checkout
@@ -460,16 +588,22 @@ invalid types are rejected.
 
 ```toml
 gate = "bash scripts/check"
-cpu = 4
-memory_gb = 4
-# tmpfs_gb = 2
-no_overflow = true
 routing = "agroute"      # "agroute" | "howhard" | "none"; selects the agroute or howhard block
 agcoord = "auto"         # "auto" | "required" | "none"; "auto"/"required" add the agcoord block
-docs_exemption = true
 claude_symlink = true
 # tools = ["hotgate"]    # sibling AGENTS.md blocks; unique names, never "gardenia"
+
+[params.gardenia]        # optional; see "Typed plugin parameters"
+changelog = true
+docs_exemption = true
+
+# [params.hotgate]       # values for the parameters the "hotgate" plugin declares
+# command = "make check"
 ```
+
+`gate`, `routing`, `agcoord`, `claude_symlink`, `tools`, and `params` are the only keys.
+Put gate resource claims in `agcoord.toml` and other per-plugin settings in
+`[params.<plugin>]`. Tables must come after the top-level keys, as TOML requires.
 
 ## Host repository registry schema (`repos.toml`)
 
@@ -517,7 +651,8 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
       "agents_md": {"exists": true, "has_managed_block": true, "in_sync": true, "layers_referenced": {"agrein": true, "agroute": true, "howhard": true, "agcoord": true}},
       "claude_md": {"status": "symlink_to_agents", "target": "AGENTS.md"},
       "howhard_toml": {"exists": false, "valid": null},
-      "agroute_toml": {"exists": false, "valid": null}
+      "agroute_toml": {"exists": false, "valid": null},
+      "agcoord_toml": {"exists": false, "valid": null}
     },
     "local_state": {
       "git_dir": "/path/to/repo/.git",

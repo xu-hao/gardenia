@@ -60,9 +60,21 @@ every surrounding project-specific line), link `CLAUDE.md -> AGENTS.md`, and per
 profile to `gardenia.toml`:
 
 ```sh
-gardenia repo init --gate "bash scripts/check" --cpu 4 --memory-gb 4 --save-config
+gardenia repo init --gate "bash scripts/check" --save-config
 gardenia repo check
 ```
+
+A plugin that needs per-repository arguments declares typed parameters in its
+`gardenia.plugin.toml`. Set them in `[params.<plugin>]` in `gardenia.toml`, or with the
+repeatable `--param <plugin>.<key>=<value>` flag. `gardenia` ships two of its own for the
+managed block (both default to `true`), for example for a repository without a changelog:
+
+```sh
+gardenia repo init --param gardenia.changelog=false --save-config
+```
+
+Gate resource claims are not `gardenia` settings; they belong to `agcoord`
+(`agcoord.toml`). See [Typed plugin parameters](docs/reference.md#typed-plugin-parameters).
 
 ### Step 3 — Across your managed repositories (`gardenia repos`)
 

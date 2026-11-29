@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, replace
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import tomllib
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from gardenia import __version__
 from gardenia.models import (
+    AGCOORD_CONFIG_FILENAME,
     CHECK_FORMAT,
     DEFAULT_TIMEOUT_SECONDS,
-    DEFAULT_TMPFS_INODES,
     ENTRY_NAME_RE,
     MANAGED_BEGIN,
     MANAGED_END,
@@ -25,31 +26,32 @@ from gardenia.models import (
     GardeniaError,
     PlannedAction,
     compute_ok,
-    is_finite_number,
     run_cmd,
 )
+from gardenia.params import (
+    GARDENIA_PARAM_SCHEMA,
+    ParamSchema,
+    check_param_names_and_values,
+    param_errors,
+    parse_param_value,
+    render_params_toml,
+    resolve_params,
+    split_param_arg,
+    substitute_placeholders,
+    toml_string,
+    toml_value,
+    unknown_param_error,
+)
 
-GIB = 1024 * 1024 * 1024
+if TYPE_CHECKING:
+    from gardenia.host import SnippetResolution
 
 ALLOWED_ROUTING = ("agroute", "howhard", "none")
 ALLOWED_AGCOORD = ("auto", "required", "none")
 # Built-in plugins that may own a sibling ``AGENTS.md`` block, in stamping order.
 BUILTIN_SIBLING_TOOLS = ("agrein", "agroute", "howhard", "agcoord")
 
-CONFIG_KEYS = frozenset(
-    {
-        "gate",
-        "cpu",
-        "memory_gb",
-        "tmpfs_gb",
-        "no_overflow",
-        "routing",
-        "agcoord",
-        "docs_exemption",
-        "claude_symlink",
-        "tools",
-    }
-)
+CONFIG_KEYS = frozenset({"gate", "routing", "agcoord", "claude_symlink", "tools", "params"})
 
 _ANY_BLOCK_MARKER_RE = re.compile(r"<!--\s*[A-Za-z0-9][A-Za-z0-9._-]*:(?:begin|end)\s*-->")
 
@@ -59,27 +61,18 @@ class RepoProfile:
     """Tracked repository profile controlling managed AGENTS.md instructions."""
 
     gate: str = "bash scripts/check"
-    cpu: int = 4
-    memory_gb: float = 4.0
-    tmpfs_gb: float | None = None
-    no_overflow: bool = True
     routing: str = "agroute"
     agcoord: str = "auto"
-    docs_exemption: bool = True
     claude_symlink: bool = True
     tools: tuple[str, ...] = ()
+    # Explicit ``[params.<plugin>]`` values only; schema defaults are applied when resolved.
+    params: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     def validate(self) -> None:
+        """Validate everything that needs no plugin schema from the host."""
+
         if not isinstance(self.gate, str) or not self.gate.strip():
             raise GardeniaError("Repo profile 'gate' must be a non-empty string.", exit_code=2)
-        if isinstance(self.cpu, bool) or not isinstance(self.cpu, int) or self.cpu < 1:
-            raise GardeniaError("Repo profile 'cpu' must be an integer >= 1.", exit_code=2)
-        if not is_finite_number(self.memory_gb) or float(self.memory_gb) <= 0.0:
-            raise GardeniaError("Repo profile 'memory_gb' must be a positive finite number.", exit_code=2)
-        if self.tmpfs_gb is not None and (not is_finite_number(self.tmpfs_gb) or float(self.tmpfs_gb) <= 0.0):
-            raise GardeniaError("Repo profile 'tmpfs_gb' must be a positive finite number when set.", exit_code=2)
-        if not isinstance(self.no_overflow, bool):
-            raise GardeniaError("Repo profile 'no_overflow' must be a boolean.", exit_code=2)
         if self.routing not in ALLOWED_ROUTING:
             raise GardeniaError(
                 f"Repo profile 'routing' must be one of: {', '.join(ALLOWED_ROUTING)}.",
@@ -90,8 +83,6 @@ class RepoProfile:
                 f"Repo profile 'agcoord' must be one of: {', '.join(ALLOWED_AGCOORD)}.",
                 exit_code=2,
             )
-        if not isinstance(self.docs_exemption, bool):
-            raise GardeniaError("Repo profile 'docs_exemption' must be a boolean.", exit_code=2)
         if not isinstance(self.claude_symlink, bool):
             raise GardeniaError("Repo profile 'claude_symlink' must be a boolean.", exit_code=2)
         if not isinstance(self.tools, tuple) or any(
@@ -106,14 +97,15 @@ class RepoProfile:
         reserved = sorted(set(self.tools) & RESERVED_ENTRY_NAMES)
         if reserved:
             raise GardeniaError(f"Repo profile 'tools' must not list reserved name(s): {', '.join(reserved)}.", exit_code=2)
+        check_param_names_and_values(self.params)
+        errors = param_errors("gardenia", self.params.get("gardenia", {}), GARDENIA_PARAM_SCHEMA)
+        if errors:
+            raise GardeniaError(" ".join(errors), exit_code=2)
 
-    def memory_bytes(self) -> int:
-        return int(round(float(self.memory_gb) * GIB))
+    def gardenia_params(self) -> dict[str, Any]:
+        """Return ``[params.gardenia]`` with built-in defaults applied."""
 
-    def tmpfs_bytes(self) -> int | None:
-        if self.tmpfs_gb is None:
-            return None
-        return int(round(float(self.tmpfs_gb) * GIB))
+        return resolve_params(GARDENIA_PARAM_SCHEMA, self.params.get("gardenia", {}))
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -197,14 +189,13 @@ def _parse_profile_table(table: dict[str, Any], source_label: str) -> RepoProfil
     if unknown:
         raise GardeniaError(
             f"Unknown key(s) in {source_label}: {', '.join(unknown)}. "
-            f"Allowed keys: {', '.join(sorted(CONFIG_KEYS))}.",
+            f"Allowed keys: {', '.join(sorted(CONFIG_KEYS))}. Per-plugin settings belong in [params.<plugin>] "
+            f"tables; gate resource settings belong in {AGCOORD_CONFIG_FILENAME}.",
             exit_code=2,
         )
     kwargs: dict[str, Any] = {}
     for key, val in table.items():
-        if key in ("memory_gb", "tmpfs_gb") and not isinstance(val, bool) and isinstance(val, (int, float)):
-            kwargs[key] = float(val)
-        elif key == "tools" and isinstance(val, list):
+        if key == "tools" and isinstance(val, list):
             kwargs[key] = tuple(val)
         else:
             kwargs[key] = val
@@ -380,13 +371,8 @@ def merge_profile_overrides(
     base: RepoProfile,
     *,
     gate: str | None = None,
-    cpu: int | None = None,
-    memory_gb: float | None = None,
-    tmpfs_gb: float | None = None,
-    no_overflow: bool | None = None,
     routing: str | None = None,
     agcoord: str | None = None,
-    docs_exemption: bool | None = None,
     claude_symlink: bool | None = None,
     tools: list[str] | tuple[str, ...] | None = None,
 ) -> RepoProfile:
@@ -394,15 +380,11 @@ def merge_profile_overrides(
 
     merged = RepoProfile(
         gate=base.gate if gate is None else gate,
-        cpu=base.cpu if cpu is None else cpu,
-        memory_gb=base.memory_gb if memory_gb is None else float(memory_gb),
-        tmpfs_gb=base.tmpfs_gb if tmpfs_gb is None else float(tmpfs_gb),
-        no_overflow=base.no_overflow if no_overflow is None else no_overflow,
         routing=base.routing if routing is None else routing,
         agcoord=base.agcoord if agcoord is None else agcoord,
-        docs_exemption=base.docs_exemption if docs_exemption is None else docs_exemption,
         claude_symlink=base.claude_symlink if claude_symlink is None else claude_symlink,
         tools=base.tools if tools is None else tuple(dict.fromkeys(tools)),
+        params=base.params,
     )
     merged.validate()
     return merged
@@ -418,38 +400,16 @@ def render_gardenia_toml(profile: RepoProfile, *, stealth: bool = False) -> str:
             if stealth
             else "# Tracked repository profile managed by gardenia."
         ),
-        f"gate = {json.dumps(profile.gate)}",
-        f"cpu = {profile.cpu}",
-        f"memory_gb = {float(profile.memory_gb):g}",
+        f"gate = {toml_string(profile.gate)}",
+        f"routing = {toml_string(profile.routing)}",
+        f"agcoord = {toml_string(profile.agcoord)}",
+        f"claude_symlink = {toml_value(profile.claude_symlink)}",
     ]
-    if profile.tmpfs_gb is not None:
-        lines.append(f"tmpfs_gb = {float(profile.tmpfs_gb):g}")
-    lines.extend(
-        [
-            f"no_overflow = {'true' if profile.no_overflow else 'false'}",
-            f"routing = {json.dumps(profile.routing)}",
-            f"agcoord = {json.dumps(profile.agcoord)}",
-            f"docs_exemption = {'true' if profile.docs_exemption else 'false'}",
-            f"claude_symlink = {'true' if profile.claude_symlink else 'false'}",
-        ]
-    )
     if profile.tools:
-        lines.append(f"tools = {json.dumps(list(profile.tools))}")
+        lines.append(f"tools = {toml_value(list(profile.tools))}")
+    lines.extend(render_params_toml(profile.params))
     lines.append("")
     return "\n".join(lines)
-
-
-def _format_agc_flags(profile: RepoProfile) -> str:
-    parts: list[str] = []
-    if profile.no_overflow:
-        parts.append("--no-overflow")
-    parts.append(f"--resource cpu={profile.cpu}")
-    parts.append(f"--resource memory={profile.memory_bytes()}")
-    tmpfs = profile.tmpfs_bytes()
-    if tmpfs is not None:
-        parts.append(f"--resource tmpfs={tmpfs}")
-        parts.append(f"--resource tmpfs_inodes={DEFAULT_TMPFS_INODES}")
-    return " ".join(parts)
 
 
 def builtin_sibling_tools(profile: RepoProfile) -> tuple[str, ...]:
@@ -483,12 +443,14 @@ def inactive_builtin_tools(profile: RepoProfile) -> tuple[str, ...]:
 def render_managed_block(profile: RepoProfile) -> str:
     """Render the canonical delimited ``<!-- gardenia:begin --> ... <!-- gardenia:end -->`` block.
 
-    The block holds only repository policy and concrete profile parameters. Tool usage
-    instructions live in sibling blocks stamped from each plugin's ``AGENTS.snippet.md``.
+    The block holds only repository policy. Tool usage instructions live in sibling blocks
+    stamped from each plugin's ``AGENTS.snippet.md``, and gate resource claims live in the
+    gate coordinator's own configuration.
     """
 
     profile.validate()
     gate = profile.gate
+    policy = profile.gardenia_params()
     bullets: list[str] = [
         (
             "- File an issue (`#N — one sentence describing the work`) for each code, test, docs, or packaging\n"
@@ -499,28 +461,33 @@ def render_managed_block(profile: RepoProfile) -> str:
             "- Verify behavior at public boundaries with focused tests (bug fixes start with a failing one) and\n"
             "  add canonical docs plus a `CHANGELOG.md` entry for user-facing changes. Tests stop and remove all\n"
             "  they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`."
+            if policy["changelog"]
+            else "- Verify behavior at public boundaries with focused tests (bug fixes start with a failing one) and\n"
+            "  add canonical docs for user-facing changes. Tests stop and remove all they create and never\n"
+            "  touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`."
         ),
     ]
 
-    if profile.docs_exemption:
+    if policy["docs_exemption"]:
         bullets.append(
             "- Docs-only changes (every path `README.md`, `CHANGELOG.md`, `AGENTS.md`, Markdown in `docs/`, or\n"
             "  a `docs/assets/` `.png`/`.svg` with provenance in `docs/assets/README.md`) skip tests and the\n"
+            "  gate; verify the PR file list and diff, then merge via the forge."
+            if policy["changelog"]
+            else "- Docs-only changes (every path `README.md`, `AGENTS.md`, Markdown in `docs/`, or a\n"
+            "  `docs/assets/` `.png`/`.svg` with provenance in `docs/assets/README.md`) skip tests and the\n"
             "  gate; verify the PR file list and diff, then merge via the forge."
         )
 
     if profile.agcoord == "none":
         bullets.append(f"- Run `{gate}` before every merge, and merge via the forge only after it passes.")
+    elif profile.agcoord == "required":
+        bullets.append("- Gate and land only through `agc run` / `agc land <pr>`.")
     else:
-        claims = f"`{_format_agc_flags(profile)} -- {gate}`"
-        if profile.agcoord == "required":
-            bullets.append(f"- Gate only through `agc run` / `agc land <pr>`, passing\n  {claims}.")
-        else:
-            bullets.append(
-                "- Gate through `agc run` / `agc land <pr>` where `agc` is available, passing\n"
-                f"  {claims}; elsewhere,\n"
-                f"  run `{gate}` and merge via the forge after it passes."
-            )
+        bullets.append(
+            "- Gate through `agc run` / `agc land <pr>` where `agc` is available; elsewhere, run "
+            f"`{gate}` and merge via the forge after it passes."
+        )
 
     bullets.extend(
         [
@@ -606,6 +573,113 @@ def normalize_snippet(name: str, text: str) -> str:
             exit_code=2,
         )
     return body
+
+
+def render_snippet_body(name: str, body: str, schema: ParamSchema | None, values: Mapping[str, Any]) -> str:
+    """Substitute ``{{<key>}}`` placeholders when the plugin declares params; otherwise keep ``body``."""
+
+    if not schema:
+        return body
+    try:
+        return normalize_snippet(name, substitute_placeholders(body, schema, values))
+    except GardeniaError as exc:
+        raise GardeniaError(f"After substituting [params.{name}]: {exc.message}", exit_code=2) from exc
+
+
+def check_profile_params(
+    profile: RepoProfile,
+    resolutions: Mapping[str, SnippetResolution],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Validate ``[params]`` against the schemas of active built-in plugins and declared tools.
+
+    Returns ``(errors, unverified)``: ``(plugin, message)`` pairs, and the plugins whose
+    params could not be validated because their schema is unknown on this host.
+    ``[params.gardenia]`` needs no host schema and is validated by ``RepoProfile.validate``.
+    """
+
+    active = sibling_block_names(profile)
+    errors = [
+        (plugin, _unknown_plugin_message(plugin, active))
+        for plugin in profile.params
+        if plugin != "gardenia" and plugin not in active
+    ]
+    unverified: list[str] = []
+    for name in active:
+        resolution = resolutions[name]
+        values = profile.params.get(name, {})
+        if resolution.params_schema is None:
+            if values:
+                unverified.append(name)
+            continue
+        problems = param_errors(name, values, resolution.params_schema)
+        if not problems and resolution.body is not None:
+            try:
+                render_snippet_body(name, resolution.body, resolution.params_schema, values)
+            except GardeniaError as exc:
+                problems = [exc.message]
+        errors.extend((name, problem) for problem in problems)
+    return errors, unverified
+
+
+def _unknown_plugin_message(plugin: str, active: Sequence[str]) -> str:
+    return (
+        f"Unknown plugin '{plugin}' in [params]: only 'gardenia', active built-in plugins, and declared tools "
+        f"accept params ({', '.join(('gardenia', *active))})."
+    )
+
+
+def _unverified_message(name: str, resolution: SnippetResolution) -> str:
+    return f"Could not validate [params.{name}] on this host: {resolution.error}."
+
+
+def _require_valid_params(profile: RepoProfile, resolutions: Mapping[str, SnippetResolution]) -> list[str]:
+    """Raise on invalid params; return warnings for params that could not be validated."""
+
+    errors, unverified = check_profile_params(profile, resolutions)
+    if errors:
+        raise GardeniaError(f"Invalid plugin params: {' '.join(message for _, message in errors)}", exit_code=2)
+    return [_unverified_message(name, resolutions[name]) for name in unverified]
+
+
+def _apply_param_args(
+    profile: RepoProfile,
+    param_args: Sequence[str] | None,
+    resolutions: Mapping[str, SnippetResolution],
+) -> RepoProfile:
+    """Merge repeatable ``--param <plugin>.<key>=<value>`` arguments over the profile's params."""
+
+    if not param_args:
+        return profile
+    active = sibling_block_names(profile)
+    params = {plugin: dict(table) for plugin, table in deepcopy(dict(profile.params)).items()}
+    for raw in param_args:
+        plugin, key, text = split_param_arg(raw)
+        if plugin == "gardenia":
+            schema: ParamSchema | None = GARDENIA_PARAM_SCHEMA
+        elif plugin in active:
+            schema = resolutions[plugin].params_schema
+        else:
+            raise GardeniaError(_unknown_plugin_message(plugin, active), exit_code=2)
+        if schema is not None and key not in schema:
+            raise GardeniaError(unknown_param_error(plugin, key, schema), exit_code=2)
+        spec = None if schema is None else schema[key]
+        params.setdefault(plugin, {})[key] = parse_param_value(text, spec, f"{plugin}.{key}")
+    merged = replace(profile, params=params)
+    merged.validate()
+    return merged
+
+
+def _resolve_plugins_read_only(profile: RepoProfile, env: Mapping[str, str]) -> dict[str, SnippetResolution]:
+    """Resolve plugin schemas for read-only commands, where host problems are never fatal."""
+
+    from gardenia.host import SnippetResolution, resolve_tool_snippets
+
+    names = sibling_block_names(profile)
+    try:
+        return resolve_tool_snippets(names, env=env)
+    except (GardeniaError, OSError, UnicodeDecodeError) as exc:
+        message = exc.message if isinstance(exc, GardeniaError) else str(exc)
+        return {name: SnippetResolution(name=name, error=message) for name in names}
 
 
 def render_sibling_block(name: str, body: str) -> str:
@@ -699,7 +773,7 @@ def _inspect_optional_toml(path: Path, component: str, findings: list[Finding]) 
         return {"path": str(path), "exists": False, "valid": None, "error": None}
     try:
         tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         findings.append(
             Finding(
                 scope="repo",
@@ -989,6 +1063,38 @@ def _check_sibling_blocks(
         )
 
 
+def _check_repo_params(
+    profile: RepoProfile,
+    config_path: str | None,
+    env: Mapping[str, str],
+    findings: list[Finding],
+) -> None:
+    """Report invalid ``[params]``; params this host cannot validate are informational."""
+
+    resolutions = _resolve_plugins_read_only(profile, env)
+    errors, unverified = check_profile_params(profile, resolutions)
+    for plugin, message in errors:
+        findings.append(
+            Finding(
+                scope="repo",
+                severity="error",
+                component=f"params:{plugin}",
+                message=message,
+                remediation=f"Fix [params.{plugin}] in {config_path or 'gardenia.toml'}",
+            )
+        )
+    for name in unverified:
+        findings.append(
+            Finding(
+                scope="repo",
+                severity="info",
+                component=f"params:{name}",
+                message=_unverified_message(name, resolutions[name]),
+                remediation="gardenia repo check  # on a host with a usable copy of the plugin",
+            )
+        )
+
+
 def _check_stealth_markers(agents_text: str, profile: RepoProfile, findings: list[Finding]) -> None:
     """Warn when a stealth repository's AGENTS.md carries markers that must stay uncommitted."""
 
@@ -1075,6 +1181,9 @@ def check_repo(
             )
         )
 
+    if cfg["valid"]:
+        _check_repo_params(profile, cfg["path"], effective_env, findings)
+
     agents_path = git_info.root / "AGENTS.md"
     agents_exists = agents_path.is_file()
     agents_text = agents_path.read_text(encoding="utf-8") if agents_exists else ""
@@ -1113,6 +1222,8 @@ def check_repo(
     )
     howhard_toml = _inspect_optional_toml(git_info.root / "howhard.toml", "howhard-toml", findings)
     agroute_toml = _inspect_optional_toml(git_info.root / "agroute.toml", "agroute-toml", findings)
+    # ``agc`` owns this file's keys, so only its TOML syntax is checked.
+    agcoord_toml = _inspect_optional_toml(git_info.root / AGCOORD_CONFIG_FILENAME, "agcoord-toml", findings)
 
     howhard_store = _inspect_howhard_local_store(git_info.git_common_dir, findings)
     agroute_store = _inspect_agroute_local_store(git_info.root, git_info.git_common_dir, effective_env, findings)
@@ -1143,6 +1254,7 @@ def check_repo(
             "claude_md": claude_md,
             "howhard_toml": howhard_toml,
             "agroute_toml": agroute_toml,
+            "agcoord_toml": agcoord_toml,
         },
         "local_state": {
             "git_dir": str(git_info.git_dir),
@@ -1168,15 +1280,11 @@ def render_repo(
     *,
     repo_path: str | os.PathLike[str] | None = None,
     gate: str | None = None,
-    cpu: int | None = None,
-    memory_gb: float | None = None,
-    tmpfs_gb: float | None = None,
-    no_overflow: bool | None = None,
     routing: str | None = None,
     agcoord: str | None = None,
-    docs_exemption: bool | None = None,
     claude_symlink: bool | None = None,
     tools: list[str] | tuple[str, ...] | None = None,
+    param_args: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Render the managed ``AGENTS.md`` block using optional repo config + CLI overrides."""
@@ -1203,16 +1311,14 @@ def render_repo(
     profile = merge_profile_overrides(
         base_profile,
         gate=gate,
-        cpu=cpu,
-        memory_gb=memory_gb,
-        tmpfs_gb=tmpfs_gb,
-        no_overflow=no_overflow,
         routing=routing,
         agcoord=agcoord,
-        docs_exemption=docs_exemption,
         claude_symlink=claude_symlink,
         tools=tools,
     )
+    resolutions = _resolve_plugins_read_only(profile, effective_env)
+    profile = _apply_param_args(profile, param_args, resolutions)
+    warnings = _require_valid_params(profile, resolutions)
     block = render_managed_block(profile)
     return {
         "scope": "repo",
@@ -1220,6 +1326,7 @@ def render_repo(
         "profile": profile.to_dict(),
         "managed_block": block,
         "sibling_blocks": list(sibling_block_names(profile)),
+        "warnings": warnings,
     }
 
 
@@ -1246,7 +1353,7 @@ def _plan_sibling_blocks(
     profile: RepoProfile,
     *,
     path: Path,
-    env: Mapping[str, str],
+    resolutions: Mapping[str, SnippetResolution],
 ) -> tuple[str, list[str]]:
     """Stamp every expected sibling block and drop blocks of inactive built-in plugins.
 
@@ -1260,9 +1367,6 @@ def _plan_sibling_blocks(
         if extract_sibling_block(text, name)[1]:
             raise _malformed_sibling_error(name)
 
-    from gardenia.host import resolve_tool_snippets
-
-    resolutions = resolve_tool_snippets(names, env=env)
     unresolved: list[str] = []
     anchor = "gardenia"
     for name in names:
@@ -1281,7 +1385,8 @@ def _plan_sibling_blocks(
                 PlannedAction(kind="skip", component=component, description=message, path=str(path), status="skipped")
             )
             continue
-        updated = apply_sibling_block(text, name, resolution.body, after=anchor)
+        body = render_snippet_body(name, resolution.body, resolution.params_schema, profile.params.get(name, {}))
+        updated = apply_sibling_block(text, name, body, after=anchor)
         anchor = name
         if updated == text:
             actions.append(
@@ -1369,15 +1474,11 @@ def init_repo(
     *,
     repo_path: str | os.PathLike[str] | None = None,
     gate: str | None = None,
-    cpu: int | None = None,
-    memory_gb: float | None = None,
-    tmpfs_gb: float | None = None,
-    no_overflow: bool | None = None,
     routing: str | None = None,
     agcoord: str | None = None,
-    docs_exemption: bool | None = None,
     claude_symlink: bool | None = None,
     tools: list[str] | tuple[str, ...] | None = None,
+    param_args: Sequence[str] | None = None,
     stealth: bool = False,
     force_claude_symlink: bool = False,
     save_config: bool = False,
@@ -1428,23 +1529,24 @@ def init_repo(
     profile = merge_profile_overrides(
         cfg["profile"],
         gate=gate,
-        cpu=cpu,
-        memory_gb=memory_gb,
-        tmpfs_gb=tmpfs_gb,
-        no_overflow=no_overflow,
         routing=routing,
         agcoord=agcoord,
-        docs_exemption=docs_exemption,
         claude_symlink=claude_symlink,
         tools=tools,
     )
+
+    from gardenia.host import resolve_tool_snippets
+
+    # Params are validated before anything is planned or written.
+    resolutions = resolve_tool_snippets(sibling_block_names(profile), env=effective_env)
+    profile = _apply_param_args(profile, param_args, resolutions)
+    warnings: list[str] = _require_valid_params(profile, resolutions)
 
     block = render_managed_block(profile)
     agents_path = git_info.root / "AGENTS.md"
     claude_path = git_info.root / "CLAUDE.md"
 
     actions: list[PlannedAction] = []
-    warnings: list[str] = []
     unresolved_tools: list[str] = []
     updated_agents = ""
     create_symlink = False
@@ -1489,7 +1591,7 @@ def init_repo(
             updated_agents,
             profile,
             path=agents_path,
-            env=effective_env,
+            resolutions=resolutions,
         )
 
         # 2. CLAUDE.md -> AGENTS.md symlink.

@@ -73,7 +73,7 @@ Change into your repository's **primary checkout** (not a linked Git worktree). 
 the managed guardrail block first if you want to review what will be written:
 
 ```sh
-gardenia repo render --gate "bash scripts/check" --cpu 4 --memory-gb 4
+gardenia repo render --gate "bash scripts/check"
 ```
 
 Initialize the repository and save its profile to `gardenia.toml`:
@@ -81,8 +81,6 @@ Initialize the repository and save its profile to `gardenia.toml`:
 ```sh
 gardenia repo init \
   --gate "bash scripts/check" \
-  --cpu 4 \
-  --memory-gb 4 \
   --routing agroute \
   --agcoord auto \
   --save-config
@@ -135,7 +133,8 @@ tracking issue and pull request, and land through `agc land` (or `gh pr merge` w
 documentation-exempt files changed).
 
 For a policy-only sweep, pass `--no-upgrade-locks`. Repositories that are already in sync,
-or whose only changes qualify under `docs_exemption`, skip the gate; the rest still run it
+or whose only changes qualify under the documentation-only exemption
+(`[params.gardenia] docs_exemption`), skip the gate; the rest still run it
 with a provisioned test virtualenv, without dependency upgrades. See
 `gardenia repos upgrade` in the [CLI reference](reference.md) for the exact rules.
 

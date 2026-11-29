@@ -19,6 +19,7 @@ from gardenia.models import (
     CHECK_FORMAT,
     DEFAULT_TIMEOUT_SECONDS,
     ENTRY_NAME_RE,
+    PLUGIN_MANIFEST_FILENAME,
     PLUGIN_SNIPPET_FILENAME,
     RESERVED_ENTRY_NAMES,
     SUPPORTED_CLIENTS,
@@ -34,7 +35,8 @@ from gardenia.models import (
     run_cmd,
     version_lt,
 )
-from gardenia.repo import extract_sibling_block, normalize_snippet, render_sibling_block
+from gardenia.params import ParamSchema, builtin_param_schema, param_errors, parse_plugin_manifest
+from gardenia.repo import extract_sibling_block, normalize_snippet, render_sibling_block, render_snippet_body
 from gardenia.snippets import BUILTIN_SNIPPETS
 
 SETUP_COMMAND_TIMEOUT_SECONDS = 300.0
@@ -1686,7 +1688,7 @@ def setup_host(
 
 @dataclass(frozen=True)
 class SnippetResolution:
-    """Outcome of locating one tool's static ``AGENTS.snippet.md`` on this host."""
+    """Outcome of locating one plugin's ``AGENTS.snippet.md`` and parameter schema on this host."""
 
     name: str
     body: str | None = None
@@ -1694,6 +1696,8 @@ class SnippetResolution:
     origin: str | None = None
     installed: bool = False
     error: str | None = None
+    # Empty: the plugin declares no params. ``None``: unknown here (unavailable or unusable).
+    params_schema: ParamSchema | None = None
 
 
 class HostInventory:
@@ -1739,11 +1743,13 @@ class HostInventory:
         return self._clis[key]
 
     def resolve_snippet(self, name: str) -> SnippetResolution:
-        """Locate ``<plugin_root>/AGENTS.snippet.md`` for a configured plugin.
+        """Locate a configured plugin's ``AGENTS.snippet.md`` and ``gardenia.plugin.toml``.
 
         Installed plugin roots win (highest version, then ``codex``, ``claude``, ``agy``);
         a local-directory plugin source comes next. A built-in plugin with neither falls back
-        to the copy shipped with ``gardenia`` (``origin == "builtin"``).
+        to the copy shipped with ``gardenia`` (``origin == "builtin"``). The parameter schema
+        comes from the same root as the snippet, or, when no root ships a snippet, from the
+        most preferred root that ships a manifest.
         """
 
         plugin = self.config.plugin(name)
@@ -1752,7 +1758,7 @@ class HostInventory:
 
         installed = False
         problems: list[str] = []
-        candidates: list[tuple[tuple[int, int, int, int, str], int, str, Path]] = []
+        ranked: list[tuple[tuple[int, int, int, int, str], int, str, Path]] = []
         for index, client in enumerate(SUPPORTED_CLIENTS):
             if client not in plugin.clients:
                 continue
@@ -1765,41 +1771,62 @@ class HostInventory:
             installed = True
             if not info.get("install_path"):
                 continue
-            snippet = Path(info["install_path"]) / PLUGIN_SNIPPET_FILENAME
-            if snippet.is_file():
+            root = Path(info["install_path"])
+            if root.is_dir():
                 rank = parse_version(info.get("version")) or (-1, -1, -1, 0, "")
-                candidates.append((rank, -index, client, snippet))
+                ranked.append((rank, -index, client, root))
 
-        origin: str | None = None
-        path: Path | None = None
-        if candidates:
-            _, _, origin, path = max(candidates, key=lambda item: (item[0], item[1]))
-        elif _classify_source(plugin.source) == "local":
-            local = Path(plugin.source) / PLUGIN_SNIPPET_FILENAME
-            if local.is_file():
-                origin, path = "local-source", local
+        roots = [(origin, root) for _, _, origin, root in sorted(ranked, key=lambda item: item[:2], reverse=True)]
+        if _classify_source(plugin.source) == "local" and Path(plugin.source).is_dir():
+            roots.append(("local-source", Path(plugin.source)))
 
-        if path is None and name in BUILTIN_SNIPPETS:
-            return SnippetResolution(
-                name=name,
-                body=normalize_snippet(name, BUILTIN_SNIPPETS[name]),
-                origin="builtin",
-                installed=installed,
-            )
-        if path is None:
+        def _first_shipping(filename: str) -> tuple[str, Path] | None:
+            return next(((origin, root) for origin, root in roots if (root / filename).is_file()), None)
+
+        snippet_root = _first_shipping(PLUGIN_SNIPPET_FILENAME)
+        manifest_root = snippet_root or _first_shipping(PLUGIN_MANIFEST_FILENAME)
+        manifest = manifest_root[1] / PLUGIN_MANIFEST_FILENAME if manifest_root is not None else None
+
+        schema: ParamSchema | None = None
+        if manifest is not None and manifest.is_file():
+            try:
+                schema = parse_plugin_manifest(manifest.read_text(encoding="utf-8"), str(manifest))
+            except (OSError, UnicodeDecodeError, GardeniaError) as exc:
+                message = exc.message if isinstance(exc, GardeniaError) else str(exc)
+                return SnippetResolution(name=name, path=str(manifest), installed=installed, error=message)
+        elif snippet_root is None and name in BUILTIN_SNIPPETS:
+            schema = builtin_param_schema(name)
+        elif roots:
+            schema = {}
+
+        if snippet_root is None:
+            if name in BUILTIN_SNIPPETS:
+                return SnippetResolution(
+                    name=name,
+                    body=normalize_snippet(name, BUILTIN_SNIPPETS[name]),
+                    origin="builtin",
+                    installed=installed,
+                    params_schema=schema,
+                )
             reason = (
                 f"installed plugin '{name}' ships no {PLUGIN_SNIPPET_FILENAME}"
                 if installed
                 else f"plugin '{name}' is not installed for any of: {', '.join(plugin.clients)}"
             )
-            return SnippetResolution(name=name, installed=installed, error="; ".join([reason, *problems]))
+            return SnippetResolution(
+                name=name, installed=installed, error="; ".join([reason, *problems]), params_schema=schema
+            )
+        origin, path = snippet_root[0], snippet_root[1] / PLUGIN_SNIPPET_FILENAME
         try:
             body = normalize_snippet(name, path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError) as exc:
-            return SnippetResolution(name=name, path=str(path), installed=installed, error=str(exc))
-        except GardeniaError as exc:
-            return SnippetResolution(name=name, path=str(path), installed=installed, error=exc.message)
-        return SnippetResolution(name=name, body=body, path=str(path), origin=origin, installed=installed)
+        except (OSError, UnicodeDecodeError, GardeniaError) as exc:
+            message = exc.message if isinstance(exc, GardeniaError) else str(exc)
+            return SnippetResolution(
+                name=name, path=str(path), installed=installed, error=message, params_schema=schema
+            )
+        return SnippetResolution(
+            name=name, body=body, path=str(path), origin=origin, installed=installed, params_schema=schema
+        )
 
 
 def resolve_tool_snippets(
@@ -1813,7 +1840,12 @@ def resolve_tool_snippets(
     return {name: inventory.resolve_snippet(name) for name in names}
 
 
-def _sibling_drift_findings(name: str, inventory: HostInventory, agents_text: str) -> list[Finding]:
+def _sibling_drift_findings(
+    name: str,
+    inventory: HostInventory,
+    agents_text: str,
+    values: Mapping[str, Any],
+) -> list[Finding]:
     """Compare one committed sibling block with the snippet ``repo init`` would stamp here."""
 
     resolution = inventory.resolve_snippet(name)
@@ -1827,11 +1859,21 @@ def _sibling_drift_findings(name: str, inventory: HostInventory, agents_text: st
                 severity="error",
                 component=name,
                 message=f"Could not verify the '{name}' AGENTS.md block: {resolution.error}.",
-                remediation=f"Reinstall or upgrade plugin '{name}' so it ships {PLUGIN_SNIPPET_FILENAME}",
+                remediation=(
+                    f"Reinstall or upgrade plugin '{name}' so it ships a valid {PLUGIN_SNIPPET_FILENAME} "
+                    f"and, if present, {PLUGIN_MANIFEST_FILENAME}"
+                ),
             )
         ]
+    # Invalid parameters cannot be rendered; ``check_repo`` reports them.
+    if resolution.params_schema and param_errors(name, values, resolution.params_schema):
+        return []
+    try:
+        body = render_snippet_body(name, resolution.body, resolution.params_schema, values)
+    except GardeniaError:
+        return []
     block, _ = extract_sibling_block(agents_text, name)
-    if block is None or block == render_sibling_block(name, resolution.body):
+    if block is None or block == render_sibling_block(name, body):
         return []
     source = "built-in gardenia copy" if resolution.origin == "builtin" else "installed"
     return [
@@ -1851,6 +1893,7 @@ def verify_builtin_blocks(
     *,
     repo_root: Path,
     stealth: bool = False,
+    params: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[Finding]:
     """Detect drift of active built-in sibling blocks against this host's resolved snippets.
 
@@ -1864,7 +1907,8 @@ def verify_builtin_blocks(
     agents_text = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
     findings: list[Finding] = []
     for name in names:
-        findings.extend(f for f in _sibling_drift_findings(name, inventory, agents_text) if f not in findings)
+        drift = _sibling_drift_findings(name, inventory, agents_text, (params or {}).get(name, {}))
+        findings.extend(f for f in drift if f not in findings)
     return findings
 
 
@@ -1876,6 +1920,7 @@ def verify_repo_tools(
     stealth: bool = False,
     clients: list[str] | None = None,
     with_agcoord: bool = False,
+    params: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[Finding]:
     """Check host readiness and sibling block sync for the tools a repository declares.
 
@@ -1957,7 +2002,7 @@ def verify_repo_tools(
                 _evaluate_client_plugins(client, plugins, versions, findings, (plugin,))
 
         if not stealth:
-            findings.extend(_sibling_drift_findings(name, inventory, agents_text))
+            findings.extend(_sibling_drift_findings(name, inventory, agents_text, (params or {}).get(name, {})))
 
     unique: list[Finding] = []
     for finding in findings:

@@ -28,9 +28,7 @@ DEFAULT_BLOCK = """\
 - Docs-only changes (every path `README.md`, `CHANGELOG.md`, `AGENTS.md`, Markdown in `docs/`, or
   a `docs/assets/` `.png`/`.svg` with provenance in `docs/assets/README.md`) skip tests and the
   gate; verify the PR file list and diff, then merge via the forge.
-- Gate through `agc run` / `agc land <pr>` where `agc` is available, passing
-  `--no-overflow --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`; elsewhere,
-  run `bash scripts/check` and merge via the forge after it passes.
+- Gate through `agc run` / `agc land <pr>` where `agc` is available; elsewhere, run `bash scripts/check` and merge via the forge after it passes.
 - Never put private project names, machine-local paths, or other repositories' issue links in
   tracked files, commits, or pull requests.
 - PyPI uploads and live host or production changes need explicit owner approval per operation.
@@ -63,7 +61,7 @@ def test_repo_render_default_block_is_compact_and_free_of_tool_tutorials(tmp_pat
     proc = run_cli(["repo", "render"], cwd=tmp_path, env=env)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == DEFAULT_BLOCK
-    assert len(DEFAULT_BLOCK.splitlines()) <= 18
+    assert len(DEFAULT_BLOCK.splitlines()) <= 16
     assert not any(fragment in DEFAULT_BLOCK for fragment in TOOL_TUTORIAL_FRAGMENTS)
 
     data = _render([], tmp_path, env)
@@ -78,18 +76,12 @@ def test_repo_render_follows_profile_parameters_and_routing_modes(tmp_path: Path
         [
             "--gate",
             "pytest -q",
-            "--cpu",
-            "2",
-            "--memory-gb",
-            "2",
-            "--tmpfs-gb",
-            "1",
-            "--allow-overflow",
             "--routing",
             "agroute",
             "--agcoord",
             "required",
-            "--no-docs-only-exemption",
+            "--param",
+            "gardenia.docs_exemption=false",
             "--tool",
             "hotgate",
         ],
@@ -98,13 +90,9 @@ def test_repo_render_follows_profile_parameters_and_routing_modes(tmp_path: Path
     )
     block = required["managed_block"]
     assert block.startswith(MANAGED_BEGIN) and block.endswith(MANAGED_END)
-    assert (
-        "- Gate only through `agc run` / `agc land <pr>`, passing\n"
-        "  `--resource cpu=2 --resource memory=2147483648 --resource tmpfs=1073741824 "
-        "--resource tmpfs_inodes=262144 -- pytest -q`.\n"
-    ) in block
-    assert "--no-overflow" not in block
-    assert "elsewhere" not in block
+    assert "\n- Gate and land only through `agc run` / `agc land <pr>`.\n" in block
+    assert "--resource" not in block
+    assert "elsewhere" not in block and "pytest -q" not in block
     assert "Docs-only" not in block
     assert required["sibling_blocks"] == ["agrein", "agroute", "agcoord", "hotgate"]
 
@@ -139,7 +127,7 @@ def test_repo_init_preserves_surrounding_prose_and_passes_strict_check(tmp_path:
     (repo / "AGENTS.md").write_text(custom_agents, encoding="utf-8")
 
     init_proc = run_cli(
-        ["repo", "init", "--repo", str(repo), "--gate", "bash scripts/check", "--cpu", "4", "--memory-gb", "4", "--save-config", "--json"],
+        ["repo", "init", "--repo", str(repo), "--gate", "bash scripts/check", "--save-config", "--json"],
         cwd=tmp_path,
         env=env,
     )
@@ -271,7 +259,7 @@ def test_repo_check_reads_pyproject_tool_gardenia_and_validates_optional_tomls(t
     env, _, _ = make_isolated_env(tmp_path)
     repo = init_git_repo(tmp_path / "repo", env)
     (repo / "pyproject.toml").write_text(
-        '[tool.gardenia]\ngate = "pytest -q"\ncpu = 2\nmemory_gb = 2\nrouting = "howhard"\nagcoord = "none"\n',
+        '[tool.gardenia]\ngate = "pytest -q"\nrouting = "howhard"\nagcoord = "none"\n',
         encoding="utf-8",
     )
     (repo / "howhard.toml").write_text("[invalid\n", encoding="utf-8")

@@ -34,26 +34,6 @@ from gardenia.repos import (
 def _add_profile_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", default=None, help="Target Git repository path (default: current Git top-level).")
     parser.add_argument("--gate", default=None, help="Repository validation command (default: 'bash scripts/check').")
-    parser.add_argument("--cpu", type=int, default=None, help="CPU resource claim for agcoord (default: 4).")
-    parser.add_argument("--memory-gb", type=float, default=None, help="Memory resource claim in GiB (default: 4.0).")
-    parser.add_argument("--tmpfs-gb", type=float, default=None, help="Optional tmpfs resource claim in GiB.")
-
-    overflow = parser.add_mutually_exclusive_group()
-    overflow.add_argument(
-        "--no-overflow",
-        dest="no_overflow",
-        action="store_true",
-        default=None,
-        help="Include --no-overflow in agcoord check/land commands (default).",
-    )
-    overflow.add_argument(
-        "--allow-overflow",
-        dest="no_overflow",
-        action="store_false",
-        default=None,
-        help="Omit --no-overflow from agcoord check/land commands.",
-    )
-
     parser.add_argument(
         "--routing",
         choices=("agroute", "howhard", "none"),
@@ -65,24 +45,6 @@ def _add_profile_flags(parser: argparse.ArgumentParser) -> None:
         choices=("auto", "required", "none"),
         default=None,
         help="AGCoord coordination policy (default: auto).",
-    )
-
-    docs_ex = parser.add_mutually_exclusive_group()
-    docs_ex.add_argument(
-        "--docs-exemption",
-        "--docs-only-exemption",
-        dest="docs_exemption",
-        action="store_true",
-        default=None,
-        help="Include the documentation-only exemption clause (default).",
-    )
-    docs_ex.add_argument(
-        "--no-docs-exemption",
-        "--no-docs-only-exemption",
-        dest="docs_exemption",
-        action="store_false",
-        default=None,
-        help="Omit the documentation-only exemption clause.",
     )
 
     claude_sym = parser.add_mutually_exclusive_group()
@@ -106,6 +68,17 @@ def _add_profile_flags(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         help="Declare a host-configured tool with its own AGENTS.md block (repeatable; replaces the profile list).",
+    )
+    parser.add_argument(
+        "--param",
+        dest="params",
+        action="append",
+        default=None,
+        metavar="PLUGIN.KEY=VALUE",
+        help=(
+            "Set one plugin parameter, parsed by its declared type (repeatable; merged over the profile's "
+            "[params] tables)."
+        ),
     )
 
 
@@ -602,6 +575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if config["valid"]:
                     tools = config["values"]["tools"]
                     builtin = [name for name in tracked["sibling_blocks"] if name not in tools]
+                    params = config["values"]["params"]
                     inventory = HostInventory()
                     tool_findings: list[Finding] = []
                     if tools:
@@ -612,9 +586,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                             stealth=tracked["stealth"],
                             clients=clients,
                             with_agcoord=args.with_agcoord,
+                            params=params,
                         )
                     tool_findings += verify_builtin_blocks(
-                        builtin, inventory, repo_root=Path(tracked["root"]), stealth=tracked["stealth"]
+                        builtin,
+                        inventory,
+                        repo_root=Path(tracked["root"]),
+                        stealth=tracked["stealth"],
+                        params=params,
                     )
                     all_findings.extend(f for f in tool_findings if f not in all_findings)
 
@@ -697,19 +676,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = render_repo(
                     repo_path=args.repo,
                     gate=args.gate,
-                    cpu=args.cpu,
-                    memory_gb=args.memory_gb,
-                    tmpfs_gb=args.tmpfs_gb,
-                    no_overflow=args.no_overflow,
                     routing=args.routing,
                     agcoord=args.agcoord,
-                    docs_exemption=args.docs_exemption,
                     claude_symlink=args.claude_symlink,
                     tools=args.tools,
+                    param_args=args.params,
                 )
                 if want_json:
                     _emit_json(res)
                 else:
+                    for warning in res["warnings"]:
+                        print(f"warning: {warning}", file=sys.stderr)
                     print(res["managed_block"])
                 return 0
 
@@ -717,15 +694,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = init_repo(
                     repo_path=args.repo,
                     gate=args.gate,
-                    cpu=args.cpu,
-                    memory_gb=args.memory_gb,
-                    tmpfs_gb=args.tmpfs_gb,
-                    no_overflow=args.no_overflow,
                     routing=args.routing,
                     agcoord=args.agcoord,
-                    docs_exemption=args.docs_exemption,
                     claude_symlink=args.claude_symlink,
                     tools=args.tools,
+                    param_args=args.params,
                     stealth=args.stealth,
                     force_claude_symlink=args.force_claude_symlink,
                     save_config=args.save_config,

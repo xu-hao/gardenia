@@ -24,12 +24,13 @@ MANAGED_END = "<!-- gardenia:end -->"
 
 SUPPORTED_CLIENTS: tuple[str, ...] = ("codex", "claude", "agy")
 PLUGIN_SNIPPET_FILENAME = "AGENTS.snippet.md"
+PLUGIN_MANIFEST_FILENAME = "gardenia.plugin.toml"
+AGCOORD_CONFIG_FILENAME = "agcoord.toml"
 # Tool and plugin names double as path components and ``<!-- <name>:begin -->`` markers.
 ENTRY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 RESERVED_ENTRY_NAMES = frozenset({"gardenia"})
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
-DEFAULT_TMPFS_INODES = 262144
 
 
 @dataclass(frozen=True)
