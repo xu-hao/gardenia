@@ -46,6 +46,7 @@ install from is **host** configuration. Which tools a repository follows is **re
 configuration. Each tool stays standalone: it needs no `gardenia` dependency or callback,
 only an optional static file. The full schema is in the
 [CLI and schema reference](reference.md#host-tool-and-plugin-configuration-configtoml).
+For a complete repository blueprint, see [Creating a tool](creating-a-tool.md).
 
 The example below uses a private merge-gate toolkit named `hotgate`.
 
@@ -115,7 +116,7 @@ choices = ["standard", "strict"]
 
 ```toml
 gate = "bash scripts/check"
-tools = ["hotgate"]
+tools = ["agrein", "agroute", "agcoord", "hotgate"]
 
 [params.hotgate]
 profile = "strict"
@@ -130,13 +131,15 @@ leaving all other content in `AGENTS.md` alone:
 <!-- hotgate:end -->
 ```
 
-Removing a name from `tools` does not delete its block; delete it by hand.
+`tools` is the complete, ordered plugin selection, including built-ins. When omitted,
+it defaults to `["agrein", "agroute", "agcoord"]`; an explicit `tools = []` selects none.
+Choose either `agroute` or `howhard`, since `agroute` already wraps `howhard`.
+Selecting `agcoord` requires `agc` for gates and landing; omit it to run `gate` directly.
 
-The built-in plugins use the same mechanism without any `tools` entry: `agrein` always,
-`agroute` or `howhard` according to `routing`, and `agcoord` unless `agcoord = "none"`.
-Their blocks sit right after the `gardenia` block, come from each installed plugin's
-`AGENTS.snippet.md` (or the copy shipped inside `gardenia` when no installed plugin provides
-one), and are removed by `repo init` when a profile change deactivates them. See
+Each selected plugin contributes its `AGENTS.snippet.md`. Built-ins fall back to copies
+shipped inside `gardenia` when no installed plugin provides one. Removing a built-in name
+from `tools` makes `repo init` remove its block and `repo check` flag a stale block.
+Removing a custom tool leaves its block for manual cleanup. See
 [Managed `AGENTS.md` blocks](reference.md#managed-agentsmd-blocks).
 
 ### What each check reads
@@ -144,7 +147,7 @@ one), and are removed by `repo init` when a profile change deactivates them. See
 | Command | `gardenia` managed block | Sibling blocks | `[params]` | Host installation |
 | --- | --- | --- | --- | --- |
 | `gardenia repo check` | Exact match against the profile | Present, well formed, non-overlapping | Validated against the schemas this host can read | Read only for those schemas, never verified |
-| `gardenia check`, `gardenia repos check` | Same | Same, plus content compared with the snippet `repo init` would stamp on this host | Same | Verified for the declared tools |
+| `gardenia check`, `gardenia repos check` | Same | Same, plus content compared with the snippet `repo init` would stamp on this host | Same | Verified for custom tools; `gardenia check` also checks the built-in host stack |
 
 `repo render` and `repo check` read the host `config.toml` and plugin directories only to
 find parameter schemas. A missing plugin or broken host configuration never fails them, and

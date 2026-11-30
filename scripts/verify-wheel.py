@@ -99,14 +99,14 @@ with tempfile.TemporaryDirectory(prefix="gardenia-wheel-") as tmpdir:
     # An empty HOME and PATH keep the render from inspecting this machine's agent clients.
     (root / "home").mkdir()
     rendered = subprocess.check_output(
-        [str(gardenia_bin), "repo", "render", "--gate", "pytest -q", "--param", "gardenia.changelog=false"],
+        [str(gardenia_bin), "repo", "render", "--gate", "pytest -q", "--no-tools", "--param", "gardenia.changelog=false"],
         cwd=root,
         env={"HOME": str(root / "home"), "PATH": str(root / "home")},
         text=True,
     )
     assert "<!-- gardenia:begin -->" in rendered
     assert "<!-- gardenia:end -->" in rendered
-    assert "elsewhere, run `pytest -q` and merge via the forge" in rendered
+    assert "Run `pytest -q` before every merge, and merge via the forge only after it passes." in rendered
     assert "CHANGELOG.md" not in rendered
 
 print(f"Verified gardenia {expected} sdist and clean installed wheel")

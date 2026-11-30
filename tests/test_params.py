@@ -177,10 +177,10 @@ VALID = '[params.hotgate]\ncommand = "make"\n'
     [
         (VALID + "[params.ghost]\nx = 1\n", "params:ghost", "Unknown plugin 'ghost'"),
         (VALID + "[params.ghost]\n", "params:ghost", "Unknown plugin 'ghost'"),
-        # howhard is a built-in, but routing = "agroute" leaves it inactive.
+        # Built-ins are inactive when the explicit tools list selects only hotgate.
         (VALID + "[params.howhard]\nx = 1\n", "params:howhard", "Unknown plugin 'howhard'"),
         (VALID + 'colour = "red"\n', "params:hotgate", "Unknown parameter 'hotgate.colour'"),
-        (VALID + "[params.agrein]\nx = 1\n", "params:agrein", "Unknown parameter 'agrein.x'"),
+        (VALID + "[params.agrein]\nx = 1\n", "params:agrein", "Unknown plugin 'agrein'"),
         ("", "params:hotgate", "Missing required parameter 'hotgate.command'"),
         (VALID + 'level = "2"\n', "params:hotgate", "'hotgate.level' must be of type int"),
         (VALID + "level = true\n", "params:hotgate", "'hotgate.level' must be of type int"),

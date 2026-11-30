@@ -81,10 +81,15 @@ Initialize the repository and save its profile to `gardenia.toml`:
 ```sh
 gardenia repo init \
   --gate "bash scripts/check" \
-  --routing agroute \
-  --agcoord auto \
+  --tools agrein,agroute,agcoord \
   --save-config
 ```
+
+The default plugin list is `tools = ["agrein", "agroute", "agcoord"]`. Selecting
+`agcoord` requires `agc` for gates and landing. To use a direct gate, select
+`--tools agrein,agroute`; to start with no plugin blocks, use `--no-tools`.
+`--tool hotgate` adds a plugin to the current list, while `--tools` replaces it.
+An existing profile keeps its exact list when no selection flag is passed.
 
 What `gardenia repo init` does:
 

@@ -29,7 +29,8 @@ The built-in tools and plugins can be extended or overridden per host. The path 
 
 A missing file means built-in defaults only. Unknown keys, wrong types, duplicate names,
 and unsupported sources fail with exit code `2` before any host mutation. See the
-[`hotgate` example](host-vs-repo.md#custom-and-private-tools).
+[`hotgate` example](host-vs-repo.md#custom-and-private-tools) and the
+[Creating a tool guide](creating-a-tool.md).
 
 An entry whose `name` matches a built-in (`howhard`, `agroute`, `agcoord` tools;
 `agrein`, `agcoord`, `howhard`, `agroute` plugins) overrides only the keys it sets,
@@ -189,35 +190,29 @@ sibling `<!-- <name>:begin --> ... <!-- <name>:end -->` block per active plugin 
 
 | Block | Present when | Content |
 | --- | --- | --- |
-| `gardenia` | always (outside stealth mode) | Rendered from the repository profile alone: issue and `/var/tmp` worktree rules, behavioral testing and `CHANGELOG.md` entries (`[params.gardenia] changelog`), the documentation-only exemption (`[params.gardenia] docs_exemption`), the gate rule (`gate`, `agcoord`), hermetic tests, and approval rules. |
-| `agrein` | always | The plugin's `AGENTS.snippet.md`. |
-| `agroute` | `routing = "agroute"` | The plugin's `AGENTS.snippet.md`. |
-| `howhard` | `routing = "howhard"` | The plugin's `AGENTS.snippet.md`. |
-| `agcoord` | `agcoord = "auto"` or `"required"` | The plugin's `AGENTS.snippet.md`. |
+| `gardenia` | always (outside stealth mode) | Rendered from the repository profile alone: issue and `/var/tmp` worktree rules, behavioral testing and `CHANGELOG.md` entries (`[params.gardenia] changelog`), the documentation-only exemption (`[params.gardenia] docs_exemption`), the gate rule (`gate`, `tools`), hermetic tests, and approval rules. |
+| `agrein`, `agroute`, `howhard`, `agcoord` | listed in `tools` | The plugin's `AGENTS.snippet.md`, with an offline built-in fallback. |
 | `<tool>` | listed in `tools` | The tool plugin's `AGENTS.snippet.md` (no built-in fallback). |
 
-Listing a built-in name in `tools` keeps its block regardless of `routing` or `agcoord`
-(for example `tools = ["howhard"]` alongside `routing = "agroute"`). Tool usage, CLI flags,
-and step-by-step procedures stay in each plugin's installed skills. Gate resource claims
-are `agc` settings, so the block never lists them; keep them in the repository's
-`agcoord.toml`. The gate rule renders according to `agcoord`; for the default profile
-(`auto`) it is:
+The default selection is `["agrein", "agroute", "agcoord"]`. Explicit `tools` replaces
+that list, including `tools = []`. Names must be unique, and `agroute` and `howhard`
+cannot be selected together because `agroute` already wraps `howhard`. Sibling names
+follow the list order. Tool usage, CLI flags, and procedures stay in installed skills.
+Gate resource claims belong in `agcoord.toml`.
 
-```markdown
-- Gate through `agc run` / `agc land <pr>` where `agc` is available; elsewhere, run `bash scripts/check` and merge via the forge after it passes.
-```
-
-With `agcoord = "required"`:
+When `agcoord` is in `tools`, the gate rule always requires `agc`:
 
 ```markdown
 - Gate and land only through `agc run` / `agc land <pr>`.
 ```
 
-With `agcoord = "none"`:
+When `agcoord` is absent, the rule uses the configured `gate`:
 
 ```markdown
 - Run `bash scripts/check` before every merge, and merge via the forge only after it passes.
 ```
+
+There is no automatic fallback to a direct gate when `agc` is missing or unavailable.
 
 ## `gardenia host check`
 
@@ -316,7 +311,7 @@ alone, with component `agents-md:<name>`:
 - A malformed block is an `error`. A block is malformed when its markers are unpaired,
   repeated, or out of order, when it is empty, when it contains another block marker, or
   when it sits inside the `gardenia` block.
-- A missing block for a name in `tools` is an `error`, because only a host with the plugin
+- A missing block for a custom name in `tools` is an `error`, because only a host with the plugin
   can stamp it.
 - A missing block for an active built-in plugin is a `warning`, because `repo init` can
   always stamp it offline.
@@ -359,11 +354,16 @@ Shared profile options:
 | --- | --- | --- |
 | `--repo PATH` | current Git top-level | Target Git repository (`repo render` also works outside a Git repo using defaults when `--repo` is omitted). |
 | `--gate CMD` | `bash scripts/check` | Full validation command for checks and landing. |
-| `--routing MODE` | `agroute` | `agroute` (stamp the `agroute` block), `howhard` (stamp the `howhard` block), or `none` (neither). |
-| `--agcoord MODE` | `auto` | `auto` (gate through `agc` where available, directly elsewhere), `required` (always through `agc`), or `none` (direct gate). `auto` and `required` also stamp the `agcoord` block. |
 | `--claude-symlink` / `--no-claude-symlink` | enabled | Manage `CLAUDE.md -> AGENTS.md`. |
-| `--tool NAME` | profile `tools` | Declare a tool with its own `AGENTS.md` block. Repeatable; when passed, replaces the profile's list. Add `--save-config` or `--stealth` to persist it. |
+| `--tools NAMES` | profile `tools`, or `agrein,agroute,agcoord` | Replace the complete plugin list. Comma-separated or repeatable; preserves order and deduplicates flag entries. |
+| `--tool NAME` | no additions | Add a plugin to the current or `--tools` list. Repeatable; existing names are not duplicated. |
+| `--no-tools` | off | Select an empty list. Cannot be combined with `--tool` or `--tools`. |
 | `--param PLUGIN.KEY=VALUE` | profile `[params]` | Set one [plugin parameter](#typed-plugin-parameters). Repeatable; merges over the profile per key. Add `--save-config` or `--stealth` to persist it. |
+
+With no selection flags, the existing profile's `tools` is preserved exactly. Use
+`--save-config` or `--stealth` with `repo init` to persist flag changes; serialization
+always writes `tools`, including an empty list. `repo render` uses the same selection
+rules without writing files. The former `--routing` and `--agcoord` flags are removed.
 
 Additional `gardenia repo init` options:
 
@@ -381,9 +381,9 @@ Additional `gardenia repo init` options:
 from the resolved [`AGENTS.snippet.md`](#agentssnippetmd-resolution), reading the host's
 installed plugin roots to do so. An existing block is replaced in place; a new block is
 inserted right after the preceding managed block (the `gardenia` block, then each sibling
-in table order), so everything outside the managed blocks keeps its position. It removes
+in `tools` order), so everything outside the managed blocks keeps its position. It removes
 the block of a built-in plugin the profile no longer activates, but never removes a block
-for a name dropped from `tools`. If a snippet cannot be resolved or is invalid, the command
+for a custom name dropped from `tools`. If a snippet cannot be resolved or is invalid, the command
 still succeeds, leaves that block untouched, adds a `warnings` entry, and lists the name in
 `unresolved_tools`. Malformed markers for any of these blocks, or an invalid host
 `config.toml`, fail with exit `2` before anything is written. The JSON result lists the
@@ -446,13 +446,13 @@ repo-level error entries rather than aborting the fleet check.
 gardenia repos check [--root PATH] [--repo PATH ...] [--max-depth INT] [--strict] [--json]
 ```
 
-For repositories whose profile declares `tools`, `repos check` also verifies that each tool
+For custom entries in `tools`, `repos check` also verifies that each tool
 is configured on this host, that its CLI meets `min_version`, and that its plugin is
 installed and enabled for the detected clients (`"scope": "host"`). Outside stealth mode, it
 warns with component `agents-md:<name>` when a declared tool's or active built-in plugin's
 block differs from the snippet `repo init` would stamp on this host (the installed copy, or
 the built-in fallback), and errors when an installed snippet file is unusable. An invalid
-host `config.toml` becomes a `host-config` error on repositories that declare `tools` only;
+host `config.toml` becomes a `host-config` error on repositories that select custom tools;
 built-in block comparison is then skipped.
 
 Emits `gardenia-repos-check-v1` JSON and exits `0` when all repositories pass or `1`
@@ -535,14 +535,15 @@ refuses a submission without a command. The sweep then fails closed (`gate_faile
 the `agc` message in the log) and publishes nothing. `gardenia host check` does not detect
 this, so do not add `agcoord.toml` to a swept repository until your `agc` supports it.
 
-Direct runs (`agcoord = "none"`, or `auto` without a usable `agc`) always use the profile
-`gate`.
+Direct runs (when `agcoord` is absent from `tools`) always use the profile `gate`.
+When selected, `agcoord` requires `agc`; a missing binary or failed coordinator command
+fails the upgrade without falling back to a direct gate.
 
 #### Gate bypass under `--no-upgrade-locks`
 
 When `--no-upgrade-locks` is combined with `--sync-policy` (the default policy setting), the
 gate, `agc run`, and virtualenv provisioning are skipped, and `used_agcoord` is `false`, in
-two cases. `agcoord = "required"` does not require `agc` for a skipped gate.
+two cases. Selecting `agcoord` does not require `agc` for a skipped gate.
 
 | Condition after policy sync | Result | `upgrade_actions` entry |
 | --- | --- | --- |
@@ -588,10 +589,8 @@ invalid types are rejected.
 
 ```toml
 gate = "bash scripts/check"
-routing = "agroute"      # "agroute" | "howhard" | "none"; selects the agroute or howhard block
-agcoord = "auto"         # "auto" | "required" | "none"; "auto"/"required" add the agcoord block
 claude_symlink = true
-# tools = ["hotgate"]    # sibling AGENTS.md blocks; unique names, never "gardenia"
+tools = ["agrein", "agroute", "agcoord"]  # complete selection; add "hotgate" here to opt in
 
 [params.gardenia]        # optional; see "Typed plugin parameters"
 changelog = true
@@ -601,9 +600,21 @@ docs_exemption = true
 # command = "make check"
 ```
 
-`gate`, `routing`, `agcoord`, `claude_symlink`, `tools`, and `params` are the only keys.
+`gate`, `claude_symlink`, `tools`, and `params` are the only keys.
 Put gate resource claims in `agcoord.toml` and other per-plugin settings in
 `[params.<plugin>]`. Tables must come after the top-level keys, as TOML requires.
+
+### Migrating the former selection keys
+
+Delete top-level `routing` and `agcoord`; they now produce a migration error (exit `2`
+on `repo init` / `repo render`). List every desired plugin in `tools` instead. For the
+previous default stack, use `["agrein", "agroute", "agcoord"]`. For standalone `howhard`
+routing with a direct gate, use `["agrein", "howhard"]`. To disable all plugin blocks,
+use `[]`. Omission selects the default stack, so always write an explicit empty list
+when opting out. `agcoord` in the list now requires `agc`, with no `auto` escape hatch.
+
+After editing the profile, run `gardenia repo init` to refresh `AGENTS.md`. Removed
+built-ins are cleaned up automatically; removed custom tool blocks need manual cleanup.
 
 ## Host repository registry schema (`repos.toml`)
 

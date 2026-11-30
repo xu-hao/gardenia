@@ -18,7 +18,13 @@ from gardenia.host import (
     verify_repo_tools,
 )
 from gardenia.models import CHECK_FORMAT, Finding, GardeniaError, compute_ok
-from gardenia.repo import check_repo, init_repo, render_repo, try_resolve_git_repo
+from gardenia.repo import (
+    BUILTIN_SIBLING_TOOLS,
+    check_repo,
+    init_repo,
+    render_repo,
+    try_resolve_git_repo,
+)
 from gardenia.repos import (
     GATE_TIMEOUT_SECONDS,
     add_repos,
@@ -34,19 +40,6 @@ from gardenia.repos import (
 def _add_profile_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", default=None, help="Target Git repository path (default: current Git top-level).")
     parser.add_argument("--gate", default=None, help="Repository validation command (default: 'bash scripts/check').")
-    parser.add_argument(
-        "--routing",
-        choices=("agroute", "howhard", "none"),
-        default=None,
-        help="Worker delegation routing layer (default: agroute).",
-    )
-    parser.add_argument(
-        "--agcoord",
-        choices=("auto", "required", "none"),
-        default=None,
-        help="AGCoord coordination policy (default: auto).",
-    )
-
     claude_sym = parser.add_mutually_exclusive_group()
     claude_sym.add_argument(
         "--claude-symlink",
@@ -62,12 +55,18 @@ def _add_profile_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Do not create or require CLAUDE.md -> AGENTS.md symlink.",
     )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--tools", action="append", default=None, metavar="NAMES",
+        help="Replace the plugin list (comma-separated or repeatable; order is preserved).",
+    )
+    selection.add_argument(
+        "--no-tools", action="store_true",
+        help="Select no plugins; cannot be combined with --tool or --tools.",
+    )
     parser.add_argument(
-        "--tool",
-        dest="tools",
-        action="append",
-        default=None,
-        help="Declare a host-configured tool with its own AGENTS.md block (repeatable; replaces the profile list).",
+        "--tool", dest="add_tools", action="append", default=[], metavar="NAME",
+        help="Add a plugin to the existing or --tools list (repeatable).",
     )
     parser.add_argument(
         "--param",
@@ -80,6 +79,19 @@ def _add_profile_flags(parser: argparse.ArgumentParser) -> None:
             "[params] tables)."
         ),
     )
+
+
+def _selected_tools(args: argparse.Namespace) -> list[str] | None:
+    if args.no_tools:
+        if args.add_tools:
+            raise GardeniaError("--no-tools cannot be combined with --tool.", exit_code=2)
+        return []
+    if args.tools is None:
+        return None
+    names = [name.strip() for value in args.tools for name in value.split(",")]
+    if any(not name for name in names):
+        raise GardeniaError("--tools requires non-empty names; use --no-tools for an empty list.", exit_code=2)
+    return names
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -574,7 +586,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config = tracked["config"]
                 if config["valid"]:
                     tools = config["values"]["tools"]
-                    builtin = [name for name in tracked["sibling_blocks"] if name not in tools]
+                    builtin = [name for name in tools if name in BUILTIN_SIBLING_TOOLS]
+                    tools = [name for name in tools if name not in BUILTIN_SIBLING_TOOLS]
                     params = config["values"]["params"]
                     inventory = HostInventory()
                     tool_findings: list[Finding] = []
@@ -676,10 +689,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = render_repo(
                     repo_path=args.repo,
                     gate=args.gate,
-                    routing=args.routing,
-                    agcoord=args.agcoord,
                     claude_symlink=args.claude_symlink,
-                    tools=args.tools,
+                    tools=_selected_tools(args),
+                    add_tools=args.add_tools,
                     param_args=args.params,
                 )
                 if want_json:
@@ -694,10 +706,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = init_repo(
                     repo_path=args.repo,
                     gate=args.gate,
-                    routing=args.routing,
-                    agcoord=args.agcoord,
                     claude_symlink=args.claude_symlink,
-                    tools=args.tools,
+                    tools=_selected_tools(args),
+                    add_tools=args.add_tools,
                     param_args=args.params,
                     stealth=args.stealth,
                     force_claude_symlink=args.force_claude_symlink,

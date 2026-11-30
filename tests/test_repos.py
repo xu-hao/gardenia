@@ -49,7 +49,7 @@ def _init_repo_with_bare_origin(
     *,
     gate: str = "bash scripts/check",
     gate_body: str = "#!/usr/bin/env bash\nset -euo pipefail\necho 'check ok'\n",
-    agcoord: str = "auto",
+    tools: str | None = None,
     docs_exemption: bool = True,
     extra_files: dict[str, str] | None = None,
     stale_agents: bool = False,
@@ -77,8 +77,7 @@ def _init_repo_with_bare_origin(
             str(repo),
             "--gate",
             gate,
-            "--agcoord",
-            agcoord,
+            *(["--tools", tools] if tools is not None else []),
             "--param",
             f"gardenia.docs_exemption={'true' if docs_exemption else 'false'}",
             "--save-config",
@@ -483,7 +482,7 @@ def test_repos_upgrade_validation_dry_run_and_up_to_date_keeps_primary_untouched
 
     repo = init_git_repo(tmp_path / "clean-local", env)
     write_executable(repo / "scripts" / "check", "#!/usr/bin/env bash\nset -euo pipefail\necho 'ok'\n")
-    run_cli(["repo", "init", "--repo", str(repo), "--agcoord", "none", "--save-config"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(repo), "--tools", "agrein,agroute", "--save-config"], cwd=tmp_path, env=env)
     _git(repo, env, "add", "-A")
     _git(repo, env, "commit", "-m", "Add gardenia policy")
 
@@ -566,7 +565,7 @@ def test_repos_upgrade_changes_verified_and_land_with_agc_and_docs_exemption(tmp
         tmp_path,
         "repo-docs",
         env,
-        agcoord="auto",
+        tools="agrein,agroute,agcoord",
         docs_exemption=True,
         stale_agents=True,
     )
@@ -575,7 +574,7 @@ def test_repos_upgrade_changes_verified_and_land_with_agc_and_docs_exemption(tmp
         tmp_path,
         "repo-lock",
         env,
-        agcoord="auto",
+        tools="agrein,agroute,agcoord",
         docs_exemption=True,
         extra_files={"uv.lock": "version = 1\n"},
         stale_agents=True,
@@ -741,7 +740,7 @@ def test_repos_upgrade_cargo_and_pyproject_venv_paths(tmp_path: Path) -> None:
     cargo_repo = init_git_repo(tmp_path / "rust-repo", env)
     write_executable(cargo_repo / "scripts" / "check", "#!/usr/bin/env bash\nset -euo pipefail\necho ok\n")
     (cargo_repo / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(cargo_repo), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(cargo_repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(cargo_repo, env, "add", "-A")
     _git(cargo_repo, env, "commit", "-m", "Init rust repo")
 
@@ -754,7 +753,7 @@ def test_repos_upgrade_cargo_and_pyproject_venv_paths(tmp_path: Path) -> None:
         '[project]\nname = "demo"\nversion = "0.1.0"\n\n[project.optional-dependencies]\ntest = ["pytest"]\n',
         encoding="utf-8",
     )
-    run_cli(["repo", "init", "--repo", str(py_repo), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(py_repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(py_repo, env, "add", "-A")
     _git(py_repo, env, "commit", "-m", "Init py repo")
 
@@ -804,7 +803,7 @@ def test_repos_upgrade_gate_failed_saves_isolated_log_and_deduplicates_issues(tm
         "broken-repo",
         env,
         gate_body="#!/usr/bin/env bash\nset -euo pipefail\necho 'FAIL: regression in dep X' >&2\nexit 1\n",
-        agcoord="none",
+        tools="agrein,agroute",
     )
 
     wt_root = tmp_path / "wt-root"
@@ -876,7 +875,7 @@ def test_repos_upgrade_agcoord_required_missing_and_human_outputs(tmp_path: Path
 
     repo = init_git_repo(tmp_path / "req-agc", env)
     write_executable(repo / "scripts" / "check", "#!/usr/bin/env bash\nexit 0\n")
-    run_cli(["repo", "init", "--repo", str(repo), "--agcoord", "required", "--save-config"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(repo), "--tools", "agrein,agroute,agcoord", "--save-config"], cwd=tmp_path, env=env)
     _git(repo, env, "add", "-A")
     _git(repo, env, "commit", "-m", "Require agc")
 
@@ -950,7 +949,7 @@ def test_repos_upgrade_uv_seed_multi_extras_and_dependency_groups(tmp_path: Path
     )
     (multi_repo / "docs").mkdir(parents=True, exist_ok=True)
     (multi_repo / "docs" / "requirements.txt").write_text("alabaster>=1\n", encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(multi_repo), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(multi_repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(multi_repo, env, "add", "-A")
     _git(multi_repo, env, "commit", "-m", "Init multi-extra repo")
 
@@ -966,7 +965,7 @@ def test_repos_upgrade_uv_seed_multi_extras_and_dependency_groups(tmp_path: Path
     )
     (dev_docs_repo / "docs").mkdir(parents=True, exist_ok=True)
     (dev_docs_repo / "docs" / "requirements.txt").write_text("sphinx>=8\n", encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(dev_docs_repo), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(dev_docs_repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(dev_docs_repo, env, "add", "-A")
     _git(dev_docs_repo, env, "commit", "-m", "Init dev-only repo")
 
@@ -1049,14 +1048,14 @@ def test_repos_upgrade_pep735_dependency_groups_without_project(tmp_path: Path) 
     )
     (agrein_like / "docs").mkdir(parents=True, exist_ok=True)
     (agrein_like / "docs" / "requirements.txt").write_text("sphinx>=8\nfuro\n", encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(agrein_like), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(agrein_like), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(agrein_like, env, "add", "-A")
     _git(agrein_like, env, "commit", "-m", "Init PEP 735 tool repo")
 
     empty_no_project = init_git_repo(tmp_path / "empty-no-project", env)
     write_executable(empty_no_project / "scripts" / "check", "#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n")
     (empty_no_project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(empty_no_project), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(empty_no_project), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(empty_no_project, env, "add", "-A")
     _git(empty_no_project, env, "commit", "-m", "Init empty tool pyproject")
 
@@ -1105,7 +1104,7 @@ def test_repos_upgrade_pep735_dependency_groups_without_project(tmp_path: Path) 
         'dev = [{include-group = "a"}]\n',
         encoding="utf-8",
     )
-    run_cli(["repo", "init", "--repo", str(cyclic), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(cyclic), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(cyclic, env, "add", "-A")
     _git(cyclic, env, "commit", "-m", "Init cyclic dependency groups")
 
@@ -1194,7 +1193,7 @@ def test_repos_upgrade_pre_gate_changed_files_ignores_gate_debris_and_stages_onl
         "clean-debris",
         env,
         gate_body=debris_gate,
-        agcoord="none",
+        tools="agrein,agroute",
         stale_agents=False,
     )
     drifted_repo, bare_drifted = _init_repo_with_bare_origin(
@@ -1202,7 +1201,7 @@ def test_repos_upgrade_pre_gate_changed_files_ignores_gate_debris_and_stages_onl
         "drifted-debris",
         env,
         gate_body=debris_gate,
-        agcoord="auto",
+        tools="agrein,agroute,agcoord",
         docs_exemption=True,
         stale_agents=True,
     )
@@ -1275,7 +1274,7 @@ def test_repos_upgrade_gate_timeout_cli_forwarding_and_validation(tmp_path: Path
         repo / "scripts" / "check",
         f"#!/usr/bin/env bash\n{sys.executable!r} -c 'import time; time.sleep(2)'\n",
     )
-    run_cli(["repo", "init", "--repo", str(repo), "--agcoord", "none", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(repo, env, "add", "-A")
     _git(repo, env, "commit", "-m", "Init slow gate repo")
 
@@ -1352,7 +1351,7 @@ def test_repos_upgrade_leaves_gate_and_resources_to_agcoord_toml_when_present(
         "gated",
         env,
         gate_body=f"#!/usr/bin/env bash\necho ran >> '{profile_marker}'\n",
-        agcoord="required",
+        tools="agrein,agroute,agcoord",
         docs_exemption=False,
         extra_files=extra_files,
         stale_agents=True,
@@ -1389,7 +1388,7 @@ def test_repos_upgrade_fails_closed_when_agc_cannot_read_agcoord_toml(tmp_path: 
         tmp_path,
         "needs-newer-agc",
         env,
-        agcoord="required",
+        tools="agrein,agroute,agcoord",
         docs_exemption=False,
         extra_files={"agcoord.toml": '[gate]\ncommand = "bash scripts/check"\n'},
         stale_agents=True,
@@ -1487,7 +1486,7 @@ def test_repos_upgrade_no_upgrade_locks_still_provisions_pyproject_venv_for_gate
             name,
             env,
             gate_body=gate_body,
-            agcoord="none",
+            tools="agrein,agroute",
             docs_exemption=False,
             stale_agents=True,
             extra_files={"pyproject.toml": pyproject, "Cargo.lock": "version = 3\n"},
@@ -1554,19 +1553,19 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
 
     synced, _ = _make(
         "synced",
-        agcoord="required",
+        tools="agrein,agroute,agcoord",
         docs_exemption=False,
         extra_files={"pyproject.toml": '[dependency-groups]\ntest = ["pytest>=8"]\n'},
     )
-    exempt_auto, bare_auto = _make("exempt-auto", agcoord="auto", stale_agents=True)
-    exempt_required, bare_required = _make("exempt-required", agcoord="required", stale_agents=True)
-    skippable = [synced, exempt_auto, exempt_required]
+    exempt_direct, bare_direct = _make("exempt-direct", tools="agrein,agroute", stale_agents=True)
+    exempt_required, bare_required = _make("exempt-required", tools="agrein,agroute,agcoord", stale_agents=True)
+    skippable = [synced, exempt_direct, exempt_required]
 
     def _assert_skipped(by_name: dict[str, dict], exempt_status: str) -> None:
         assert by_name["synced"]["status"] == "up_to_date"
         assert by_name["synced"]["changed_files"] == []
         assert "skip_gate:up_to_date" in by_name["synced"]["upgrade_actions"]
-        for name in ("exempt-auto", "exempt-required"):
+        for name in ("exempt-direct", "exempt-required"):
             assert by_name[name]["status"] == exempt_status
             assert by_name[name]["changed_files"] == ["AGENTS.md"]
             assert "skip_gate:docs_exemption" in by_name[name]["upgrade_actions"]
@@ -1574,7 +1573,7 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
         assert not gate_marker.exists()
         assert _read_jsonl(uv_log) == []
 
-    # 1. No agc on PATH at all: even agcoord = "required" repos succeed because nothing is gated.
+    # 1. No agc on PATH at all: even repos selecting agcoord succeed because nothing is gated.
     _assert_skipped(_run_upgrade(tmp_path, env, skippable, "--no-upgrade-locks"), "changes_verified")
 
     # 2. With a healthy agc available, neither agc run nor agc land is invoked, with or without --land.
@@ -1584,7 +1583,7 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
 
     landed = _run_upgrade(tmp_path, env, skippable, "--no-upgrade-locks", "--land")
     _assert_skipped(landed, "landed")
-    for name, bare in (("exempt-auto", bare_auto), ("exempt-required", bare_required)):
+    for name, bare in (("exempt-direct", bare_direct), ("exempt-required", bare_required)):
         entry = landed[name]
         assert entry["land_method"] == "gh_pr_merge_docs_exemption"
         assert entry["issue_url"]
@@ -1596,8 +1595,8 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
     _assert_no_upgrade_leftovers(tmp_path, env, skippable)
 
     # 3. Controls: the gate still runs without docs_exemption, for gate-only sweeps, and by default.
-    strict, _ = _make("strict", agcoord="none", docs_exemption=False, stale_agents=True)
-    gate_only, _ = _make("gate-only", agcoord="none")
+    strict, _ = _make("strict", tools="agrein,agroute", docs_exemption=False, stale_agents=True)
+    gate_only, _ = _make("gate-only", tools="agrein,agroute")
     for repo, flags in (
         (strict, ("--no-upgrade-locks",)),
         (gate_only, ("--no-sync-policy", "--no-upgrade-locks")),
@@ -1662,7 +1661,7 @@ def test_repos_upgrade_commits_candidate_before_gate_and_discards_gate_debris(tm
         "clean-candidate",
         env,
         gate_body=clean_gate,
-        agcoord="auto",
+        tools="agrein,agroute,agcoord",
         docs_exemption=False,
         stale_agents=True,
     )
@@ -1698,7 +1697,7 @@ def test_repos_upgrade_discards_venv_install_debris_before_gate(tmp_path: Path) 
         "install-debris",
         env,
         gate_body='#!/usr/bin/env bash\nset -euo pipefail\ntest -z "$(git status --porcelain)"\n',
-        agcoord="none",
+        tools="agrein,agroute",
         extra_files={"pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\n'},
     )
 

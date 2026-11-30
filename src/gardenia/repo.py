@@ -46,12 +46,10 @@ from gardenia.params import (
 if TYPE_CHECKING:
     from gardenia.host import SnippetResolution
 
-ALLOWED_ROUTING = ("agroute", "howhard", "none")
-ALLOWED_AGCOORD = ("auto", "required", "none")
-# Built-in plugins that may own a sibling ``AGENTS.md`` block, in stamping order.
+# Built-in plugins that may own a sibling ``AGENTS.md`` block, in cleanup order.
 BUILTIN_SIBLING_TOOLS = ("agrein", "agroute", "howhard", "agcoord")
 
-CONFIG_KEYS = frozenset({"gate", "routing", "agcoord", "claude_symlink", "tools", "params"})
+CONFIG_KEYS = frozenset({"gate", "claude_symlink", "tools", "params"})
 
 _ANY_BLOCK_MARKER_RE = re.compile(r"<!--\s*[A-Za-z0-9][A-Za-z0-9._-]*:(?:begin|end)\s*-->")
 
@@ -61,10 +59,8 @@ class RepoProfile:
     """Tracked repository profile controlling managed AGENTS.md instructions."""
 
     gate: str = "bash scripts/check"
-    routing: str = "agroute"
-    agcoord: str = "auto"
     claude_symlink: bool = True
-    tools: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ("agrein", "agroute", "agcoord")
     # Explicit ``[params.<plugin>]`` values only; schema defaults are applied when resolved.
     params: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
@@ -73,16 +69,6 @@ class RepoProfile:
 
         if not isinstance(self.gate, str) or not self.gate.strip():
             raise GardeniaError("Repo profile 'gate' must be a non-empty string.", exit_code=2)
-        if self.routing not in ALLOWED_ROUTING:
-            raise GardeniaError(
-                f"Repo profile 'routing' must be one of: {', '.join(ALLOWED_ROUTING)}.",
-                exit_code=2,
-            )
-        if self.agcoord not in ALLOWED_AGCOORD:
-            raise GardeniaError(
-                f"Repo profile 'agcoord' must be one of: {', '.join(ALLOWED_AGCOORD)}.",
-                exit_code=2,
-            )
         if not isinstance(self.claude_symlink, bool):
             raise GardeniaError("Repo profile 'claude_symlink' must be a boolean.", exit_code=2)
         if not isinstance(self.tools, tuple) or any(
@@ -94,6 +80,12 @@ class RepoProfile:
             )
         if len(set(self.tools)) != len(self.tools):
             raise GardeniaError("Repo profile 'tools' must not contain duplicate names.", exit_code=2)
+        if "agroute" in self.tools and "howhard" in self.tools:
+            raise GardeniaError(
+                "Repo profile 'tools' must not contain both 'agroute' and 'howhard': "
+                "agroute already wraps howhard. Choose one routing plugin.",
+                exit_code=2,
+            )
         reserved = sorted(set(self.tools) & RESERVED_ENTRY_NAMES)
         if reserved:
             raise GardeniaError(f"Repo profile 'tools' must not list reserved name(s): {', '.join(reserved)}.", exit_code=2)
@@ -185,6 +177,15 @@ def try_resolve_git_repo(
 
 
 def _parse_profile_table(table: dict[str, Any], source_label: str) -> RepoProfile:
+    removed = sorted(set(table) & {"routing", "agcoord"})
+    if removed:
+        raise GardeniaError(
+            f"Removed top-level key(s) in {source_label}: {', '.join(removed)}. "
+            'Built-in plugins (agrein, agroute, howhard, agcoord) now belong in tools = [...]. '
+            'For the default stack, use tools = ["agrein", "agroute", "agcoord"]. '
+            'Listing agcoord requires agc; omit it to run the gate directly.',
+            exit_code=2,
+        )
     unknown = sorted(set(table.keys()) - CONFIG_KEYS)
     if unknown:
         raise GardeniaError(
@@ -371,19 +372,16 @@ def merge_profile_overrides(
     base: RepoProfile,
     *,
     gate: str | None = None,
-    routing: str | None = None,
-    agcoord: str | None = None,
     claude_symlink: bool | None = None,
     tools: list[str] | tuple[str, ...] | None = None,
+    add_tools: Sequence[str] = (),
 ) -> RepoProfile:
     """Overlay explicit CLI flags onto a loaded RepoProfile and validate."""
 
     merged = RepoProfile(
         gate=base.gate if gate is None else gate,
-        routing=base.routing if routing is None else routing,
-        agcoord=base.agcoord if agcoord is None else agcoord,
         claude_symlink=base.claude_symlink if claude_symlink is None else claude_symlink,
-        tools=base.tools if tools is None else tuple(dict.fromkeys(tools)),
+        tools=tuple(dict.fromkeys((*(base.tools if tools is None else tools), *add_tools))),
         params=base.params,
     )
     merged.validate()
@@ -401,43 +399,24 @@ def render_gardenia_toml(profile: RepoProfile, *, stealth: bool = False) -> str:
             else "# Tracked repository profile managed by gardenia."
         ),
         f"gate = {toml_string(profile.gate)}",
-        f"routing = {toml_string(profile.routing)}",
-        f"agcoord = {toml_string(profile.agcoord)}",
         f"claude_symlink = {toml_value(profile.claude_symlink)}",
+        f"tools = {toml_value(list(profile.tools))}",
     ]
-    if profile.tools:
-        lines.append(f"tools = {toml_value(list(profile.tools))}")
     lines.extend(render_params_toml(profile.params))
     lines.append("")
     return "\n".join(lines)
 
 
-def builtin_sibling_tools(profile: RepoProfile) -> tuple[str, ...]:
-    """Return the built-in plugins whose sibling block the profile activates.
-
-    ``agrein`` is always active, ``routing`` selects ``agroute`` or ``howhard``, and an
-    ``agcoord`` mode other than ``"none"`` selects ``agcoord``.
-    """
-
-    names = ["agrein"]
-    if profile.routing in ("agroute", "howhard"):
-        names.append(profile.routing)
-    if profile.agcoord != "none":
-        names.append("agcoord")
-    return tuple(names)
-
-
 def sibling_block_names(profile: RepoProfile) -> tuple[str, ...]:
-    """Return every expected sibling block: active built-ins first, then declared ``tools``."""
+    """Return the selected plugins in profile order."""
 
-    return tuple(dict.fromkeys((*builtin_sibling_tools(profile), *profile.tools)))
+    return profile.tools
 
 
 def inactive_builtin_tools(profile: RepoProfile) -> tuple[str, ...]:
     """Return built-in plugin names whose sibling block the profile does not expect."""
 
-    expected = set(sibling_block_names(profile))
-    return tuple(name for name in BUILTIN_SIBLING_TOOLS if name not in expected)
+    return tuple(name for name in BUILTIN_SIBLING_TOOLS if name not in profile.tools)
 
 
 def render_managed_block(profile: RepoProfile) -> str:
@@ -479,15 +458,10 @@ def render_managed_block(profile: RepoProfile) -> str:
             "  gate; verify the PR file list and diff, then merge via the forge."
         )
 
-    if profile.agcoord == "none":
-        bullets.append(f"- Run `{gate}` before every merge, and merge via the forge only after it passes.")
-    elif profile.agcoord == "required":
+    if "agcoord" in profile.tools:
         bullets.append("- Gate and land only through `agc run` / `agc land <pr>`.")
     else:
-        bullets.append(
-            "- Gate through `agc run` / `agc land <pr>` where `agc` is available; elsewhere, run "
-            f"`{gate}` and merge via the forge after it passes."
-        )
+        bullets.append(f"- Run `{gate}` before every merge, and merge via the forge only after it passes.")
 
     bullets.extend(
         [
@@ -1029,7 +1003,7 @@ def _check_sibling_blocks(
             remediation = "Repair the marker pair in AGENTS.md, then run: gardenia repo init"
         elif state["present"]:
             continue
-        elif name in profile.tools:
+        elif name not in BUILTIN_SIBLING_TOOLS:
             message = f"AGENTS.md is missing the '{begin}' / '{end}' block for declared tool '{name}'."
             remediation = "gardenia repo init  # on a host with the plugin installed"
         else:
@@ -1280,10 +1254,9 @@ def render_repo(
     *,
     repo_path: str | os.PathLike[str] | None = None,
     gate: str | None = None,
-    routing: str | None = None,
-    agcoord: str | None = None,
     claude_symlink: bool | None = None,
     tools: list[str] | tuple[str, ...] | None = None,
+    add_tools: Sequence[str] = (),
     param_args: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -1311,10 +1284,9 @@ def render_repo(
     profile = merge_profile_overrides(
         base_profile,
         gate=gate,
-        routing=routing,
-        agcoord=agcoord,
         claude_symlink=claude_symlink,
         tools=tools,
+        add_tools=add_tools,
     )
     resolutions = _resolve_plugins_read_only(profile, effective_env)
     profile = _apply_param_args(profile, param_args, resolutions)
@@ -1474,10 +1446,9 @@ def init_repo(
     *,
     repo_path: str | os.PathLike[str] | None = None,
     gate: str | None = None,
-    routing: str | None = None,
-    agcoord: str | None = None,
     claude_symlink: bool | None = None,
     tools: list[str] | tuple[str, ...] | None = None,
+    add_tools: Sequence[str] = (),
     param_args: Sequence[str] | None = None,
     stealth: bool = False,
     force_claude_symlink: bool = False,
@@ -1529,10 +1500,9 @@ def init_repo(
     profile = merge_profile_overrides(
         cfg["profile"],
         gate=gate,
-        routing=routing,
-        agcoord=agcoord,
         claude_symlink=claude_symlink,
         tools=tools,
+        add_tools=add_tools,
     )
 
     from gardenia.host import resolve_tool_snippets
