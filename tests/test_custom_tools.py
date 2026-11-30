@@ -550,7 +550,7 @@ def test_repo_init_stamps_refreshes_and_preserves_sibling_blocks(tmp_path: Path)
     (repo / "AGENTS.md").write_text("# Rules\n\nKeep me.\n", encoding="utf-8")
 
     data = _cli_json(
-        ["repo", "init", "--repo", str(repo), "--tool", "hotgate", "--save-config", "--no-register"],
+        ["repo", "init", "--repo", str(repo), "--tools", "hotgate", "--save-config", "--no-register"],
         cwd=tmp_path,
         env=host.env,
     )
@@ -619,7 +619,7 @@ def test_repo_check_and_render_are_deterministic_without_host_state(tmp_path: Pa
     assert without_host["ok"] is True, without_host["findings"]
     assert without_host["findings"] == with_host["findings"]
     assert without_host["repo"]["tracked"]["sibling_blocks"] == {
-        name: {"present": True, "malformed": False} for name in ("agrein", "agroute", "agcoord", "hotgate")
+        name: {"present": True, "malformed": False} for name in ("hotgate",)
     }
     rendered = _cli_json(["repo", "render", "--repo", str(repo)], cwd=tmp_path, env=bare_env)
     assert rendered["profile"]["tools"] == ["hotgate"]
@@ -792,7 +792,7 @@ def _status(repo: Path, env: dict[str, str]) -> str:
 def test_stealth_profile_never_touches_tracked_files(tmp_path: Path) -> None:
     host = _hotgate_host(tmp_path)
     repo = init_git_repo(tmp_path / "external", host.env)
-    args = ["repo", "init", "--repo", str(repo), "--stealth", "--tool", "hotgate", "--gate", "make test"]
+    args = ["repo", "init", "--repo", str(repo), "--stealth", "--tools", "hotgate", "--gate", "make test"]
 
     preview = _cli_json([*args, "--dry-run"], cwd=tmp_path, env=host.env)
     profile_path = repo / ".git" / "gardenia" / "gardenia.toml"
@@ -901,7 +901,7 @@ def _managed_tool_repo(
     tmp_path: Path, host: HotgateHost, name: str, extra_files: dict[str, str] | None = None
 ) -> Path:
     files = {"gardenia.toml": 'tools = ["hotgate"]\n', **(extra_files or {})}
-    repo, _ = _init_repo_with_bare_origin(tmp_path, name, host.env, agcoord="none", extra_files=files)
+    repo, _ = _init_repo_with_bare_origin(tmp_path, name, host.env, extra_files=files)
     return repo
 
 

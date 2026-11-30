@@ -4,6 +4,17 @@ All notable changes to `gardenia` are documented in this file.
 
 ## Unreleased
 
+- **Breaking profile change:** unified all plugin selection under `tools = [...]`.
+  Removed top-level `routing` / `agcoord` and their CLI flags; old profiles receive a
+  migration error. Omission defaults to `["agrein", "agroute", "agcoord"]`, while explicit
+  lists (including `[]`) are preserved and always serialized. `--tools` replaces the list,
+  `--tool` adds entries, and `--no-tools` clears it. Selecting both `agroute` and `howhard`
+  is rejected. Selected `agcoord` always requires `agc`, with no automatic direct-gate
+  fallback; deselected built-in blocks are cleaned up by `repo init` (#44).
+- Added `docs/creating-a-tool.md`, a practical standalone three-host plugin guide covering
+  manifests, CLI versions, repository snippets, typed parameters, isolated validation,
+  and host/repository registration (#44).
+
 - Added Gardenia's `agcoord.toml` with local-only check and landing defaults. The
   stamped `agcoord` guidance and built-in fallback now tell agents to use repository
   defaults reported by `agc repo-config` (`#42`).

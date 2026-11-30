@@ -16,7 +16,6 @@ from typing import Any, Mapping, Sequence
 
 from gardenia import __version__
 from gardenia.host import (
-    BROKER_PROBE_TIMEOUT_SECONDS,
     HostInventory,
     load_host_config,
     verify_builtin_blocks,
@@ -37,6 +36,7 @@ from gardenia.models import (
     run_cmd,
 )
 from gardenia.repo import (
+    BUILTIN_SIBLING_TOOLS,
     RepoProfile,
     check_repo,
     extract_managed_block,
@@ -710,7 +710,8 @@ def check_repos(
         findings = res["findings"]
         tracked = res["repo"]["tracked"]
         tools = tracked["config"]["values"]["tools"]
-        builtin = [name for name in tracked["sibling_blocks"] if name not in tools]
+        builtin = [name for name in tools if name in BUILTIN_SIBLING_TOOLS]
+        tools = [name for name in tools if name not in BUILTIN_SIBLING_TOOLS]
         params = tracked["config"]["values"]["params"]
         if tracked["config"]["valid"] and (tools or (builtin and not tracked["stealth"])):
             repo_root = Path(tracked["root"])
@@ -840,31 +841,17 @@ def _agc_worker_args(checkout: Path, gate: str) -> list[str]:
     return [*AGC_FALLBACK_ARGS, "--", "bash", "-lc", gate]
 
 
-def _should_use_agc(profile: RepoProfile, *, cwd: Path, env: Mapping[str, str]) -> tuple[bool, str | None]:
+def _should_use_agc(profile: RepoProfile, *, env: Mapping[str, str]) -> tuple[bool, str | None]:
     """Determine whether to route gate/land commands through ``agc``.
 
     Returns ``(use_agc, error_message_or_none)``.
     """
 
-    if profile.agcoord == "none":
+    if "agcoord" not in profile.tools:
         return False, None
-
-    agc_bin = shutil.which("agc", path=env.get("PATH"))
-    if profile.agcoord == "required":
-        if agc_bin is None:
-            return False, "Repository profile sets agcoord='required', but 'agc' was not found on PATH."
-        return True, None
-
-    # agcoord == "auto"
-    if not sys.platform.startswith("linux") or agc_bin is None:
-        return False, None
-    probe = run_cmd(
-        [agc_bin, "--json", "list", "--limit", "1"],
-        cwd=cwd,
-        timeout=BROKER_PROBE_TIMEOUT_SECONDS,
-        env=env,
-    )
-    return probe.ok, None
+    if shutil.which("agc", path=env.get("PATH")) is None:
+        return False, "Repository tools include 'agcoord', but 'agc' was not found on PATH."
+    return True, None
 
 
 def _resolve_base_ref(repo_root: Path, env: Mapping[str, str]) -> tuple[str | None, bool, str | None]:
@@ -1552,7 +1539,7 @@ def _plan_single_repo_upgrade(
             steps.append("upgrade_cargo_lock")
     if (git_info.root / "pyproject.toml").is_file() and not (git_info.root / "uv.lock").is_file():
         steps.append("provision_pyproject_venv")
-    use_agc, agc_err = _should_use_agc(profile, cwd=git_info.root, env=env)
+    use_agc, agc_err = _should_use_agc(profile, env=env)
     steps.append(f"run_gate:{'agc' if use_agc else 'direct'}:{profile.gate}")
     if land:
         steps.append("land_verified_changes")
@@ -1796,7 +1783,7 @@ def _execute_single_repo_upgrade(
                     )
 
             # Decide agcoord policy for profile.gate.
-            use_agc, agc_err = _should_use_agc(profile, cwd=wt_dir, env=gate_env)
+            use_agc, agc_err = _should_use_agc(profile, env=gate_env)
             if agc_err:
                 return _error_result(
                     str(repo_root),

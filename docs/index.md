@@ -296,7 +296,11 @@ your machine and first repository.
 
 quickstart
 host-vs-repo
+creating-a-tool
 ```
+
+- [Creating a tool](creating-a-tool.md) — standalone CLI, three-host plugin manifests,
+  repository snippets, typed parameters, and isolated validation.
 
 ## Architecture & Reference
 

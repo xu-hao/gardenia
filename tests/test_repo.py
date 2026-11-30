@@ -28,7 +28,7 @@ DEFAULT_BLOCK = """\
 - Docs-only changes (every path `README.md`, `CHANGELOG.md`, `AGENTS.md`, Markdown in `docs/`, or
   a `docs/assets/` `.png`/`.svg` with provenance in `docs/assets/README.md`) skip tests and the
   gate; verify the PR file list and diff, then merge via the forge.
-- Gate through `agc run` / `agc land <pr>` where `agc` is available; elsewhere, run `bash scripts/check` and merge via the forge after it passes.
+- Gate and land only through `agc run` / `agc land <pr>`.
 - Never put private project names, machine-local paths, or other repositories' issue links in
   tracked files, commits, or pull requests.
 - PyPI uploads and live host or production changes need explicit owner approval per operation.
@@ -69,17 +69,13 @@ def test_repo_render_default_block_is_compact_and_free_of_tool_tutorials(tmp_pat
     assert data["sibling_blocks"] == ["agrein", "agroute", "agcoord"]
 
 
-def test_repo_render_follows_profile_parameters_and_routing_modes(tmp_path: Path) -> None:
+def test_repo_render_follows_profile_parameters_and_tools(tmp_path: Path) -> None:
     env, _, _ = make_isolated_env(tmp_path)
 
     required = _render(
         [
             "--gate",
             "pytest -q",
-            "--routing",
-            "agroute",
-            "--agcoord",
-            "required",
             "--param",
             "gardenia.docs_exemption=false",
             "--tool",
@@ -96,15 +92,15 @@ def test_repo_render_follows_profile_parameters_and_routing_modes(tmp_path: Path
     assert "Docs-only" not in block
     assert required["sibling_blocks"] == ["agrein", "agroute", "agcoord", "hotgate"]
 
-    howhard = _render(["--routing", "howhard", "--agcoord", "none"], tmp_path, env)
+    howhard = _render(["--tools", "agrein,howhard"], tmp_path, env)
     assert "agc run" not in howhard["managed_block"] and "agc land" not in howhard["managed_block"]
     assert "- Run `bash scripts/check` before every merge, and merge via the forge only after it passes.\n" in (
         howhard["managed_block"]
     )
     assert howhard["sibling_blocks"] == ["agrein", "howhard"]
 
-    bare = _render(["--routing", "none", "--agcoord", "none"], tmp_path, env)
-    assert bare["sibling_blocks"] == ["agrein"]
+    bare = _render(["--no-tools"], tmp_path, env)
+    assert bare["sibling_blocks"] == []
     for data in (required, howhard, bare):
         assert not any(fragment in data["managed_block"] for fragment in TOOL_TUTORIAL_FRAGMENTS)
         for name in data["sibling_blocks"]:
@@ -259,7 +255,7 @@ def test_repo_check_reads_pyproject_tool_gardenia_and_validates_optional_tomls(t
     env, _, _ = make_isolated_env(tmp_path)
     repo = init_git_repo(tmp_path / "repo", env)
     (repo / "pyproject.toml").write_text(
-        '[tool.gardenia]\ngate = "pytest -q"\nrouting = "howhard"\nagcoord = "none"\n',
+        '[tool.gardenia]\ngate = "pytest -q"\ntools = ["agrein", "howhard"]\n',
         encoding="utf-8",
     )
     (repo / "howhard.toml").write_text("[invalid\n", encoding="utf-8")
@@ -322,8 +318,8 @@ def test_repo_init_stamps_builtin_blocks_offline_and_follows_profile_changes(tmp
     assert {a["status"] for a in json.loads(again.stdout)["actions"]} == {"skipped"}
     assert agents.read_text(encoding="utf-8") == text
 
-    # Switching routing and agcoord is visible offline before re-stamping.
-    (repo / "gardenia.toml").write_text('routing = "howhard"\nagcoord = "none"\n', encoding="utf-8")
+    # Switching tools is visible offline before re-stamping.
+    (repo / "gardenia.toml").write_text('tools = ["agrein", "howhard"]\n', encoding="utf-8")
     drifted = run_cli(["repo", "check", "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
     assert drifted.returncode == 0, drifted.stdout
     assert _findings(json.loads(drifted.stdout)) == [
@@ -359,7 +355,7 @@ def test_repo_init_refuses_malformed_builtin_markers_before_writing(tmp_path: Pa
     env, _, _ = make_isolated_env(tmp_path)
     repo = init_git_repo(tmp_path / "repo", env)
     # agroute is inactive under this profile, yet its broken markers still block the write.
-    (repo / "gardenia.toml").write_text('routing = "none"\n', encoding="utf-8")
+    (repo / "gardenia.toml").write_text('tools = ["agrein", "agcoord"]\n', encoding="utf-8")
     original = "# Rules\n\n<!-- agroute:begin -->\nunterminated\n"
     (repo / "AGENTS.md").write_text(original, encoding="utf-8")
 
@@ -367,3 +363,87 @@ def test_repo_init_refuses_malformed_builtin_markers_before_writing(tmp_path: Pa
     assert proc.returncode == 2
     assert "Malformed agroute markers" in json.loads(proc.stdout)["error"]
     assert (repo / "AGENTS.md").read_text(encoding="utf-8") == original
+
+
+def test_repo_tools_selection_round_trips_and_cleans_all_builtins(tmp_path: Path) -> None:
+    import tomllib
+
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+
+    def initialize(*flags: str) -> dict:
+        proc = run_cli(
+            ["repo", "init", "--repo", str(repo), "--save-config", "--no-register", "--json", *flags],
+            cwd=tmp_path, env=env,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        result = json.loads(proc.stdout)
+        stored = tomllib.loads((repo / "gardenia.toml").read_text())
+        assert stored["tools"] == result["profile"]["tools"] == result["sibling_blocks"]
+        return result
+
+    assert initialize()["profile"]["tools"] == ["agrein", "agroute", "agcoord"]
+    assert initialize("--tools", "agcoord,howhard", "--tools", "agrein")["sibling_blocks"] == [
+        "agcoord", "howhard", "agrein",
+    ]
+    assert initialize()["sibling_blocks"] == ["agcoord", "howhard", "agrein"]
+    assert initialize("--tools", "howhard")["sibling_blocks"] == ["howhard"]
+    assert initialize("--tool", "agrein", "--tool", "agrein")["sibling_blocks"] == ["howhard", "agrein"]
+
+    # Removing every built-in is diagnosed before init and cleaned up by init.
+    (repo / "gardenia.toml").write_text('tools = []\n')
+    checked = run_cli(["repo", "check", "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
+    assert {f["component"] for f in json.loads(checked.stdout)["findings"] if f["severity"] == "warning"} == {
+        "agents-md:agrein", "agents-md:howhard",
+    }
+    assert initialize()["sibling_blocks"] == []
+    text = (repo / "AGENTS.md").read_text()
+    assert all(f"<!-- {name}:begin -->" not in text for name in BUILTIN_SNIPPETS)
+    assert initialize("--tool", "agcoord")["sibling_blocks"] == ["agcoord"]
+    assert initialize("--no-tools")["sibling_blocks"] == []
+    assert initialize()["sibling_blocks"] == []
+    assert run_cli(["repo", "check", "--repo", str(repo), "--strict"], cwd=tmp_path, env=env).returncode == 0
+
+
+def test_repo_tool_flags_are_consistent_for_init_and_render(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+    cases = [
+        ([], ["agrein", "agroute", "agcoord"]),
+        (["--tool", "hotgate"], ["agrein", "agroute", "agcoord", "hotgate"]),
+        (["--tools", "howhard", "--tool", "agcoord"], ["howhard", "agcoord"]),
+        (["--tools", "agcoord, agrein", "--tools", "howhard"], ["agcoord", "agrein", "howhard"]),
+        (["--no-tools"], []),
+    ]
+    for command in ("init", "render"):
+        for flags, expected in cases:
+            proc = run_cli(["repo", command, "--repo", str(repo), "--json", *flags], cwd=tmp_path, env=env)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert json.loads(proc.stdout)["profile"]["tools"] == expected
+        for flags in (
+            ["--no-tools", "--tool", "agrein"], ["--no-tools", "--tools", "agrein"],
+            ["--tools", ""], ["--tools", "agrein,"], ["--tools", "agroute,howhard"],
+            ["--routing", "agroute"], ["--agcoord", "auto"],
+        ):
+            proc = run_cli(["repo", command, "--repo", str(repo), *flags], cwd=tmp_path, env=env)
+            assert proc.returncode == 2, (flags, proc.stdout, proc.stderr)
+
+
+def test_repo_rejects_removed_keys_and_conflicting_routing_plugins(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+    for filename, prefix in (("gardenia.toml", ""), ("pyproject.toml", "[tool.gardenia]\n")):
+        config = repo / filename
+        for invalid, message in (
+            ('routing = "agroute"', "now belong in tools = [...]"),
+            ('agcoord = "auto"', "now belong in tools = [...]"),
+            ('tools = ["agroute", "howhard"]', "agroute already wraps howhard"),
+            ('tools = ["agrein", "agrein"]', "duplicate names"),
+        ):
+            config.write_text(prefix + invalid + "\n")
+            for command in ("init", "render"):
+                proc = run_cli(["repo", command, "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
+                assert proc.returncode == 2
+                assert message in json.loads(proc.stdout)["error"]
+            assert not (repo / "AGENTS.md").exists()
+        config.unlink()
