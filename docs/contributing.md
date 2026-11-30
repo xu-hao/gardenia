@@ -13,11 +13,14 @@ uv venv --python 3.12 /var/tmp/agrein-gardenia-N-venv
 uv pip install --python /var/tmp/agrein-gardenia-N-venv/bin/python -e '.[test,docs]'
 ```
 
-Run the full validation gate through `agcoord` on Linux (using integer bytes for memory
-claims):
+Run the full validation gate through `agcoord` on Linux. Use `agc repo-config` to
+verify the repository's `agcoord.toml` defaults. Checks and landings run locally with
+4 CPUs and 4 GiB of memory. A check can request tmpfs with `--resource tmpfs=<bytes>`,
+using the configured memory claim and default inode allowance. Pass the command
+explicitly to `agc run`:
 
 ```sh
-agc run --label "<short plain-English summary>" --no-overflow --resource cpu=4 --resource memory=4294967296 -- bash scripts/check
+agc run --label "Gardenia validation" -- bash scripts/check
 ```
 
 `scripts/check` runs:
@@ -36,10 +39,11 @@ Update affected canonical documents, `gardenia.toml` / `AGENTS.md` (via
 `gardenia repo init --allow-worktree` inside a ticket worktree if policy changes), and
 `CHANGELOG.md` for user-facing changes.
 
-Gate and publish pull requests atomically through one `agc land` command:
+Gate and publish pull requests atomically through one `agc land` command.
+The repository config supplies the `bash scripts/check` gate:
 
 ```sh
-agc land <pr> --label "land #<pr> <short summary>" --no-overflow --resource cpu=4 --resource memory=4294967296 -- bash scripts/check
+agc land <pr> --label "Land Gardenia changes"
 ```
 
 Documentation-only changes follow the narrower exemption in `AGENTS.md`. End changed

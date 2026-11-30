@@ -4,6 +4,9 @@ All notable changes to `gardenia` are documented in this file.
 
 ## Unreleased
 
+- Added Gardenia's `agcoord.toml` with local-only check and landing defaults. The
+  stamped `agcoord` guidance and built-in fallback now tell agents to use repository
+  defaults reported by `agc repo-config` (`#42`).
 - **Breaking profile change:** removed the `cpu`, `memory_gb`, `tmpfs_gb`, `no_overflow`,
   and `docs_exemption` profile keys and the `--cpu`, `--memory-gb`, `--tmpfs-gb`,
   `--no-overflow` / `--allow-overflow`, and `--docs-exemption` / `--no-docs-exemption`
