@@ -66,7 +66,8 @@ def _effective_home(env: Mapping[str, str]) -> Path:
     return Path.home()
 
 
-def _effective_agroute_config_path(env: Mapping[str, str]) -> Path:
+def effective_agroute_config_path(env: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if env is None else env
     override = env.get("AGROUTE_USER_CONFIG")
     if override:
         return Path(override)
@@ -957,7 +958,7 @@ def _inspect_agroute_config(
     env: Mapping[str, str],
     findings: list[Finding],
 ) -> dict[str, Any]:
-    config_path = _effective_agroute_config_path(env)
+    config_path = effective_agroute_config_path(env)
     if not config_path.is_file():
         return {
             "path": str(config_path),
@@ -1262,6 +1263,7 @@ def setup_host(
     min_remaining_credit: float | None = None,
     overwrite_config: bool = False,
     with_agcoord: bool = False,
+    validate_existing_config: bool = False,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     platform: str | None = None,
@@ -1298,6 +1300,9 @@ def setup_host(
                 exit_code=2,
             )
 
+        if validate_existing_config and state["clients"][client]["error"]:
+            raise GardeniaError(f"Cannot inspect {client} plugins: {state['clients'][client]['error']}")
+
     # Validate broker preconditions upfront before any mutation.
     broker_state = state["broker"]
     broker_enforced = bool(broker_state.get("enforced"))
@@ -1322,7 +1327,10 @@ def setup_host(
     write_reserve_config = any(
         val is not None for val in (reserve_pct, host_reserve_credit, min_remaining_credit)
     )
-    reserve_config_path = _effective_agroute_config_path(effective_env)
+    reserve_config_path = effective_agroute_config_path(effective_env)
+    reserves = state["agroute_config"]
+    if validate_existing_config and reserves["valid"] is False and not (write_reserve_config and overwrite_config):
+        raise GardeniaError(f"Invalid host agroute config at {reserve_config_path}: {reserves['error']}")
     if write_reserve_config and reserve_config_path.exists() and not overwrite_config:
         raise GardeniaError(
             f"Refusing to overwrite existing host agroute config at {reserve_config_path}. "

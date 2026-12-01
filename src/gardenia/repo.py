@@ -119,6 +119,24 @@ def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return dict(os.environ if env is None else env)
 
 
+def detect_default_gate(repo_root: Path) -> str:
+    """Choose the first recognizable validation command for a new profile."""
+    for filename, command in (
+        ("scripts/check", "bash scripts/check"),
+        ("pyproject.toml", "pytest"), ("pytest.ini", "pytest"), ("setup.py", "pytest"),
+        ("Cargo.toml", "cargo test"), ("package.json", "npm test"), ("go.mod", "go test ./..."),
+    ):
+        if (repo_root / filename).is_file():
+            return command
+    makefile = repo_root / "Makefile"
+    if makefile.is_file():
+        rules = makefile.read_text(encoding="utf-8", errors="replace")
+        for target in ("check", "test"):
+            if re.search(rf"^{target}[ \t]*:", rules, re.MULTILINE):
+                return f"make {target}"
+    return "bash scripts/check"
+
+
 def resolve_git_repo(
     repo_path: str | os.PathLike[str] | None = None,
     *,
@@ -1453,6 +1471,7 @@ def init_repo(
     stealth: bool = False,
     force_claude_symlink: bool = False,
     save_config: bool = False,
+    validate_existing_markers: bool = False,
     allow_worktree: bool = False,
     register: bool | None = None,
     dry_run: bool = False,
@@ -1524,6 +1543,18 @@ def init_repo(
     gardenia_toml_path = git_info.root / "gardenia.toml"
     rendered_toml: str | None = None
 
+    existing_agents = None
+    if (validate_existing_markers or not stealth_active) and agents_path.is_file():
+        existing_agents = agents_path.read_text(encoding="utf-8")
+    if validate_existing_markers and existing_agents:
+        # Check the original text before replacing the managed block can hide a nested marker.
+        managed, malformed = extract_managed_block(existing_agents)
+        if malformed or (managed and _ANY_BLOCK_MARKER_RE.search(managed[len(MANAGED_BEGIN):-len(MANAGED_END)])):
+            raise GardeniaError("Malformed gardenia markers in AGENTS.md.")
+        for name in (*sibling_block_names(profile), *inactive_builtin_tools(profile)):
+            if extract_sibling_block(existing_agents, name)[1]:
+                raise _malformed_sibling_error(name)
+
     if stealth_active:
         rendered_toml = render_gardenia_toml(profile, stealth=True)
         if stealth_path.is_file() and profile == cfg["profile"]:
@@ -1546,7 +1577,6 @@ def init_repo(
                 )
             )
     else:
-        existing_agents = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else None
         updated_agents = apply_managed_block(existing_agents, block)
         # 1. AGENTS.md managed block, then one sibling block per declared tool.
         _plan_agents_md_action(
