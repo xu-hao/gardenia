@@ -19,6 +19,63 @@ gardenia --version
 
 Prints `gardenia 0.3.0` and exits `0`.
 
+Running bare `gardenia` prints an onboarding overview and command cheat sheet and exits 0.
+
+## `gardenia init`
+
+Set up the workstation and the selected repository together. With no `--repo`, init
+uses the current Git checkout if present. Outside Git it performs host setup alone.
+An explicit non-Git target is a usage error. Init previews the repository and validates
+the host plan before applying either. After host installation it resolves plugin
+snippets again, so a plugin missing from the preview can supply its installed instructions.
+
+| Options | Behavior |
+| --- | --- |
+| `--repo PATH`, `--skip-host` | Select the repository or skip workstation setup. |
+| `--clients LIST`, `--installer auto\|uv\|pipx`, `--upgrade` | Configure detected or selected clients and install or upgrade host tools. |
+| `--broker auto\|user\|enforced\|skip`, `--force-broker`, `--with-agcoord` | Select the broker strategy, override broker refusal, or include AGCoord on non-Linux. |
+| `--reserve-pct N`, `--host-reserve-credit N`, `--min-remaining-credit N` | Set explicit reserves for each client. Specifying any one disables automatic defaults for the others. |
+| `--no-default-reserves`, `--overwrite-config` | Suppress automatic first-run reserves or allow replacement when writing explicit reserves. |
+| `--gate COMMAND`, `--param PLUGIN.KEY=VALUE` | Override the gate or set a typed plugin parameter (repeatable). |
+| `--tools NAMES`, `--tool NAME`, `--no-tools` | Replace the tool list (comma-separated or repeated), append a tool, or select none. |
+| `--claude-symlink`, `--no-claude-symlink`, `--force-claude-symlink` | Enable or disable the managed link, or replace a conflicting file. |
+| `--stealth`, `--save-config`, `--no-save-config` | Store a local stealth profile, explicitly persist a tracked profile, or skip writing the tracked config. |
+| `--allow-worktree`, `--register`, `--no-register` | Permit tracked edits in a linked worktree or control host registry enrollment. Primary checkouts register by default. Linked worktrees cannot register. |
+| `--dry-run`, `--json` | Preview both phases or emit the structured result. |
+
+Host setup creates initial reserves of 5% quota, $20 host reserve credit, and $5
+minimum remaining credit when no reserve flags were supplied. An existing config
+is preserved. The effective path is `$AGROUTE_USER_CONFIG` if set, otherwise
+`$XDG_CONFIG_HOME/agroute/config.toml` with `~/.config` as the default config home.
+
+For a repository without a profile, the first matching row determines the gate.
+
+| File or target | Gate |
+| --- | --- |
+| `scripts/check` | `bash scripts/check` |
+| `pyproject.toml`, `pytest.ini`, or `setup.py` | `pytest` |
+| `Cargo.toml` | `cargo test` |
+| `package.json` | `npm test` |
+| `go.mod` | `go test ./...` |
+| `Makefile` with a `check:` target, then a `test:` target | `make check` or `make test` |
+| No match | `bash scripts/check` |
+
+Without `CHANGELOG.md`, init sets `gardenia.changelog=false` unless explicitly set via
+`--param`. With no selection flags, new profiles use `agrein` and `agroute` (includes
+`howhard`), plus `agcoord` on Linux or with `--with-agcoord`. Init preserves an existing
+profile's gate, tools, and params unless explicitly overridden. Tracked mode saves
+`gardenia.toml` by default. A profile in `[tool.gardenia]` stays in `pyproject.toml`
+unless `--save-config` is explicit. Stealth profiles stay in Git’s local common directory.
+
+### `gardenia-init-v1` JSON
+
+The object contains `format` (`gardenia-init-v1`), `version` (Gardenia version),
+`ok` and `dry_run` (booleans), `host` (host setup result or null), `repo` (repo init
+result or null), and `warnings` (combined list of strings). Each completed or previewed
+phase includes its ordered `actions`. A failed host command returns exit 1 and skips
+repo execution. A precondition refusal returns exit 2 with `ok: false`, `error`, and
+`exit_code`.
+
 ## Host tool and plugin configuration (`config.toml`)
 
 The built-in tools and plugins can be extended or overridden per host. The path resolves as:

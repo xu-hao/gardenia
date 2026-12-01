@@ -2,6 +2,12 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- Run `gardenia init` inside a Git repository to configure the workstation and repository in one command. New repositories get a detected gate and a saved profile. Preview both phases with `--dry-run`.
+- Running `gardenia` without arguments now prints a short command guide and exits successfully.
+- The README and quickstart now lead with first-time setup and explain what each tool does for your coding agents.
+
 ## 0.3.0 — 2026-12-01
 
 - **Breaking profile change:** unified all plugin selection under `tools = [...]`.

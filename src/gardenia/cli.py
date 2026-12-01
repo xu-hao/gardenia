@@ -12,6 +12,7 @@ from gardenia import __version__
 from gardenia.host import (
     HostInventory,
     check_host,
+    effective_agroute_config_path,
     parse_clients_arg,
     setup_host,
     verify_builtin_blocks,
@@ -21,6 +22,9 @@ from gardenia.models import CHECK_FORMAT, Finding, GardeniaError, compute_ok
 from gardenia.repo import (
     BUILTIN_SIBLING_TOOLS,
     check_repo,
+    detect_default_gate,
+    load_repo_config,
+    resolve_git_repo,
     init_repo,
     render_repo,
     try_resolve_git_repo,
@@ -39,7 +43,7 @@ from gardenia.repos import (
 
 def _add_profile_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", default=None, help="Target Git repository path (default: current Git top-level).")
-    parser.add_argument("--gate", default=None, help="Repository validation command (default: 'bash scripts/check').")
+    parser.add_argument("--gate", default=None, help="Repository validation command.")
     claude_sym = parser.add_mutually_exclusive_group()
     claude_sym.add_argument(
         "--claude-symlink",
@@ -94,6 +98,91 @@ def _selected_tools(args: argparse.Namespace) -> list[str] | None:
     return names
 
 
+def _add_host_setup_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--clients", default=None, help="Comma-separated agent clients (codex,claude,agy).")
+    parser.add_argument(
+        "--installer",
+        choices=("auto", "uv", "pipx"),
+        default="auto",
+        help="Python CLI installer backend (default: auto).",
+    )
+    parser.add_argument(
+        "--broker",
+        choices=("auto", "user", "enforced", "skip"),
+        default="auto",
+        help="AGCoord host broker strategy on Linux (default: auto).",
+    )
+    parser.add_argument(
+        "--force-broker",
+        action="store_true",
+        default=False,
+        help="Allow --broker user over an active cgroup-v2 broker or override broker probe timeout refusal.",
+    )
+    parser.add_argument("--upgrade", action="store_true", default=False, help="Upgrade installed CLIs and plugins.")
+    parser.add_argument("--reserve-pct", type=float, default=None, help="Write host_reserve_pct to ~/.config/agroute/config.toml.")
+    parser.add_argument(
+        "--host-reserve-credit",
+        type=float,
+        default=None,
+        help="Write host_reserve_credit_usd to ~/.config/agroute/config.toml.",
+    )
+    parser.add_argument(
+        "--min-remaining-credit",
+        type=float,
+        default=None,
+        help="Write min_remaining_credit_usd to ~/.config/agroute/config.toml.",
+    )
+    parser.add_argument(
+        "--overwrite-config",
+        action="store_true",
+        default=False,
+        help="Allow overwriting an existing ~/.config/agroute/config.toml.",
+    )
+    parser.add_argument(
+        "--with-agcoord",
+        action="store_true",
+        default=False,
+        help="Include agcoord even on non-Linux platforms.",
+    )
+
+
+def _add_repo_init_flags(parser: argparse.ArgumentParser) -> None:
+    _add_profile_flags(parser)
+    parser.add_argument(
+        "--force-claude-symlink",
+        action="store_true",
+        default=False,
+        help="Replace an existing non-matching CLAUDE.md with a symlink to AGENTS.md.",
+    )
+    parser.add_argument(
+        "--stealth",
+        action="store_true",
+        default=False,
+        help="Store an untracked profile under <git-common-dir>/gardenia/ without modifying tracked files.",
+    )
+    parser.add_argument(
+        "--allow-worktree",
+        action="store_true",
+        default=False,
+        help="Allow running repo init inside a linked Git worktree.",
+    )
+    reg_group = parser.add_mutually_exclusive_group()
+    reg_group.add_argument(
+        "--register",
+        dest="register",
+        action="store_true",
+        default=None,
+        help="Register the repository in the host repos registry (default for primary checkouts; refused on linked worktrees).",
+    )
+    reg_group.add_argument(
+        "--no-register",
+        dest="register",
+        action="store_false",
+        default=None,
+        help="Do not register the repository in the host repos registry.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gardenia",
@@ -108,7 +197,17 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"gardenia {__version__}",
     )
 
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command")
+
+    onboarding = subparsers.add_parser("init", help="Set up this workstation and initialize the current repository.")
+    _add_host_setup_flags(onboarding)
+    _add_repo_init_flags(onboarding)
+    onboarding.add_argument("--skip-host", action="store_true", help="Skip workstation setup.")
+    onboarding.add_argument("--no-default-reserves", action="store_true", help="Skip automatic first-run quota reserves.")
+    onboarding.add_argument("--save-config", action=argparse.BooleanOptionalAction,
+                            help="Save gardenia.toml (default for tracked profiles outside pyproject.toml).")
+    onboarding.add_argument("--dry-run", action="store_true", help="Preview host and repository actions.")
+    onboarding.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
     # Top-level unified check
     check_parser = subparsers.add_parser(
@@ -145,51 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     host_check.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON.")
 
     host_setup = host_sub.add_parser("setup", help="Install or upgrade host CLIs, broker, user plugins, and reserve config.")
-    host_setup.add_argument("--clients", default=None, help="Comma-separated agent clients (codex,claude,agy).")
-    host_setup.add_argument(
-        "--installer",
-        choices=("auto", "uv", "pipx"),
-        default="auto",
-        help="Python CLI installer backend (default: auto).",
-    )
-    host_setup.add_argument(
-        "--broker",
-        choices=("auto", "user", "enforced", "skip"),
-        default="auto",
-        help="AGCoord host broker strategy on Linux (default: auto).",
-    )
-    host_setup.add_argument(
-        "--force-broker",
-        action="store_true",
-        default=False,
-        help="Allow --broker user over an active cgroup-v2 broker or override broker probe timeout refusal.",
-    )
-    host_setup.add_argument("--upgrade", action="store_true", default=False, help="Upgrade installed CLIs and plugins.")
-    host_setup.add_argument("--reserve-pct", type=float, default=None, help="Write host_reserve_pct to ~/.config/agroute/config.toml.")
-    host_setup.add_argument(
-        "--host-reserve-credit",
-        type=float,
-        default=None,
-        help="Write host_reserve_credit_usd to ~/.config/agroute/config.toml.",
-    )
-    host_setup.add_argument(
-        "--min-remaining-credit",
-        type=float,
-        default=None,
-        help="Write min_remaining_credit_usd to ~/.config/agroute/config.toml.",
-    )
-    host_setup.add_argument(
-        "--overwrite-config",
-        action="store_true",
-        default=False,
-        help="Allow overwriting an existing ~/.config/agroute/config.toml.",
-    )
-    host_setup.add_argument(
-        "--with-agcoord",
-        action="store_true",
-        default=False,
-        help="Include agcoord even on non-Linux platforms.",
-    )
+    _add_host_setup_flags(host_setup)
     host_setup.add_argument("--dry-run", action="store_true", default=False, help="Plan actions without mutating the host.")
     host_setup.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON.")
 
@@ -206,45 +261,12 @@ def build_parser() -> argparse.ArgumentParser:
     repo_check.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON.")
 
     repo_init = repo_sub.add_parser("init", help="Insert/update managed AGENTS.md block, CLAUDE.md symlink, and optional gardenia.toml.")
-    _add_profile_flags(repo_init)
-    repo_init.add_argument(
-        "--force-claude-symlink",
-        action="store_true",
-        default=False,
-        help="Replace an existing non-matching CLAUDE.md with a symlink to AGENTS.md.",
-    )
-    repo_init.add_argument(
-        "--stealth",
-        action="store_true",
-        default=False,
-        help="Store an untracked profile under <git-common-dir>/gardenia/ without modifying tracked files.",
-    )
+    _add_repo_init_flags(repo_init)
     repo_init.add_argument(
         "--save-config",
         action="store_true",
         default=False,
         help="Persist resolved profile settings to gardenia.toml.",
-    )
-    repo_init.add_argument(
-        "--allow-worktree",
-        action="store_true",
-        default=False,
-        help="Allow running repo init inside a linked Git worktree.",
-    )
-    reg_group = repo_init.add_mutually_exclusive_group()
-    reg_group.add_argument(
-        "--register",
-        dest="register",
-        action="store_true",
-        default=None,
-        help="Register the repository in the host repos registry (default for primary checkouts; refused on linked worktrees).",
-    )
-    reg_group.add_argument(
-        "--no-register",
-        dest="register",
-        action="store_false",
-        default=None,
-        help="Do not register the repository in the host repos registry.",
     )
     repo_init.add_argument("--dry-run", action="store_true", default=False, help="Plan edits without writing files.")
     repo_init.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON.")
@@ -559,6 +581,98 @@ def _emit_json(payload: dict[str, Any]) -> None:
     print(json.dumps(clean, indent=2))
 
 
+def _host_options(args: argparse.Namespace) -> dict[str, Any]:
+    return dict(
+        clients=parse_clients_arg(args.clients),
+        installer=args.installer,
+        broker=args.broker,
+        force_broker=args.force_broker,
+        upgrade=args.upgrade,
+        reserve_pct=args.reserve_pct,
+        host_reserve_credit=args.host_reserve_credit,
+        min_remaining_credit=args.min_remaining_credit,
+        overwrite_config=args.overwrite_config,
+        with_agcoord=args.with_agcoord,
+    )
+
+
+def _repo_options(args: argparse.Namespace) -> dict[str, Any]:
+    return dict(
+        repo_path=args.repo,
+        gate=args.gate,
+        claude_symlink=args.claude_symlink,
+        tools=_selected_tools(args),
+        add_tools=args.add_tools,
+        param_args=args.params,
+        stealth=args.stealth,
+        force_claude_symlink=args.force_claude_symlink,
+        save_config=args.save_config,
+        allow_worktree=args.allow_worktree,
+        register=args.register,
+    )
+
+
+def _onboard(args: argparse.Namespace) -> dict[str, Any]:
+    info = resolve_git_repo(args.repo) if args.repo is not None else try_resolve_git_repo(None)
+    options = _repo_options(args)
+    repo = None
+    if info is not None:
+        cfg = load_repo_config(info.root, info.git_common_dir)
+        options["repo_path"] = info.root
+        options["validate_existing_markers"] = True
+        if args.save_config is None:
+            options["save_config"] = not (args.stealth or cfg["stealth"] or cfg["source"] == "pyproject.toml")
+        if cfg["source"] == "defaults":
+            if args.gate is None:
+                options["gate"] = detect_default_gate(info.root)
+            if options["tools"] is None and not args.add_tools and not (sys.platform.startswith("linux") or args.with_agcoord):
+                options["tools"] = ["agrein", "agroute"]
+            params = args.params or []
+            if not (info.root / "CHANGELOG.md").is_file() and not any(p.startswith("gardenia.changelog=") for p in params):
+                options["param_args"] = [*params, "gardenia.changelog=false"]
+        # Validate repo edits before host installation. Re-resolve plugins after installation.
+        repo = init_repo(**options, dry_run=args.dry_run or not args.skip_host)
+
+    host = None
+    if not args.skip_host:
+        host_options = _host_options(args)
+        reserves = (args.reserve_pct, args.host_reserve_credit, args.min_remaining_credit)
+        if not args.no_default_reserves and reserves == (None, None, None) and not effective_agroute_config_path().exists():
+            host_options.update(reserve_pct=5.0, host_reserve_credit=20.0, min_remaining_credit=5.0)
+        # setup_host builds and validates its entire plan before executing its first action.
+        host = setup_host(**host_options, dry_run=args.dry_run, validate_existing_config=True)
+
+    ok = host is None or host["ok"]
+    if repo is not None and host is not None and not args.dry_run:
+        repo = init_repo(**options) if ok else None
+    return {
+        "format": "gardenia-init-v1", "version": __version__, "ok": ok, "dry_run": args.dry_run,
+        "host": host, "repo": repo,
+        "warnings": [warning for phase in (host, repo) if phase for warning in phase.get("warnings", [])],
+    }
+
+
+def _format_init_human(result: dict[str, Any]) -> list[str]:
+    host, repo = result["host"], result["repo"]
+    dry_run = result["dry_run"]
+    lines = _format_actions_human("Host setup", host["actions"], dry_run=dry_run) if host else ["Host setup skipped."]
+    if repo:
+        lines.extend(_format_actions_human(f"Repository init ({repo['root']})", repo["actions"], dry_run=dry_run))
+        tools = ["agroute (includes howhard)" if name == "agroute" else name for name in repo["profile"]["tools"]]
+        lines.append("Repository tools: " + (", ".join(tools) or "none"))
+    elif result["ok"]:
+        lines.append("Run gardenia init inside a Git repository to set it up.")
+        if host:
+            lines.append("Host routing: agroute (includes howhard)")
+    else:
+        lines.append("Repository setup skipped because host setup failed.")
+    lines.extend(f"Warning: {warning}" for warning in result["warnings"])
+    if result["ok"] and not dry_run:
+        lines.append("Next steps: Open claude, codex, or agy in your initialized repository. "
+                     "Run gardenia check to verify setup.")
+    return lines
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -569,6 +683,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     want_json = bool(getattr(args, "json", False))
 
     try:
+        if args.command is None:
+            print("Set up your coding agents and their repository workflow.\n"
+                  "  gardenia init      Set up this workstation and repository\n"
+                  "  gardenia check     Verify setup\n"
+                  "  agr tui / agc tui  Watch routing and jobs\n"
+                  "  gardenia host      Manage this workstation\n"
+                  "  gardenia repo      Manage one repository\n"
+                  "  gardenia repos     Manage registered repositories\n"
+                  "  gardenia --help    Explore commands and options")
+            return 0
+
+        if args.command == "init":
+            res = _onboard(args)
+            if want_json:
+                _emit_json(res)
+            else:
+                print("\n".join(_format_init_human(res)))
+            return 0 if res["ok"] else 1
+
         if args.command == "check":
             clients = parse_clients_arg(args.clients)
             host_res = check_host(
@@ -636,10 +769,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if ok else 1
 
         if args.command == "host":
-            clients = parse_clients_arg(args.clients)
             if args.host_command == "check":
                 res = check_host(
-                    clients=clients,
+                    clients=parse_clients_arg(args.clients),
                     with_agcoord=args.with_agcoord,
                     strict=args.strict,
                 )
@@ -653,19 +785,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0 if res["ok"] else 1
 
             if args.host_command == "setup":
-                res = setup_host(
-                    clients=clients,
-                    installer=args.installer,
-                    broker=args.broker,
-                    force_broker=args.force_broker,
-                    upgrade=args.upgrade,
-                    reserve_pct=args.reserve_pct,
-                    host_reserve_credit=args.host_reserve_credit,
-                    min_remaining_credit=args.min_remaining_credit,
-                    overwrite_config=args.overwrite_config,
-                    with_agcoord=args.with_agcoord,
-                    dry_run=args.dry_run,
-                )
+                res = setup_host(**_host_options(args), dry_run=args.dry_run)
                 if want_json:
                     _emit_json(res)
                 else:
@@ -703,20 +823,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if args.repo_command == "init":
-                res = init_repo(
-                    repo_path=args.repo,
-                    gate=args.gate,
-                    claude_symlink=args.claude_symlink,
-                    tools=_selected_tools(args),
-                    add_tools=args.add_tools,
-                    param_args=args.params,
-                    stealth=args.stealth,
-                    force_claude_symlink=args.force_claude_symlink,
-                    save_config=args.save_config,
-                    allow_worktree=args.allow_worktree,
-                    register=args.register,
-                    dry_run=args.dry_run,
-                )
+                res = init_repo(**_repo_options(args), dry_run=args.dry_run)
                 if want_json:
                     _emit_json(res)
                 else:
