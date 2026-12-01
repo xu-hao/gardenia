@@ -6,39 +6,34 @@
 :align: center
 ```
 
-When coding agents share a real repo, they can edit your main checkout, exhaust one subscription, or spend too much on a simple fix and too little on a hard one. Parallel tests can swamp your machine, and two PRs that pass separately can break `main` together. One command, `gardenia init`, sets up Claude Code, Codex, and Antigravity to work as a coordinated, self-routing team.
+**A digital artifact factory in a box.**
 
-## 60-second quickstart
+Scaling coding agents beyond a single chat window takes three things working together:
+
+- **Standardized workflow ([`agrein`](https://github.com/xu-hao/agrein)):** Turns individual agents from ad-hoc sessions into a repeatable production line — issue-isolated worktrees, bug-first reproduction, dependency DAGs for epics, and clean PR handoffs.
+- **Agent-agnostic routing & token optimization ([`agroute`](https://github.com/xu-hao/agroute) + [`howhard`](https://github.com/xu-hao/howhard)):** Interoperates across coding agents (`Claude Code`, `Codex`, `Antigravity`, and beyond), balances live usage limits, and learns the lightest model and effort level each task actually needs.
+- **Resource management & distributed compute ([`agcoord`](https://github.com/xu-hao/agcoord)):** Enforces local CPU and memory limits, overflows heavy or queued jobs onto remote/cloud runners, and lands concurrent PRs safely through a merge queue.
+
+One command — **`gardenia init`** — sets up your machine and repository so your coding agents run all three automatically, without leaking machine-local paths into Git (`agroute` wraps `howhard`, so the default Linux profile lists three plugins covering all four tools).
+
+## Quickstart
 
 ```sh
 uv tool install gardenia
 cd /path/to/your/repo && gardenia init
 ```
 
-Open `claude`, `codex`, or `agy` in that repo and ask for a feature or bug fix. Your agents follow the repository workflow automatically.
-
-## What problem does it solve?
-
-Gardenia installs tools for your coding agents on your machine. It adds compact guardrails to each repo’s `AGENTS.md` while keeping workstation paths out of Git.
-
-| When agents… | What happens automatically | Tool |
-| --- | --- | --- |
-| Edit your main checkout or skip bug reproduction | Work happens in an issue-specific worktree. A failing test captures the bug before the fix. | `agrein` |
-| Burn through one subscription | Available quota determines which clients can take the next task. | `agroute` |
-| Guess which model and effort a task needs | Past outcomes help match the task to a model and effort level. | `howhard` |
-| Compete for CPU and RAM or land conflicting PRs | Tests queue within resource limits and PRs pass their gate against the current target before merging. | `agcoord` |
-
-`agroute` wraps `howhard`, so the default Linux repository profile lists three plugins covering all four tools. To watch them work, open `agr tui` for routing and quota, or `agc tui` for jobs and merges where AGCoord is enabled.
+Open your coding agent (`claude`, `codex`, `agy`, etc.) in that repository and give it a task — your agents handle the rest. To watch live activity, run `agr tui` (routing & quotas) or `agc tui` (jobs, compute & merge queue).
 
 ## Commands
 
 | Command | When to use it |
 | --- | --- |
-| `gardenia init` | Set up your workstation and the current repo. |
+| `gardenia init` | Set up your workstation and the current repository. |
 | `gardenia check` | Verify setup and see what needs attention. |
 | `gardenia host` | Set up or inspect the workstation separately. |
-| `gardenia repo` | Initialize, render, or check one repo’s policy. |
-| `gardenia repos` | Register repositories, check a fleet, or plan upgrades. |
+| `gardenia repo` | Initialize, render, or check one repository's policy. |
+| `gardenia repos` | Register repositories, check a fleet, or run isolated-worktree upgrades. |
 
 ## Getting started
 
