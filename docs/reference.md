@@ -17,7 +17,7 @@
 gardenia --version
 ```
 
-Prints `gardenia 0.2.5` and exits `0`.
+Prints `gardenia 0.3.0` and exits `0`.
 
 ## Host tool and plugin configuration (`config.toml`)
 
@@ -635,7 +635,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
 ```json
 {
   "format": "gardenia-check-v1",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "ok": true,
   "strict": false,
   "host": {

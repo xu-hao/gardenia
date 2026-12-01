@@ -2,7 +2,7 @@
 
 All notable changes to `gardenia` are documented in this file.
 
-## Unreleased
+## 0.3.0 — 2026-12-01
 
 - **Breaking profile change:** unified all plugin selection under `tools = [...]`.
   Removed top-level `routing` / `agcoord` and their CLI flags; old profiles receive a
