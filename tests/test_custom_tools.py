@@ -974,7 +974,7 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
 
     repo, bare = _init_repo_with_bare_origin(
         tmp_path,
-        "strict-hotgate",
+        "strict-custom",
         host.env,
         gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 0\n",
         tools="agrein,agroute,agcoord,hotgate",
@@ -987,20 +987,20 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
 
     # 1. Remove agc from PATH: pure host-tool policy sync (and up-to-date check) still verify and --land.
     (host.bin_dir / "agc").unlink()
-    synced = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate")["strict-hotgate"]
+    synced = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate")["strict-custom"]
     assert synced["status"] == "up_to_date"
     assert synced["used_agcoord"] is False
     assert "skip_dependency_upgrade:hotgate:host-tool" in synced["upgrade_actions"]
     assert "skip_gate:up_to_date" in synced["upgrade_actions"]
 
     host.write_snippet("- Updated private tool policy.\n")
-    verified_no_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate")["strict-hotgate"]
+    verified_no_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate")["strict-custom"]
     assert verified_no_agc["status"] == "changes_verified"
     assert verified_no_agc["changed_files"] == ["AGENTS.md"]
     assert verified_no_agc["used_agcoord"] is False
     assert "skip_gate:policy_sync" in verified_no_agc["upgrade_actions"]
 
-    landed_no_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate", "--land")["strict-hotgate"]
+    landed_no_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate", "--land")["strict-custom"]
     assert landed_no_agc["status"] == "landed"
     assert landed_no_agc["used_agcoord"] is False
     assert landed_no_agc["land_method"] == "gh_pr_merge_policy_sync"
@@ -1012,7 +1012,7 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
     # 2. Restore agc shim: host-tool policy sync still skips agc run and agc land.
     _install_agc_shim(host.bin_dir, agc_log)
     gh_log.unlink(missing_ok=True)
-    landed_with_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate", "--land")["strict-hotgate"]
+    landed_with_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate", "--land")["strict-custom"]
     assert landed_with_agc["status"] == "landed"
     assert landed_with_agc["used_agcoord"] is False
     assert landed_with_agc["land_method"] == "gh_pr_merge_policy_sync"
@@ -1031,7 +1031,7 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
         "--package",
         "serde",
         "--land",
-    )["strict-hotgate"]
+    )["strict-custom"]
     assert mixed["status"] == "landed"
     assert sorted(mixed["changed_files"]) == ["AGENTS.md", "Cargo.lock"]
     assert mixed["used_agcoord"] is True
@@ -1041,11 +1041,11 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
     assert len(_agc_submissions(agc_log, "run")) == 1
     assert len(_agc_submissions(agc_log, "land")) == 1
     assert gate_marker.read_text(encoding="utf-8") == "ran\nran\n"
-    assert any(c["argv"][1:] == ["update", "-p", "serde"] for c in _read_jsonl(cargo_log))
+    assert [c["argv"][1:] for c in _read_jsonl(cargo_log)] == [["update", "-p", "serde"]]
     uv_calls = [c["argv"][1:] for c in _read_jsonl(uv_log)]
-    assert any(call[:2] == ["venv", "--seed"] for call in uv_calls)
-    assert any(call[:2] == ["pip", "install"] and call[-2:] == ["--upgrade", "serde"] for call in uv_calls)
-    assert not any("hotgate" in " ".join(call) for call in uv_calls)
+    assert [call[:2] for call in uv_calls] == [["venv", "--seed"], ["pip", "install"], ["pip", "install"]]
+    pip_package_args = [call[4:] for call in uv_calls if call[:3] == ["pip", "install", "--python"]]
+    assert pip_package_args == [["-e", "."], ["--upgrade", "serde"]]
 
     # 4. Control: --no-sync-policy with --package hotgate still runs the gate.
     agc_log.unlink(missing_ok=True)
@@ -1057,7 +1057,7 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
         "--no-sync-policy",
         "--package",
         "hotgate",
-    )["strict-hotgate"]
+    )["strict-custom"]
     assert no_sync["status"] == "up_to_date"
     assert no_sync["used_agcoord"] is True
     assert len(_agc_submissions(agc_log, "run")) == 1
