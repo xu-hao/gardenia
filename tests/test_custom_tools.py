@@ -17,9 +17,12 @@ from conftest import (
 )
 import pytest
 from test_repos import (
+    _agc_submissions,
     _ensure_bash_in_bin,
     _git,
     _init_repo_with_bare_origin,
+    _install_agc_shim,
+    _install_gh_shim,
     _install_venv_uv_shim,
     _read_jsonl,
     _run_upgrade,
@@ -932,12 +935,134 @@ def test_repos_upgrade_package_refreshes_sibling_block_without_installing_the_to
         assert entry["status"] == "changes_verified", entry
         assert entry["changed_files"] == ["AGENTS.md"]
         assert f"skip_dependency_upgrade:{package}:host-tool" in entry["upgrade_actions"]
-    calls = [" ".join(item["argv"][1:]) for item in _read_jsonl(uv_log)]
-    assert calls, "the pyproject repository still provisions its gate virtualenv"
-    assert not any("hotgate" in call or call.startswith("lock") for call in calls)
+        assert "skip_gate:policy_sync" in entry["upgrade_actions"]
+        assert entry["used_agcoord"] is False
+    assert _read_jsonl(uv_log) == []
     assert _read_jsonl(cargo_log) == []
     for repo in (locked, venv):
         assert _status(repo, host.env) == ""
+
+
+def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption_false_and_respects_controls(
+    tmp_path: Path,
+) -> None:
+    host = _hotgate_host(tmp_path)
+    _ensure_bash_in_bin(host.bin_dir)
+
+    uv_log = tmp_path / "uv.jsonl"
+    cargo_log = tmp_path / "cargo.jsonl"
+    agc_log = tmp_path / "agc.jsonl"
+    gh_log = tmp_path / "gh.jsonl"
+    gh_state = tmp_path / "gh-state.json"
+    gate_marker = tmp_path / "gate-ran.log"
+
+    _install_venv_uv_shim(host.bin_dir, uv_log)
+    _install_gh_shim(host.bin_dir, gh_state, gh_log)
+    make_python_shim(
+        host.bin_dir,
+        "cargo",
+        """
+        import pathlib, sys
+        if sys.argv[1:2] == ["update"]:
+            lock = pathlib.Path("Cargo.lock")
+            lock.write_text(lock.read_text(encoding="utf-8") + "# updated\\n", encoding="utf-8")
+            sys.exit(0)
+        sys.exit(2)
+        """,
+        log_path=cargo_log,
+    )
+
+    repo, bare = _init_repo_with_bare_origin(
+        tmp_path,
+        "strict-custom",
+        host.env,
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 0\n",
+        tools="agrein,agroute,agcoord,hotgate",
+        docs_exemption=False,
+        extra_files={
+            "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\n',
+            "Cargo.lock": "version = 3\n",
+        },
+    )
+
+    # 1. Remove agc from PATH: pure host-tool policy sync (and up-to-date check) still verify and --land.
+    (host.bin_dir / "agc").unlink()
+    synced = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate")["strict-custom"]
+    assert synced["status"] == "up_to_date"
+    assert synced["used_agcoord"] is False
+    assert "skip_dependency_upgrade:hotgate:host-tool" in synced["upgrade_actions"]
+    assert "skip_gate:up_to_date" in synced["upgrade_actions"]
+
+    host.write_snippet("- Updated private tool policy.\n")
+    verified_no_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate")["strict-custom"]
+    assert verified_no_agc["status"] == "changes_verified"
+    assert verified_no_agc["changed_files"] == ["AGENTS.md"]
+    assert verified_no_agc["used_agcoord"] is False
+    assert "skip_gate:policy_sync" in verified_no_agc["upgrade_actions"]
+
+    landed_no_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate", "--land")["strict-custom"]
+    assert landed_no_agc["status"] == "landed"
+    assert landed_no_agc["used_agcoord"] is False
+    assert landed_no_agc["land_method"] == "gh_pr_merge_policy_sync"
+    assert _git(bare, host.env, "show", "--name-only", "--pretty=format:", landed_no_agc["branch"]).split() == ["AGENTS.md"]
+    assert not gate_marker.exists()
+    assert _read_jsonl(uv_log) == []
+    assert _read_jsonl(cargo_log) == []
+
+    # 2. Restore agc shim: host-tool policy sync still skips agc run and agc land.
+    _install_agc_shim(host.bin_dir, agc_log)
+    gh_log.unlink(missing_ok=True)
+    landed_with_agc = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate", "--land")["strict-custom"]
+    assert landed_with_agc["status"] == "landed"
+    assert landed_with_agc["used_agcoord"] is False
+    assert landed_with_agc["land_method"] == "gh_pr_merge_policy_sync"
+    assert _read_jsonl(agc_log) == []
+    assert not gate_marker.exists()
+    assert _read_jsonl(uv_log) == []
+    assert _read_jsonl(cargo_log) == []
+
+    # 3. Control: mixing --package hotgate with a real dependency runs venv setup, cargo update, agc run, and agc land.
+    mixed = _run_upgrade(
+        tmp_path,
+        host.env,
+        [repo],
+        "--package",
+        "hotgate",
+        "--package",
+        "serde",
+        "--land",
+    )["strict-custom"]
+    assert mixed["status"] == "landed"
+    assert sorted(mixed["changed_files"]) == ["AGENTS.md", "Cargo.lock"]
+    assert mixed["used_agcoord"] is True
+    assert mixed["land_method"] == "agc_land"
+    assert "skip_dependency_upgrade:hotgate:host-tool" in mixed["upgrade_actions"]
+    assert "skip_gate:policy_sync" not in mixed["upgrade_actions"]
+    assert len(_agc_submissions(agc_log, "run")) == 1
+    assert len(_agc_submissions(agc_log, "land")) == 1
+    assert gate_marker.read_text(encoding="utf-8") == "ran\nran\n"
+    assert [c["argv"][1:] for c in _read_jsonl(cargo_log)] == [["update", "-p", "serde"]]
+    uv_calls = [c["argv"][1:] for c in _read_jsonl(uv_log)]
+    assert [call[:2] for call in uv_calls] == [["venv", "--seed"], ["pip", "install"], ["pip", "install"]]
+    pip_package_args = [call[4:] for call in uv_calls if call[:3] == ["pip", "install", "--python"]]
+    assert pip_package_args == [["-e", "."], ["--upgrade", "serde"]]
+
+    # 4. Control: --no-sync-policy with --package hotgate still runs the gate.
+    agc_log.unlink(missing_ok=True)
+    gate_marker.unlink(missing_ok=True)
+    no_sync = _run_upgrade(
+        tmp_path,
+        host.env,
+        [repo],
+        "--no-sync-policy",
+        "--package",
+        "hotgate",
+    )["strict-custom"]
+    assert no_sync["status"] == "up_to_date"
+    assert no_sync["used_agcoord"] is True
+    assert len(_agc_submissions(agc_log, "run")) == 1
+    assert gate_marker.read_text(encoding="utf-8") == "ran\n"
+    assert _status(repo, host.env) == ""
 
 
 def test_repos_upgrade_package_still_upgrades_real_dependency_sharing_a_tool_name(tmp_path: Path) -> None:

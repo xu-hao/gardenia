@@ -238,7 +238,7 @@ These shape the managed `gardenia` block:
 | Parameter | Type | Default | Effect when `false` |
 | --- | --- | --- | --- |
 | `changelog` | `bool` | `true` | The block asks for canonical docs without a `CHANGELOG.md` entry, and `CHANGELOG.md` is no longer a documentation-exempt path. |
-| `docs_exemption` | `bool` | `true` | The block omits the documentation-only exemption, and `repos upgrade` treats no change as exempt. |
+| `docs_exemption` | `bool` | `true` | The block omits the documentation-only exemption, and `repos upgrade` treats no regular documentation change as exempt (pure managed-block policy syncs of `AGENTS.md` / `CLAUDE.md` remain exempt via `policy_sync`). |
 
 ### Managed `AGENTS.md` blocks
 
@@ -543,8 +543,8 @@ gardenia repos upgrade \
 | `--repo PATH` | unset | Explicit target repository path (repeatable; overrides `repos.toml`). |
 | `--package PKG` | unset | Specific package to upgrade (repeatable; validated against whitespace and shell metacharacters). |
 | `--sync-policy` / `--no-sync-policy` | enabled | Refresh `AGENTS.md` / `CLAUDE.md` via `init_repo(..., allow_worktree=True, register=False)` inside the temporary worktree. |
-| `--upgrade-locks` / `--no-upgrade-locks` | enabled | Refresh `uv.lock` (`uv lock --upgrade` / `--upgrade-package`) and `Cargo.lock` (`cargo update` / `-p`), and upgrade test-virtualenv dependencies. `--no-upgrade-locks` disables those upgrades only; it does not disable virtualenv provisioning, and with `--sync-policy` it enables the gate bypass described below. |
-| `--land` | disabled | Push the verified candidate commit on `gardenia-upgrade-<timestamp>` to `origin`, open a tracking issue and PR (`Closes #<N>`), and land via [`agc land`](#how-repos-upgrade-invokes-agc) (or `gh pr merge --merge --delete-branch` when all changed files qualify under the documentation-only exemption or `agc` is not active). |
+| `--upgrade-locks` / `--no-upgrade-locks` | enabled | Refresh `uv.lock` (`uv lock --upgrade` / `--upgrade-package`) and `Cargo.lock` (`cargo update` / `-p`), and upgrade test-virtualenv dependencies. `--no-upgrade-locks` disables those upgrades only; it does not disable virtualenv provisioning when the gate runs, and with `--sync-policy` it enables the policy-sync and documentation gate bypasses described below. |
+| `--land` | disabled | Push the verified candidate commit on `gardenia-upgrade-<timestamp>` to `origin`, open a tracking issue and PR (`Closes #<N>`), and land via [`agc land`](#how-repos-upgrade-invokes-agc) (or `gh pr merge --merge --delete-branch` when the change is a pure policy sync under `--sync-policy`, qualifies under the documentation-only exemption, or does not use `agc`). |
 | `--file-issues` | disabled | When a repository gate fails, open a GitHub issue via `gh` (or reuse an existing open issue with the same upgrade-failure title). |
 | `--gate-timeout SECONDS` | `7200.0` | Timeout in seconds for each repository validation gate and `agc land` invocation (must be finite and `> 0`). |
 | `--worktree-root DIR` | `/var/tmp` (or temp dir) | Base directory for temporary isolated worktrees (cleaned up unconditionally in `finally`). |
@@ -564,7 +564,8 @@ Sibling blocks and `--package`:
   `cargo` only when the repository declares or locks a dependency of that name. Otherwise it
   is recorded as `skip_dependency_upgrade:<name>:host-tool`. When every `--package` value is
   skipped this way, no lock or dependency upgrade runs; the sweep does not widen to
-  upgrading everything.
+  upgrading everything, and with `--sync-policy` it uses the same gate bypass rules as
+  `--no-upgrade-locks`.
 - `--package` does not upgrade host tools; use `gardenia host setup --upgrade`.
 - Repositories with a stealth profile receive no policy file changes.
 
@@ -596,21 +597,32 @@ Direct runs (when `agcoord` is absent from `tools`) always use the profile `gate
 When selected, `agcoord` requires `agc`; a missing binary or failed coordinator command
 fails the upgrade without falling back to a direct gate.
 
-#### Gate bypass under `--no-upgrade-locks`
+#### Gate bypass when no dependency upgrades run
 
-When `--no-upgrade-locks` is combined with `--sync-policy` (the default policy setting), the
-gate, `agc run`, and virtualenv provisioning are skipped, and `used_agcoord` is `false`, in
-two cases. Selecting `agcoord` does not require `agc` for a skipped gate.
+When `--sync-policy` is enabled (the default) and no lockfile or dependency upgrades run —
+either because `--no-upgrade-locks` was passed, or because every `--package` value was
+skipped via `skip_dependency_upgrade:<name>:host-tool` — virtualenv provisioning,
+`profile.gate`, and `agc run` are skipped (`used_agcoord` is `false`) in three cases,
+evaluated in order. Selecting `agcoord` does not require `agc` on `PATH` for a skipped gate.
 
 | Condition after policy sync | Result | `upgrade_actions` entry |
 | --- | --- | --- |
 | No files changed | `up_to_date` | `skip_gate:up_to_date` |
+| Every changed file is a `gardenia`-managed policy file (`AGENTS.md` and/or `CLAUDE.md`), regardless of `[params.gardenia] docs_exemption` | `changes_verified`, or with `--land`, `landed` via `gh_pr_merge_policy_sync` | `skip_gate:policy_sync` |
 | `[params.gardenia] docs_exemption` is `true` and every changed file is documentation-exempt | `changes_verified`, or with `--land`, `landed` via `gh_pr_merge_docs_exemption` | `skip_gate:docs_exemption` |
 
-A `skip_gate:docs_exemption` result means the documentation-only exemption applied, not
-that the gate passed. In every other case the gate runs: changes that do not qualify (including any
-drift when `docs_exemption = false`, or a `CHANGELOG.md` change when `changelog = false`), a gate-only sweep with
-`--no-sync-policy --no-upgrade-locks`, and every run with `--upgrade-locks`.
+Even when the gate ran (for example under default `--upgrade-locks` when lockfiles did not
+change and `--sync-policy` updated only `AGENTS.md` and/or `CLAUDE.md`), `--land` merges pure
+policy-sync pull requests directly via `gh pr merge --merge --delete-branch`
+(`land_method`: `"gh_pr_merge_policy_sync"`) without invoking `agc land`, regardless of
+`docs_exemption`.
+
+In every other case the gate runs: explicit gate-only sweeps
+(`--no-sync-policy --no-upgrade-locks`), default lock and dependency upgrade sweeps
+(`--upgrade-locks` without host-tool-only `--package` filtering), `--package <real-dependency>`,
+lockfile changes (`uv.lock`, `Cargo.lock`) alongside `AGENTS.md`, and non-policy changes that
+do not qualify under `docs_exemption` (including regular documentation changes when
+`docs_exemption = false`, or `CHANGELOG.md` changes when `changelog = false`).
 
 #### Clean candidate checkout
 

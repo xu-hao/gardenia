@@ -20,6 +20,13 @@ from conftest import (
     write_executable,
 )
 from gardenia.models import MANAGED_BEGIN, MANAGED_END
+from gardenia.repo import RepoProfile, render_managed_block
+from gardenia.repos import (
+    POLICY_SYNC_FILES,
+    is_docs_exempt_path,
+    is_policy_sync_only,
+    qualifies_for_docs_exemption,
+)
 
 
 def _ensure_bash_in_bin(bin_dir: Path) -> None:
@@ -632,7 +639,7 @@ def test_repos_upgrade_changes_verified_and_land_with_agc_and_docs_exemption(tmp
     agc_log.unlink(missing_ok=True)
     gh_log.unlink(missing_ok=True)
 
-    # 2. With --land: repo-docs merges via gh pr merge (docs exemption), repo-lock lands via agc land.
+    # 2. With --land: repo-docs merges via gh pr merge (policy sync), repo-lock lands via agc land.
     land_proc = run_cli(
         [
             "repos",
@@ -657,7 +664,7 @@ def test_repos_upgrade_changes_verified_and_land_with_agc_and_docs_exemption(tmp
     l_by_name = {r["name"]: r for r in l_data["repos"]}
 
     assert l_by_name["repo-docs"]["status"] == "landed"
-    assert l_by_name["repo-docs"]["land_method"] == "gh_pr_merge_docs_exemption"
+    assert l_by_name["repo-docs"]["land_method"] == "gh_pr_merge_policy_sync"
     assert l_by_name["repo-docs"]["pr_url"]
     assert l_by_name["repo-docs"]["issue_url"]
 
@@ -1250,7 +1257,7 @@ def test_repos_upgrade_pre_gate_changed_files_ignores_gate_debris_and_stages_onl
     land_entry = json.loads(land_proc.stdout)["repos"][0]
     assert land_entry["status"] == "landed"
     assert land_entry["changed_files"] == ["AGENTS.md"]
-    assert land_entry["land_method"] == "gh_pr_merge_docs_exemption"
+    assert land_entry["land_method"] == "gh_pr_merge_policy_sync"
 
     debris_status = json.loads(debris_report.read_text(encoding="utf-8"))
     assert debris_status == {"gate_artifacts_exists": False, "stray_tmp_exists": False}
@@ -1339,13 +1346,14 @@ def test_repos_upgrade_leaves_gate_and_resources_to_agcoord_toml_when_present(
     agc_log = tmp_path / "agc.jsonl"
     _install_agc_shim(bin_dir, agc_log)
     _install_gh_shim(bin_dir, tmp_path / "gh-state.json", tmp_path / "gh.jsonl")
+    _install_venv_uv_shim(bin_dir, tmp_path / "uv.jsonl")
 
     profile_marker = tmp_path / "profile-gate.log"
     config_marker = tmp_path / "config-gate.log"
-    extra_files = None
+    extra_files = {"uv.lock": "version = 1\n"}
     if has_agcoord_toml:
         write_executable(tmp_path / "config-gate", f"#!{sys.executable}\nopen({str(config_marker)!r}, 'a').write('ran\\n')\n")
-        extra_files = {"agcoord.toml": f'[gate]\ncommand = "{tmp_path / "config-gate"}"\n'}
+        extra_files["agcoord.toml"] = f'[gate]\ncommand = "{tmp_path / "config-gate"}"\n'
     repo, _ = _init_repo_with_bare_origin(
         tmp_path,
         "gated",
@@ -1514,17 +1522,17 @@ def test_repos_upgrade_no_upgrade_locks_still_provisions_pyproject_venv_for_gate
         assert not any(argv[:1] == ["lock"] for argv in calls)
         assert _read_jsonl(cargo_log) == []
 
-    # Policy sync drift without docs_exemption: the gate runs inside the isolated venv.
+    # Pure policy sync drift skips venv provisioning and the gate even with docs_exemption=False.
     synced = _run_upgrade(tmp_path, env, repos, "--no-upgrade-locks", "--package", "serde")
     for entry in synced.values():
         assert entry["status"] == "changes_verified"
         assert entry["changed_files"] == ["AGENTS.md"]
-    assert gate_marker.read_text(encoding="utf-8").splitlines() == ["ran", "ran"]
-    _assert_provisioned_without_upgrades()
+        assert "skip_gate:policy_sync" in entry["upgrade_actions"]
+    assert not gate_marker.exists()
+    assert _read_jsonl(uv_log) == []
+    assert _read_jsonl(cargo_log) == []
 
-    # Explicit gate-only sweep: same provisioning, gate still runs.
-    uv_log.unlink()
-    gate_marker.unlink()
+    # Explicit gate-only sweep: provisions venv without dependency upgrades and runs the gate.
     gate_only = _run_upgrade(
         tmp_path, env, repos, "--no-sync-policy", "--no-upgrade-locks", "--package", "serde"
     )
@@ -1568,7 +1576,7 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
         for name in ("exempt-direct", "exempt-required"):
             assert by_name[name]["status"] == exempt_status
             assert by_name[name]["changed_files"] == ["AGENTS.md"]
-            assert "skip_gate:docs_exemption" in by_name[name]["upgrade_actions"]
+            assert "skip_gate:policy_sync" in by_name[name]["upgrade_actions"]
         assert all(entry["used_agcoord"] is False for entry in by_name.values())
         assert not gate_marker.exists()
         assert _read_jsonl(uv_log) == []
@@ -1585,7 +1593,7 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
     _assert_skipped(landed, "landed")
     for name, bare in (("exempt-direct", bare_direct), ("exempt-required", bare_required)):
         entry = landed[name]
-        assert entry["land_method"] == "gh_pr_merge_docs_exemption"
+        assert entry["land_method"] == "gh_pr_merge_policy_sync"
         assert entry["issue_url"]
         assert entry["pr_url"]
         assert _git(bare, env, "show", "--name-only", "--pretty=format:", entry["branch"]).split() == ["AGENTS.md"]
@@ -1594,11 +1602,11 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
     assert not any(c["argv"][1] in ("run", "land") for c in _read_jsonl(agc_log))
     _assert_no_upgrade_leftovers(tmp_path, env, skippable)
 
-    # 3. Controls: the gate still runs without docs_exemption, for gate-only sweeps, and by default.
+    # 3. Controls: the gate still runs for gate-only sweeps and by default under upgrade_locks=True.
     strict, _ = _make("strict", tools="agrein,agroute", docs_exemption=False, stale_agents=True)
     gate_only, _ = _make("gate-only", tools="agrein,agroute")
     for repo, flags in (
-        (strict, ("--no-upgrade-locks",)),
+        (strict, ()),
         (gate_only, ("--no-sync-policy", "--no-upgrade-locks")),
         (gate_only, ()),
     ):
@@ -1679,7 +1687,9 @@ def test_repos_upgrade_commits_candidate_before_gate_and_discards_gate_debris(tm
 
     landed = _run_upgrade(tmp_path, env, [repo], "--land")["clean-candidate"]
     assert landed["status"] == "landed"
-    assert landed["land_method"] == "agc_land"
+    assert landed["used_agcoord"] is True
+    assert landed["land_method"] == "gh_pr_merge_policy_sync"
+    assert _agc_submissions(agc_log, "land") == []
     assert landed["changed_files"] == ["AGENTS.md"]
     assert pr_status.read_text(encoding="utf-8") == ""
     assert _git(bare, env, "diff", "--name-only", f"main..{landed['branch']}").split() == ["AGENTS.md"]
@@ -1705,3 +1715,286 @@ def test_repos_upgrade_discards_venv_install_debris_before_gate(tmp_path: Path) 
     assert entry["status"] == "up_to_date"
     assert entry["changed_files"] == []
     _assert_no_upgrade_leftovers(tmp_path, env, [repo])
+
+
+def test_policy_sync_only_helper_stays_distinct_from_docs_exemption() -> None:
+    assert POLICY_SYNC_FILES == frozenset({"AGENTS.md", "CLAUDE.md"})
+    assert is_policy_sync_only([], sync_policy=True) is False
+    assert is_policy_sync_only(["AGENTS.md"], sync_policy=False) is False
+    assert is_policy_sync_only(["CLAUDE.md"], sync_policy=False) is False
+    assert is_policy_sync_only(["AGENTS.md"], sync_policy=True) is True
+    assert is_policy_sync_only(["CLAUDE.md"], sync_policy=True) is True
+    assert is_policy_sync_only(["AGENTS.md", "CLAUDE.md"], sync_policy=True) is True
+    assert is_policy_sync_only(["./AGENTS.md", ".\\CLAUDE.md"], sync_policy=True) is True
+    assert is_policy_sync_only([".AGENTS.md"], sync_policy=True) is False
+    assert is_policy_sync_only(["/AGENTS.md"], sync_policy=True) is False
+    assert is_policy_sync_only(["docs/AGENTS.md"], sync_policy=True) is False
+    assert is_policy_sync_only(["AGENTS.md", "README.md"], sync_policy=True) is False
+    assert is_policy_sync_only(["AGENTS.md", "uv.lock"], sync_policy=True) is False
+
+    # Regular documentation-exemption semantics remain unchanged.
+    assert is_docs_exempt_path("AGENTS.md", docs_exemption=False) is False
+    assert is_docs_exempt_path("CLAUDE.md", docs_exemption=False) is False
+    assert qualifies_for_docs_exemption(["AGENTS.md"], docs_exemption=False) is False
+    assert qualifies_for_docs_exemption(["AGENTS.md", "README.md"], docs_exemption=True) is True
+    assert qualifies_for_docs_exemption(["AGENTS.md", "README.md"], docs_exemption=False) is False
+    no_docs_block = render_managed_block(RepoProfile(params={"gardenia": {"docs_exemption": False}}))
+    assert "Docs-only changes" not in no_docs_block
+
+
+def test_repos_upgrade_policy_sync_exemption_with_docs_exemption_false_and_controls(tmp_path: Path) -> None:
+    env, _, bin_dir = make_isolated_env(tmp_path)
+    _ensure_bash_in_bin(bin_dir)
+
+    agc_log = tmp_path / "agc.jsonl"
+    uv_log = tmp_path / "uv.jsonl"
+    cargo_log = tmp_path / "cargo.jsonl"
+    gh_log = tmp_path / "gh.jsonl"
+    gh_state = tmp_path / "gh-state.json"
+    gate_marker = tmp_path / "gate-ran.log"
+
+    _install_gh_shim(bin_dir, gh_state, gh_log)
+    _install_venv_uv_shim(bin_dir, uv_log)
+    make_python_shim(
+        bin_dir,
+        "cargo",
+        """
+        import pathlib, sys
+        if sys.argv[1:2] == ["update"]:
+            lock = pathlib.Path("Cargo.lock")
+            lock.write_text(lock.read_text(encoding="utf-8") + "# updated\\n", encoding="utf-8")
+            sys.exit(0)
+        sys.exit(2)
+        """,
+        log_path=cargo_log,
+    )
+
+    failing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 1\n"
+    passing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 0\n"
+    pyproject = '[dependency-groups]\ntest = ["pytest>=8"]\n'
+
+    up_to_date, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "strict-synced",
+        env,
+        gate_body=failing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=False,
+        extra_files={"pyproject.toml": pyproject},
+    )
+    agents_only, bare_agents = _init_repo_with_bare_origin(
+        tmp_path,
+        "strict-agents",
+        env,
+        gate_body=failing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=False,
+        extra_files={"pyproject.toml": pyproject},
+        stale_agents=True,
+    )
+    claude_only, bare_claude = _init_repo_with_bare_origin(
+        tmp_path,
+        "strict-claude",
+        env,
+        gate_body=failing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=False,
+        extra_files={"pyproject.toml": pyproject},
+        stale_agents=False,
+    )
+    (claude_only / "CLAUDE.md").unlink()
+    _git(claude_only, env, "add", "-A")
+    _git(claude_only, env, "commit", "-m", "Remove CLAUDE.md symlink")
+    _git(claude_only, env, "push", "origin", "main")
+
+    both_policy, bare_both = _init_repo_with_bare_origin(
+        tmp_path,
+        "strict-both",
+        env,
+        gate_body=failing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=False,
+        extra_files={"pyproject.toml": pyproject},
+        stale_agents=True,
+    )
+    (both_policy / "CLAUDE.md").unlink()
+    _git(both_policy, env, "add", "-A")
+    _git(both_policy, env, "commit", "-m", "Remove CLAUDE.md symlink with stale AGENTS.md")
+    _git(both_policy, env, "push", "origin", "main")
+
+    policy_repos = [up_to_date, agents_only, claude_only, both_policy]
+    expected_changed = {
+        "strict-agents": ["AGENTS.md"],
+        "strict-claude": ["CLAUDE.md"],
+        "strict-both": ["AGENTS.md", "CLAUDE.md"],
+    }
+
+    def _assert_policy_bypass(by_name: dict[str, dict], *, landed: bool, host_tool_pkg: str | None = None) -> None:
+        assert by_name["strict-synced"]["status"] == "up_to_date"
+        assert by_name["strict-synced"]["changed_files"] == []
+        assert "skip_gate:up_to_date" in by_name["strict-synced"]["upgrade_actions"]
+        for name, expected_files in expected_changed.items():
+            entry = by_name[name]
+            assert entry["status"] == ("landed" if landed else "changes_verified")
+            assert entry["changed_files"] == expected_files
+            assert "skip_gate:policy_sync" in entry["upgrade_actions"]
+            if host_tool_pkg is not None:
+                assert f"skip_dependency_upgrade:{host_tool_pkg}:host-tool" in entry["upgrade_actions"]
+            if landed:
+                assert entry["land_method"] == "gh_pr_merge_policy_sync"
+                assert entry["pr_url"]
+                assert entry["issue_url"]
+        assert all(entry["used_agcoord"] is False for entry in by_name.values())
+        assert not gate_marker.exists()
+        assert _read_jsonl(uv_log) == []
+        assert _read_jsonl(cargo_log) == []
+
+    # 1. Without agc on PATH: --no-upgrade-locks and --package <host-tool> both verify AND --land cleanly.
+    _assert_policy_bypass(_run_upgrade(tmp_path, env, policy_repos, "--no-upgrade-locks"), landed=False)
+    _assert_policy_bypass(
+        _run_upgrade(tmp_path, env, policy_repos, "--package", "agrein"),
+        landed=False,
+        host_tool_pkg="agrein",
+    )
+    landed_no_agc = _run_upgrade(tmp_path, env, policy_repos, "--no-upgrade-locks", "--land")
+    _assert_policy_bypass(landed_no_agc, landed=True)
+    for name, bare in (
+        ("strict-agents", bare_agents),
+        ("strict-claude", bare_claude),
+        ("strict-both", bare_both),
+    ):
+        branch = landed_no_agc[name]["branch"]
+        assert sorted(_git(bare, env, "show", "--name-only", "--pretty=format:", branch).split()) == expected_changed[name]
+    assert "Docs-only changes" not in _git(bare_agents, env, "show", f"{landed_no_agc['strict-agents']['branch']}:AGENTS.md")
+
+    # 2. With agc on PATH: --no-upgrade-locks and --package <host-tool> never invoke agc run or agc land.
+    _install_agc_shim(bin_dir, agc_log)
+    gh_log.unlink(missing_ok=True)
+    _assert_policy_bypass(_run_upgrade(tmp_path, env, policy_repos, "--no-upgrade-locks", "--land"), landed=True)
+    _assert_policy_bypass(
+        _run_upgrade(tmp_path, env, policy_repos, "--package", "agrein", "--land"),
+        landed=True,
+        host_tool_pkg="agrein",
+    )
+    assert _read_jsonl(agc_log) == []
+    gh_merges = [c["argv"][1:] for c in _read_jsonl(gh_log) if c["argv"][1:3] == ["pr", "merge"]]
+    assert len(gh_merges) == 6
+    assert all("--merge" in argv and "--delete-branch" in argv for argv in gh_merges)
+
+    # 3. Default upgrade_locks=True where lockfiles do not change and only AGENTS.md changed:
+    #    the gate runs (with venv provisioning and agc run), then --land merges directly via gh_pr_merge_policy_sync.
+    gated_policy, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "gated-policy-only",
+        env,
+        gate_body=passing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=False,
+        extra_files={"pyproject.toml": pyproject},
+        stale_agents=True,
+    )
+    gated_res = _run_upgrade(tmp_path, env, [gated_policy], "--land")["gated-policy-only"]
+    assert gated_res["status"] == "landed"
+    assert gated_res["changed_files"] == ["AGENTS.md"]
+    assert gated_res["used_agcoord"] is True
+    assert "skip_gate:policy_sync" not in gated_res["upgrade_actions"]
+    assert gated_res["land_method"] == "gh_pr_merge_policy_sync"
+    assert len(_agc_submissions(agc_log, "run")) == 1
+    assert _agc_submissions(agc_log, "land") == []
+    assert any(c["argv"][1:3] == ["venv", "--seed"] for c in _read_jsonl(uv_log))
+    assert gate_marker.read_text(encoding="utf-8") == "ran\n"
+
+    # 4. Controls: gate-only sweeps, lockfile + AGENTS.md changes, and --package <real-dependency> still run agc.
+    agc_log.unlink(missing_ok=True)
+    uv_log.unlink(missing_ok=True)
+    cargo_log.unlink(missing_ok=True)
+    gate_marker.unlink(missing_ok=True)
+
+    uv_plus_agents, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "uv-plus-agents",
+        env,
+        gate_body=passing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=False,
+        extra_files={"uv.lock": "version = 1\n"},
+        stale_agents=True,
+    )
+    cargo_plus_agents, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "cargo-plus-agents",
+        env,
+        gate_body=passing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=True,
+        extra_files={"Cargo.lock": "version = 3\n"},
+        stale_agents=True,
+    )
+
+    gate_only_res = _run_upgrade(
+        tmp_path, env, [gated_policy], "--no-sync-policy", "--no-upgrade-locks"
+    )["gated-policy-only"]
+    assert gate_only_res["status"] == "up_to_date"
+    assert gate_only_res["used_agcoord"] is True
+
+    real_dep_res = _run_upgrade(
+        tmp_path,
+        env,
+        [uv_plus_agents, cargo_plus_agents],
+        "--package",
+        "serde",
+        "--land",
+    )
+    assert sorted(real_dep_res["uv-plus-agents"]["changed_files"]) == ["AGENTS.md", "uv.lock"]
+    assert real_dep_res["uv-plus-agents"]["used_agcoord"] is True
+    assert real_dep_res["uv-plus-agents"]["land_method"] == "agc_land"
+    assert sorted(real_dep_res["cargo-plus-agents"]["changed_files"]) == ["AGENTS.md", "Cargo.lock"]
+    assert real_dep_res["cargo-plus-agents"]["used_agcoord"] is True
+    assert real_dep_res["cargo-plus-agents"]["land_method"] == "agc_land"
+    assert len(_agc_submissions(agc_log, "run")) == 3
+    assert len(_agc_submissions(agc_log, "land")) == 2
+    assert any(c["argv"][1:] == ["lock", "--upgrade-package", "serde"] for c in _read_jsonl(uv_log))
+    assert any(c["argv"][1:] == ["update", "-p", "serde"] for c in _read_jsonl(cargo_log))
+
+    # 5. Regular docs-exempt paths (outside POLICY_SYNC_FILES) remain governed by docs_exemption.
+    make_python_shim(
+        bin_dir,
+        "uv",
+        """
+        import pathlib, sys
+        if sys.argv[1:2] == ["lock"]:
+            doc = pathlib.Path("docs/guide.md")
+            doc.parent.mkdir(parents=True, exist_ok=True)
+            doc.write_text("# Updated docs\\n", encoding="utf-8")
+            sys.exit(0)
+        sys.exit(0)
+        """,
+    )
+    docs_allowed, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "docs-allowed",
+        env,
+        gate_body=passing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=True,
+        extra_files={"uv.lock": "version = 1\n"},
+    )
+    docs_blocked, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "docs-blocked",
+        env,
+        gate_body=passing_gate,
+        tools="agrein,agroute,agcoord",
+        docs_exemption=False,
+        extra_files={"uv.lock": "version = 1\n"},
+    )
+    docs_land = _run_upgrade(tmp_path, env, [docs_allowed, docs_blocked], "--land")
+    assert docs_land["docs-allowed"]["changed_files"] == ["docs/guide.md"]
+    assert docs_land["docs-allowed"]["land_method"] == "gh_pr_merge_docs_exemption"
+    assert docs_land["docs-blocked"]["changed_files"] == ["docs/guide.md"]
+    assert docs_land["docs-blocked"]["land_method"] == "agc_land"
+    _assert_no_upgrade_leftovers(
+        tmp_path,
+        env,
+        [*policy_repos, gated_policy, uv_plus_agents, cargo_plus_agents, docs_allowed, docs_blocked],
+    )

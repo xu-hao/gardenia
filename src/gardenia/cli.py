@@ -351,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help=(
             "Skip lockfile and dependency upgrades (test venvs are still provisioned when the gate runs). "
-            "With policy sync, also skip the gate when nothing changed or the docs exemption applies."
+            "With policy sync, also skip the gate when nothing changed or only managed policy or docs-exempt files changed."
         ),
     )
 
@@ -359,7 +359,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--land",
         action="store_true",
         default=False,
-        help="Commit verified updates on an upgrade branch, open tracking issue + PR, and land via agc land (or gh pr merge when docs-only).",
+        help=(
+            "Commit verified updates on an upgrade branch, open tracking issue + PR, and land via agc land "
+            "(or gh pr merge for pure policy syncs, docs-exempt changes, or repositories without agc)."
+        ),
     )
     repos_upgrade.add_argument(
         "--file-issues",
