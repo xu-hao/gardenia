@@ -2,6 +2,10 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- Exempt pure managed-block policy refreshes (`AGENTS.md` and/or `CLAUDE.md` under `--sync-policy`) from repository gates, virtualenv provisioning, and `agc` during `gardenia repos upgrade` whenever no dependency or lockfile upgrades run (`--no-upgrade-locks` or host-tool-only `--package` values), recording `skip_gate:policy_sync` and landing via `gh pr merge --merge --delete-branch` (`gh_pr_merge_policy_sync`) regardless of `[params.gardenia] docs_exemption`; pure policy-sync pull requests also land via `gh_pr_merge_policy_sync` after gated sweeps when lockfiles did not change (#54).
+
 ## 0.3.1 — 2026-12-01
 
 - Run `gardenia init` inside a Git repository to configure the workstation and repository in one command. New repositories get a detected gate and a saved profile. Preview both phases with `--dry-run` (#48).

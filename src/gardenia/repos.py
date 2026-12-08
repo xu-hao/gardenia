@@ -56,6 +56,7 @@ GATE_TIMEOUT_SECONDS = 7200.0
 # Used only for repositories without ``agcoord.toml`` so their gate is still admitted by ``agc``.
 AGC_FALLBACK_ARGS = ("--no-overflow", "--resource", "cpu=4", "--resource", "memory=4294967296")
 DOCS_EXEMPT_ROOT_FILES = frozenset({"README.md", "CHANGELOG.md", "AGENTS.md", "CLAUDE.md"})
+POLICY_SYNC_FILES = frozenset({"AGENTS.md", "CLAUDE.md"})
 _PYPROJECT_EXTRA_KEYS: tuple[str, ...] = ("test", "docs", "dev")
 _PYPROJECT_GROUP_KEYS: tuple[str, ...] = ("dev", "test", "docs")
 
@@ -829,6 +830,25 @@ def qualifies_for_docs_exemption(
     )
 
 
+def _normalize_rel_path(rel_path: str) -> str:
+    normalized = rel_path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def is_policy_sync_only(
+    changed_files: Sequence[str],
+    *,
+    sync_policy: bool,
+) -> bool:
+    """Return True if policy sync is enabled and every changed path is a managed policy file."""
+
+    if not sync_policy or not changed_files:
+        return False
+    return all(_normalize_rel_path(path) in POLICY_SYNC_FILES for path in changed_files)
+
+
 def _agc_worker_args(checkout: Path, gate: str) -> list[str]:
     """Return what follows ``--label`` in ``agc run`` / ``agc land`` for one checkout.
 
@@ -1304,13 +1324,16 @@ def _unique_upgrade_branch(repo_root: Path, base_name: str, env: Mapping[str, st
     candidate = base_name
     suffix = 1
     while True:
-        check = run_cmd(
-            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{candidate}"],
-            cwd=repo_root,
-            timeout=DEFAULT_TIMEOUT_SECONDS,
-            env=env,
+        exists = any(
+            run_cmd(
+                ["git", "show-ref", "--verify", "--quiet", ref],
+                cwd=repo_root,
+                timeout=DEFAULT_TIMEOUT_SECONDS,
+                env=env,
+            ).ok
+            for ref in (f"refs/heads/{candidate}", f"refs/remotes/origin/{candidate}")
         )
-        if not check.ok:
+        if not exists:
             return candidate
         candidate = f"{base_name}-{suffix}"
         suffix += 1
@@ -1747,14 +1770,19 @@ def _execute_single_repo_upgrade(
         # Capture intentional changes (policy sync + lock upgrades) BEFORE venv setup or the gate.
         changed_files = _list_worktree_changed_files(wt_dir, env)
         commit_title = _upgrade_commit_title(packages)
+        is_policy_only = is_policy_sync_only(changed_files, sync_policy=sync_policy)
+        is_docs_only = qualifies_for_docs_exemption(changed_files, **docs_policy)
 
-        # 4. Without lock upgrades, a policy sync that changed nothing (or only
-        #    documentation-exempt files) has nothing for profile.gate to validate.
+        # 4. Without dependency upgrades, a policy sync that changed nothing (or only
+        #    managed policy or documentation-exempt files) has nothing for profile.gate
+        #    to validate.
         skip_reason: str | None = None
-        if sync_policy and not upgrade_locks:
+        if sync_policy and not upgrade_dependencies:
             if not changed_files:
                 skip_reason = "up_to_date"
-            elif qualifies_for_docs_exemption(changed_files, **docs_policy):
+            elif is_policy_only:
+                skip_reason = "policy_sync"
+            elif is_docs_only:
                 skip_reason = "docs_exemption"
 
         use_agc = False
@@ -2042,9 +2070,13 @@ def _execute_single_repo_upgrade(
         pr_number = _extract_trailing_number(pr_url)
         pr_ref = str(pr_number) if pr_number is not None else (pr_url or branch_name)
 
-        is_docs_only = qualifies_for_docs_exemption(changed_files, **docs_policy)
-        if is_docs_only or not use_agc:
-            land_method = "gh_pr_merge_docs_exemption" if is_docs_only else "gh_pr_merge"
+        if is_policy_only or is_docs_only or not use_agc:
+            if is_policy_only:
+                land_method = "gh_pr_merge_policy_sync"
+            elif is_docs_only:
+                land_method = "gh_pr_merge_docs_exemption"
+            else:
+                land_method = "gh_pr_merge"
             land_cmd = [gh_bin, "pr", "merge", pr_ref, "--merge", "--delete-branch"]
             land_res = run_cmd(land_cmd, cwd=wt_dir, timeout=UPGRADE_CMD_TIMEOUT_SECONDS, env=env)
         else:
