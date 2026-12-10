@@ -92,6 +92,11 @@ The file holds the block body only. It may optionally be wrapped in its own
 Claude Code and Codex install a plugin as `<name>@<name>`, so the marketplace name in the
 plugin repository must equal the plugin `name`.
 
+Antigravity installs local directories and GitHub shorthand or bare GitHub HTTPS URLs directly.
+For other Git sources, including SSH and URLs ending in `.git`, `gardenia host setup` makes
+a temporary shallow clone and installs from it. During a refresh, cloning succeeds before
+the existing plugin is uninstalled; the temporary checkout is removed afterward.
+
 To let each repository pass arguments, the plugin can also declare typed parameters in
 `gardenia.plugin.toml` next to the snippet, and use them as `{{<key>}}` placeholders:
 

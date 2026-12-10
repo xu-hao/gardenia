@@ -119,12 +119,11 @@ Accepted install sources:
 | Key | Required | Default | Description |
 | --- | --- | --- | --- |
 | `name` | yes | | Plugin name, also its Claude Code and Codex marketplace name (`<name>@<name>`). |
-| `source` | for new plugins | | Git URL (`git+ssh://`, `git+https://`, `ssh://`, `https://`, or `user@host:path`), GitHub `owner/repo`, or a local path as above. A PyPI name is rejected. |
+| `source` | for new plugins | | Git URL (`git+ssh://`, `git+https://`, `git+file://`, `ssh://`, `https://`, `file://`, or `user@host:path`), GitHub `owner/repo`, or a local path as above. A PyPI name is rejected. |
 | `clients` | no | `["codex", "claude", "agy"]` | Clients that should have the plugin. |
 | `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift. |
 
-`claude` and `codex` receive `source` with any `git+` prefix removed. `agy` receives the
-same, except that GitHub `owner/repo` becomes `https://github.com/<owner>/<repo>`.
+`claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
 
 ### `AGENTS.snippet.md` resolution
 
