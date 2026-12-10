@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import tempfile
 import sys
 import tomllib
 from typing import Any, Mapping
@@ -47,7 +50,7 @@ HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_
 HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli"})
 
 _LOCAL_PREFIXES = ("/", "./", "../", "~/")
-_GIT_URL_PREFIXES = ("git+ssh://", "git+https://", "ssh://", "https://")
+_GIT_URL_PREFIXES = ("git+ssh://", "git+https://", "git+file://", "ssh://", "https://", "file://")
 _SCP_SOURCE_RE = re.compile(r"^(?P<user>[A-Za-z0-9._-]+)@(?P<host>[A-Za-z0-9.-]+):(?P<path>[^/].*)$")
 _GITHUB_SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
 _PACKAGE_TARGET_RE = re.compile(
@@ -876,9 +879,33 @@ def _agy_source(plugin: PluginSpec) -> str:
     return plugin.source.removeprefix("git+")
 
 
+def _agy_needs_git_staging(source: str) -> bool:
+    kind = _classify_source(source)
+    if kind in ("local", "github"):
+        return False
+    url = source.removeprefix("git+")
+    return not bool(re.fullmatch(r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", url) and not url.endswith(".git"))
+
+
+def _agy_git_clone_url(plugin: PluginSpec) -> str:
+    return plugin.source.removeprefix("git+")
+
+
+def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool) -> str:
+    source = shlex.quote(_agy_git_clone_url(plugin))
+    uninstall = f"agy plugin uninstall {shlex.quote(plugin.name)} && " if refresh else ""
+    return (
+        "(stage=$(mktemp -d) || exit; trap 'rm -rf \"$stage\"' EXIT; "
+        f'git clone --depth 1 {source} "$stage/repo" && '
+        f'{uninstall}agy plugin install "$stage/repo")'
+    )
+
+
 def _plugin_install_remediation(client: str, plugin: PluginSpec) -> str:
     pkg = plugin.name
     if client == "agy":
+        if _agy_needs_git_staging(plugin.source):
+            return _agy_staged_remediation(plugin, refresh=False)
         return f"agy plugin install {_agy_source(plugin)}"
     source = _marketplace_source(plugin)
     if client == "claude":
@@ -889,6 +916,8 @@ def _plugin_install_remediation(client: str, plugin: PluginSpec) -> str:
 def _plugin_upgrade_remediation(client: str, plugin: PluginSpec) -> str:
     pkg = plugin.name
     if client == "agy":
+        if _agy_needs_git_staging(plugin.source):
+            return _agy_staged_remediation(plugin, refresh=True)
         return f"agy plugin uninstall {pkg} && agy plugin install {_agy_source(plugin)}"
     if client == "claude":
         return f"claude plugin marketplace update {pkg} && claude plugin update {pkg}@{pkg} --scope user"
@@ -1468,6 +1497,9 @@ def setup_host(
             )
         )
 
+    # Associate staged clone actions with their corresponding install actions.
+    staged_actions: list[tuple[PlannedAction, PlannedAction, str]] = []
+
     # 3. Native client plugins across target clients.
     cli_versions = {pkg: info.get("version") for pkg, info in state["clis"].items()}
     for client in target_clients:
@@ -1484,7 +1516,28 @@ def setup_host(
 
             if client == "agy":
                 url = _agy_source(plugin)
-                if not installed:
+                if (not installed or needs_refresh) and _agy_needs_git_staging(plugin.source):
+                    stage = "<temporary checkout>/repo"
+                    clone = PlannedAction(
+                        kind="command", component=f"agy:{pkg}",
+                        description=f"Shallow-clone the source for Antigravity plugin '{pkg}' into a temporary checkout.",
+                        command=["git", "clone", "--depth", "1", _agy_git_clone_url(plugin), stage],
+                    )
+                    install = PlannedAction(
+                        kind="command", component=f"agy:{pkg}",
+                        description=f"Install Antigravity plugin '{pkg}' from the temporary checkout.",
+                        command=["agy", "plugin", "install", stage],
+                    )
+                    actions.append(clone)
+                    if installed:
+                        actions.append(PlannedAction(
+                            kind="command", component=f"agy:{pkg}",
+                            description=f"Remove previous Antigravity plugin '{pkg}' before reinstall.",
+                            command=["agy", "plugin", "uninstall", pkg],
+                        ))
+                    actions.append(install)
+                    staged_actions.append((clone, install, pkg))
+                elif not installed:
                     actions.append(
                         PlannedAction(
                             kind="command",
@@ -1662,25 +1715,36 @@ def setup_host(
     # Execute unless --dry-run.
     ok = True
     if not dry_run:
-        for action in actions:
-            if action.kind == "skip":
-                continue
-            if action.kind == "command" and action.command is not None:
-                res = run_cmd(action.command, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, env=effective_env)
-                action.returncode = res.returncode
-                action.stdout = res.stdout.strip()
-                action.stderr = res.stderr.strip()
-                if res.ok:
+        with ExitStack() as staging_dirs:
+            for action in actions:
+                if action.kind == "skip":
+                    continue
+                for clone, install, pkg in staged_actions:
+                    if action is clone:
+                        tmp = staging_dirs.enter_context(tempfile.TemporaryDirectory(
+                            prefix=f"gardenia-agy-{pkg}-", dir=effective_env.get("TMPDIR") or None
+                        ))
+                        stage = str(Path(tmp) / "repo")
+                        assert clone.command is not None and install.command is not None
+                        clone.command[-1] = stage
+                        install.command[-1] = stage
+                        break
+                if action.kind == "command" and action.command is not None:
+                    res = run_cmd(action.command, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, env=effective_env)
+                    action.returncode = res.returncode
+                    action.stdout = res.stdout.strip()
+                    action.stderr = res.stderr.strip()
+                    if res.ok:
+                        action.status = "executed"
+                    else:
+                        action.status = "failed"
+                        ok = False
+                        break
+                elif action.kind == "write_file" and action.path is not None and rendered_reserve_toml is not None:
+                    target = Path(action.path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(rendered_reserve_toml, encoding="utf-8")
                     action.status = "executed"
-                else:
-                    action.status = "failed"
-                    ok = False
-                    break
-            elif action.kind == "write_file" and action.path is not None and rendered_reserve_toml is not None:
-                target = Path(action.path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(rendered_reserve_toml, encoding="utf-8")
-                action.status = "executed"
 
     return {
         "scope": "host",

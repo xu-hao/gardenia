@@ -2,6 +2,10 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## [Unreleased]
+
+- Stage Git plugin sources unsupported by `agy` in a temporary shallow clone, acquiring refreshes before uninstalling the existing plugin (#59).
+
 ## 0.4.0 — 2026-12-08
 
 - Exempt pure managed-block policy refreshes (`AGENTS.md` and/or `CLAUDE.md` under `--sync-policy`) from repository gates, virtualenv provisioning, and `agc` during `gardenia repos upgrade` whenever no dependency or lockfile upgrades run (`--no-upgrade-locks` or host-tool-only `--package` values), recording `skip_gate:policy_sync` and landing via `gh pr merge --merge --delete-branch` (`gh_pr_merge_policy_sync`) regardless of `[params.gardenia] docs_exemption`; pure policy-sync pull requests also land via `gh_pr_merge_policy_sync` after gated sweeps when lockfiles did not change (#54).

@@ -333,6 +333,8 @@ def test_host_setup_installs_private_tool_and_registers_three_host_plugin(tmp_pa
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_path = tmp_path / "setup.jsonl"
     make_python_shim(bin_dir, "uv", "pass\n", log_path=log_path)
+    (bin_dir / "git").unlink()
+    make_python_shim(bin_dir, "git", "pass\n", log_path=log_path)
     for client in ("codex", "claude", "agy"):
         body = (
             "import sys\n"
@@ -351,24 +353,30 @@ def test_host_setup_installs_private_tool_and_registers_three_host_plugin(tmp_pa
         ["codex", "plugin", "add", "hotgate@hotgate"],
         ["claude", "plugin", "marketplace", "add", source],
         ["claude", "plugin", "install", "hotgate@hotgate", "--scope", "user"],
-        ["agy", "plugin", "install", source],
+        ["git", "clone", "--depth", "1", source, executed[-1][-1]],
+        ["agy", "plugin", "install", executed[-1][-1]],
     ]
+    assert not Path(executed[-1][-1]).exists()
     logged = [[Path(item["argv"][0]).name, *item["argv"][1:]] for item in _read_jsonl(log_path)]
     for command in executed:
         assert command in logged
 
 
 @pytest.mark.parametrize(
-    ("source", "marketplace", "agy_target"),
+    ("source", "marketplace", "agy_target", "staged"),
     [
-        ("git+https://example.com/o/p.git", "https://example.com/o/p.git", "https://example.com/o/p.git"),
-        ("git+ssh://git@example.com/o/p.git", "ssh://git@example.com/o/p.git", "ssh://git@example.com/o/p.git"),
-        ("example-owner/p", "example-owner/p", "https://github.com/example-owner/p"),
-        ("/srv/checkouts/p", "/srv/checkouts/p", "/srv/checkouts/p"),
+        ("git+https://example.com/o/p.git", "https://example.com/o/p.git", "https://example.com/o/p.git", True),
+        ("git+ssh://git@example.com/o/p.git", "ssh://git@example.com/o/p.git", "ssh://git@example.com/o/p.git", True),
+        ("https://github.com/o/p.git", "https://github.com/o/p.git", "https://github.com/o/p.git", True),
+        ("file:///srv/p", "file:///srv/p", "file:///srv/p", True),
+        ("git+file:///srv/p", "file:///srv/p", "file:///srv/p", True),
+        ("git+https://github.com/o/p", "https://github.com/o/p", "https://github.com/o/p", False),
+        ("example-owner/p", "example-owner/p", "https://github.com/example-owner/p", False),
+        ("/srv/checkouts/p", "/srv/checkouts/p", "/srv/checkouts/p", False),
     ],
 )
 def test_host_setup_translates_plugin_sources_per_client(
-    tmp_path: Path, source: str, marketplace: str, agy_target: str
+    tmp_path: Path, source: str, marketplace: str, agy_target: str, staged: bool
 ) -> None:
     env, _, bin_dir = make_isolated_env(tmp_path)
     for client in ("claude", "agy"):
@@ -378,7 +386,12 @@ def test_host_setup_translates_plugin_sources_per_client(
     res = setup_host(installer="auto", broker="skip", dry_run=True, env=_with_uv(env), platform="linux")
     commands = [a["command"] for a in res["actions"] if a["command"] and a["component"].endswith(":p")]
     assert ["claude", "plugin", "marketplace", "add", marketplace] in commands
-    assert ["agy", "plugin", "install", agy_target] in commands
+    if staged:
+        clone = next(cmd for cmd in commands if cmd[:2] == ["git", "clone"])
+        assert clone[:5] == ["git", "clone", "--depth", "1", agy_target]
+        assert ["agy", "plugin", "install", clone[-1]] in commands
+    else:
+        assert ["agy", "plugin", "install", agy_target] in commands
 
 
 @pytest.mark.parametrize(
@@ -1099,3 +1112,78 @@ def test_repos_upgrade_unresolved_snippet_is_skipped_unless_requested(tmp_path: 
     assert "Could not resolve AGENTS.snippet.md for 'hotgate'" in failed["error"]
     assert (repo / "AGENTS.md").read_text(encoding="utf-8") == committed
     assert _status(repo, host.env) == ""
+
+@pytest.mark.parametrize("clone_fails", [False, True])
+def test_agy_refresh_stages_before_uninstall(tmp_path: Path, clone_fails: bool) -> None:
+    host = _hotgate_host(tmp_path)
+    log = tmp_path / "staging.jsonl"
+    (host.bin_dir / "git").unlink()
+    make_python_shim(host.bin_dir, "git", "import sys\nsys.exit(1 if " + repr(clone_fails) + " else 0)\n", log_path=log)
+    make_python_shim(host.bin_dir, "agy", "import sys\nif sys.argv[1:] == ['plugin', 'list', '--json']:\n    print('[{\"name\":\"hotgate\",\"enabled\":true,\"version\":\"0.2.0\"}]')\n", log_path=log)
+    res = setup_host(clients=["agy"], installer="uv", broker="skip", upgrade=True, env=_with_uv(host.env))
+    commands = [[Path(item["argv"][0]).name, *item["argv"][1:]] for item in _read_jsonl(log)]
+    commands = [cmd for cmd in commands if cmd[1:3] != ["plugin", "list"]]
+    commands = [cmd for cmd in commands if cmd[0] == "git" or "hotgate" in cmd or (cmd[1:3] == ["plugin", "install"] and "gardenia-agy-hotgate-" in cmd[-1])]
+    assert commands[0][:4] == ["git", "clone", "--depth", "1"]
+    stage = Path(commands[0][-1])
+    assert commands[0][-2] == "git@github.com:example-owner/hotgate.git"
+    if clone_fails:
+        assert not res["ok"]
+        assert ["agy", "plugin", "uninstall", "hotgate"] not in commands
+    else:
+        assert res["ok"]
+        assert commands[1:] == [["agy", "plugin", "uninstall", "hotgate"], ["agy", "plugin", "install", str(stage)]]
+    assert not stage.exists()
+
+@pytest.mark.parametrize("install_fails", [False, True])
+def test_agy_fresh_staging_cleans_up_and_honors_tmpdir(tmp_path: Path, install_fails: bool) -> None:
+    host = _hotgate_host(tmp_path, installed=())
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    host.env["TMPDIR"] = str(scratch)
+    log = tmp_path / "stage-fresh.jsonl"
+    (host.bin_dir / "git").unlink()
+    make_python_shim(host.bin_dir, "git", "pass\n", log_path=log)
+    make_python_shim(host.bin_dir, "agy", "import sys\nif sys.argv[1:] == ['plugin', 'list', '--json']:\n    print('[]')\nelif sys.argv[1:3] == ['plugin', 'install'] and 'gardenia-agy-hotgate-' in sys.argv[-1]:\n    sys.exit(" + repr(int(install_fails)) + ")\n", log_path=log)
+    res = setup_host(clients=["agy"], installer="uv", broker="skip", env=_with_uv(host.env))
+    actions = [a for a in res["actions"] if a["component"] == "agy:hotgate"]
+    assert len(actions) == 2
+    clone, install = actions
+    assert clone["command"][:5] == ["git", "clone", "--depth", "1", "git@github.com:example-owner/hotgate.git"]
+    stage = Path(clone["command"][-1])
+    assert stage.parent.parent == scratch
+    assert install["command"] == ["agy", "plugin", "install", str(stage)]
+    assert clone["status"] == "executed" and clone["returncode"] == 0
+    assert install["status"] == ("failed" if install_fails else "executed")
+    assert res["ok"] is not install_fails
+    assert not stage.parent.exists()
+
+
+def test_agy_staging_dry_run_only_plans_commands(tmp_path: Path) -> None:
+    host = _hotgate_host(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    host.env["TMPDIR"] = str(scratch)
+    log = tmp_path / "git.jsonl"
+    (host.bin_dir / "git").unlink()
+    make_python_shim(host.bin_dir, "git", "pass\n", log_path=log)
+    res = setup_host(clients=["agy"], installer="uv", broker="skip", upgrade=True, dry_run=True, env=_with_uv(host.env))
+    actions = [a for a in res["actions"] if a["component"] == "agy:hotgate"]
+    assert [a["command"][:3] for a in actions] == [["git", "clone", "--depth"], ["agy", "plugin", "uninstall"], ["agy", "plugin", "install"]]
+    assert actions[0]["command"][-1] == actions[-1]["command"][-1]
+    assert all(a["status"] == "planned" for a in actions)
+    assert not list(scratch.iterdir()) and not log.exists()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_agy_staged_remediation_clones_before_install(tmp_path: Path, installed: bool) -> None:
+    host = _hotgate_host(tmp_path, installed=("agy",) if installed else (), versions={"agy": "0.1.0"})
+    findings = check_host(env=host.env, platform="linux")["findings"]
+    remediation = next(f["remediation"] for f in findings if f["component"] == "agy:hotgate")
+    assert "git clone --depth 1 git@github.com:example-owner/hotgate.git" in remediation
+    assert 'agy plugin install "$stage/repo"' in remediation
+    assert 'rm -rf "$stage"' in remediation
+    if installed:
+        assert remediation.index("git clone") < remediation.index("agy plugin uninstall hotgate") < remediation.index("agy plugin install")
+    else:
+        assert "agy plugin uninstall" not in remediation
