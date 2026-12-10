@@ -2,7 +2,7 @@
 
 All notable changes to `gardenia` are documented in this file.
 
-## [Unreleased]
+## 0.4.1 — 2026-12-10
 
 - Stage Git plugin sources unsupported by `agy` in a temporary shallow clone, acquiring refreshes before uninstalling the existing plugin (#59).
 
