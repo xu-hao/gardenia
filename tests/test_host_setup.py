@@ -305,7 +305,7 @@ def test_host_setup_installs_or_upgrades_agrein_cli_and_refreshes_drifted_agrein
     assert ["uv", "tool", "install", "agrein"] in missing_cmds
     assert not any(c == ["uv", "tool", "install", "howhard"] for c in missing_cmds)
 
-    # 2. Outdated agrein CLI (0.6.0 < 0.7.0) and drifted agrein plugin (0.6.0 vs 0.7.0) refresh without --upgrade.
+    # 2. A drifted agrein plugin (0.6.0) is refreshed to match a healthy agrein CLI (0.7.0) without --upgrade.
     env_drift, home_drift, bin_drift = make_isolated_env(tmp_path / "drift")
     drift_log = tmp_path / "drift.jsonl"
     _install_logging_installer(bin_drift, "uv", drift_log)
@@ -327,6 +327,7 @@ def test_host_setup_installs_or_upgrades_agrein_cli_and_refreshes_drifted_agrein
     assert ["agy", "plugin", "uninstall", "agrein"] in drift_cmds
     assert ["agy", "plugin", "install", "https://github.com/xu-hao/agrein"] in drift_cmds
 
+    # 3. An outdated agrein CLI (0.6.0 < 0.7.0) is upgraded without --upgrade.
     env_outdated, home_outdated, bin_outdated = make_isolated_env(tmp_path / "outdated")
     outdated_log = tmp_path / "outdated.jsonl"
     _install_logging_installer(bin_outdated, "uv", outdated_log)
@@ -336,3 +337,73 @@ def test_host_setup_installs_or_upgrades_agrein_cli_and_refreshes_drifted_agrein
     outdated_cmds = _read_logged_commands(outdated_log)
     assert ["uv", "tool", "install", "--upgrade", "agrein"] in outdated_cmds
 
+
+_AGREIN_REFRESH_COMMANDS = [
+    ["agy", "plugin", "uninstall", "agrein"],
+    ["agy", "plugin", "install", "https://github.com/xu-hao/agrein"],
+    ["claude", "plugin", "marketplace", "update", "agrein"],
+    ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+    ["codex", "plugin", "marketplace", "upgrade", "agrein"],
+    ["codex", "plugin", "add", "agrein@agrein"],
+]
+
+
+@pytest.mark.parametrize(
+    ("cli_present", "cli_command"),
+    [
+        pytest.param(False, ["uv", "tool", "install", "agrein"], id="missing-cli"),
+        pytest.param(True, ["uv", "tool", "install", "--upgrade", "agrein"], id="outdated-cli"),
+    ],
+)
+def test_host_setup_refreshes_installed_plugins_when_linked_cli_changes(
+    tmp_path: Path, cli_present: bool, cli_command: list[str]
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    _install_logging_installer(bin_dir, "uv", log_path)
+    # Every client has the agrein plugin at 0.6.0, so it never drifts from the pre-setup CLI.
+    install_healthy_host_shims(bin_dir, home, agrein_ver="0.6.0", log_path=log_path)
+    if not cli_present:
+        (bin_dir / "agrein").unlink()
+    args = ["host", "setup", "--clients", "agy,claude,codex", "--json"]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stderr
+    planned_cmds = [a["command"] for a in json.loads(planned.stdout)["actions"] if a["kind"] == "command"]
+    # The CLI change comes first; plugins linked to unchanged CLIs are left alone.
+    assert planned_cmds == [cli_command, *_AGREIN_REFRESH_COMMANDS]
+    assert not any(c in planned_cmds for c in _read_logged_commands(log_path))
+
+    log_path.unlink()
+    live = run_cli(args, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stderr
+    assert [c for c in _read_logged_commands(log_path) if c in planned_cmds] == planned_cmds
+
+
+def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    _install_logging_installer(bin_dir, "uv", log_path)
+    install_healthy_host_shims(
+        bin_dir,
+        home,
+        claude_plugins=[
+            {"id": "agrein@agrein", "version": "0.6.0", "scope": "user", "enabled": False},
+            {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
+            {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
+            {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
+        ],
+        log_path=log_path,
+    )
+    (bin_dir / "agrein").unlink()
+
+    proc = run_cli(["host", "setup", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
+    assert proc.returncode == 0, proc.stderr
+    plugin_cmds = [
+        c for c in _read_logged_commands(log_path) if c[:2] == ["claude", "plugin"] and c[2] != "list"
+    ]
+    assert plugin_cmds == [
+        ["claude", "plugin", "marketplace", "update", "agrein"],
+        ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+        ["claude", "plugin", "enable", "agrein@agrein"],
+    ]

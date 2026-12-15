@@ -121,7 +121,7 @@ Accepted install sources:
 | `name` | yes | | Plugin name, also its Claude Code and Codex marketplace name (`<name>@<name>`). |
 | `source` | for new plugins | | Git URL (`git+ssh://`, `git+https://`, `git+file://`, `ssh://`, `https://`, `file://`, or `user@host:path`), GitHub `owner/repo`, or a local path as above. A PyPI name is rejected. |
 | `clients` | no | `["codex", "claude", "agy"]` | Clients that should have the plugin. |
-| `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift. |
+| `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift and to refresh the plugin when `host setup` installs or upgrades that tool. |
 
 `claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
 
@@ -345,6 +345,10 @@ gardenia host setup \
 | `--overwrite-config` | Permit replacing an existing `~/.config/agroute/config.toml`. |
 | `--dry-run` | Return the ordered action plan without executing commands or writing files. |
 | `--json` | Emit structured JSON result including the ordered `actions` list. |
+
+Without `--upgrade`, setup still installs missing CLIs, upgrades CLIs below their minimum
+version, and refreshes an installed plugin when its version differs from its linked CLI or
+when the same run installs or upgrades that CLI. `--dry-run` plans the same refreshes.
 
 `gardenia host setup` installs configured tools from their install source and registers
 configured plugins from their `source` in the same ordered plan as the built-ins. In JSON,

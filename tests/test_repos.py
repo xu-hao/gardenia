@@ -2065,4 +2065,3 @@ def test_repos_upgrade_package_agrein_refreshes_policy_unless_declared_dependenc
     assert any(call[:2] == ["pip", "install"] and call[-2:] == ["--upgrade", package] for call in uv_calls)
     assert gate_marker.read_text(encoding="utf-8") == "ran\n"
     _assert_no_upgrade_leftovers(tmp_path, env, [host_tool_repo, dep_repo])
-

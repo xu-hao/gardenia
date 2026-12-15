@@ -538,4 +538,3 @@ def test_repo_check_validates_optional_agrein_toml_and_reports_agrein_store(tmp_
         and "agrein.toml has invalid TOML" in f["message"]
         for f in bad_data["findings"]
     )
-

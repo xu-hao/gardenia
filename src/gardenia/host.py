@@ -1387,7 +1387,7 @@ def setup_host(
     else:
         chosen_installer = "uv" if _which("uv", effective_env) else ("pipx" if _which("pipx", effective_env) else None)
 
-    agcoord_cli_mutated = False
+    changed_clis: set[str] = set()
     for spec in target_specs:
         cli_info = state["clis"][spec.name]
         installed = bool(cli_info["installed"])
@@ -1406,8 +1406,7 @@ def setup_host(
                     command=cmd,
                 )
             )
-            if spec.name == "agcoord":
-                agcoord_cli_mutated = True
+            changed_clis.add(spec.name)
         elif upgrade or status != "ok":
             cmd = (
                 _uv_upgrade_command(spec)
@@ -1422,8 +1421,7 @@ def setup_host(
                     command=cmd,
                 )
             )
-            if spec.name == "agcoord":
-                agcoord_cli_mutated = True
+            changed_clis.add(spec.name)
         else:
             actions.append(
                 PlannedAction(
@@ -1459,7 +1457,7 @@ def setup_host(
                     status="skipped",
                 )
             )
-        elif not broker_reachable or upgrade or agcoord_cli_mutated:
+        elif not broker_reachable or upgrade or "agcoord" in changed_clis:
             actions.append(
                 PlannedAction(
                     kind="command",
@@ -1512,7 +1510,8 @@ def setup_host(
             plugin_ver = pinfo.get("version")
             cli_ver = cli_versions.get(plugin.cli) if plugin.cli is not None else None
             drifted = bool(cli_ver and plugin_ver and cli_ver != plugin_ver)
-            needs_refresh = upgrade or drifted
+            # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
+            needs_refresh = upgrade or drifted or plugin.cli in changed_clis
 
             if client == "agy":
                 url = _agy_source(plugin)
@@ -1618,7 +1617,8 @@ def setup_host(
                             command=["claude", "plugin", "update", plugin_id, "--scope", "user"],
                         )
                     )
-                elif not enabled:
+                # Updating a disabled plugin leaves it disabled, so enable it after any refresh.
+                if installed and not enabled:
                     actions.append(
                         PlannedAction(
                             kind="command",
@@ -1627,7 +1627,7 @@ def setup_host(
                             command=["claude", "plugin", "enable", plugin_id],
                         )
                     )
-                else:
+                elif installed and not needs_refresh:
                     actions.append(
                         PlannedAction(
                             kind="skip",
