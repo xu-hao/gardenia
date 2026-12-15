@@ -20,7 +20,7 @@ or `howhard`, and never calls `agc` recursively from inside an already admitted 
 | COORDINATOR (interactive session in primary checkout or epic control plane)              |
 |                                                                                          |
 |  1. Triage, dependency DAG & upfront owner rulings                                       |
-|     -> agrein: ticket-delivery + epic-queue + owner-escalation                           |
+|     -> agrein: workstream-coordinator + ticket-delivery + epic-queue + owner-escalation  |
 |                                                                                          |
 |  2. Filter eligible routes within live subscription quotas & credit reserves             |
 |     -> agr usage                                                                         |
@@ -87,11 +87,11 @@ or `howhard`, and never calls `agc` recursively from inside an already admitted 
    or `pick --host <codex|claude|agy>`. Whenever `baseline_request` is non-null during
    `context` / `retrieve` / `decide`, the baseline capability forecast runs in a fresh,
    independent stateless context so prior debate or sunk-cost bias in the coordinator
-   thread does not skew difficulty estimates. Both
-   `agroute` (`<git-common-dir>/agroute/`) and `howhard` (`<git-common-dir>/howhard/`)
-   store repository-local state under `--git-common-dir`, so observations and memories are
-   shared automatically across linked worktrees of the same clone without being tracked in
-   Git.
+   thread does not skew difficulty estimates. `agrein` (`<git-common-dir>/agrein/`),
+   `agroute` (`<git-common-dir>/agroute/`), and `howhard` (`<git-common-dir>/howhard/`)
+   store repository-local state under `--git-common-dir`, so topology, observations, and
+   memories are shared automatically across linked worktrees of the same clone without
+   being tracked in Git.
 3. **Receipt matching vs. raw native feedback (`agr plan` → `howhard observe`)** — `agr
    plan` emits a `feedback` block specifying whether the executed worker matches the
    selected decision receipt (`matched_receipt`, scored directly against `decision_id`) or
@@ -116,7 +116,8 @@ or `howhard`, and never calls `agc` recursively from inside an already admitted 
 synchronizes, and audits the environment around that loop:
 
 - **Workstation (`gardenia host`)** — `gardenia host setup` and `gardenia host check`
-  ensure `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`), `agc` (`>= 0.10.0` on Linux), the
+  ensure `agrein` (`>= 0.7.0`), `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`), `agc`
+  (`>= 0.10.0` on Linux), the
   Linux `agc` broker (preserving active `cgroup-v2` enforcement), user-scoped client
   plugins (`codex`, `claude`, `agy`), and `~/.config/agroute/config.toml` reserves are
   installed and version-aligned.
@@ -126,7 +127,8 @@ synchronizes, and audits the environment around that loop:
   from `gardenia.toml` or `[tool.gardenia]`), stamp one sibling block per active plugin
   from its `AGENTS.snippet.md` (`agrein`, the `routing` plugin, and `agcoord`), filling in
   any [typed plugin parameters](reference.md#typed-plugin-parameters), maintain
-  `CLAUDE.md -> AGENTS.md`, and inspect `<git-common-dir>/{howhard,agroute}/` read-only.
+  `CLAUDE.md -> AGENTS.md`, validate optional `{agrein,howhard,agroute,agcoord}.toml`
+  syntax, and inspect `<git-common-dir>/{agrein,howhard,agroute}/` read-only.
 - **Workstation fleet (`gardenia repos` & `gardenia check`)** — `gardenia check` reports
   host and repository findings together with `"scope": "host"` or `"scope": "repo"`, while
   `gardenia repos` (`scan`, `list`, `check`, `upgrade`) audits all registered primary

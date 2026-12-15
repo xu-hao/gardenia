@@ -28,7 +28,7 @@ def make_isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
-    # Expose only git inside bin_dir so real howhard/agr/agc/agy/claude/codex/uv/pipx never leak.
+    # Expose only git inside bin_dir so real agrein/howhard/agr/agc/agy/claude/codex/uv/pipx never leak.
     git_real = shutil.which("git")
     assert git_real is not None, "git must be installed on the test machine"
     git_link = bin_dir / "git"
@@ -64,6 +64,7 @@ def install_healthy_host_shims(
     bin_dir: Path,
     home: Path,
     *,
+    agrein_ver: str = "0.7.0",
     howhard_ver: str = "6.0.0",
     agr_ver: str = "0.7.0",
     agc_ver: str = "0.10.1",
@@ -75,6 +76,19 @@ def install_healthy_host_shims(
     log_path: Path | None = None,
 ) -> None:
     """Populate fake host CLI shims and Codex config/cache inside tmp_path."""
+
+    make_python_shim(
+        bin_dir,
+        "agrein",
+        f"""
+        import sys
+        if "--version" in sys.argv:
+            print("agrein {agrein_ver}")
+            sys.exit(0)
+        sys.exit(0)
+        """,
+        log_path=log_path,
+    )
 
     make_python_shim(
         bin_dir,
@@ -181,7 +195,7 @@ def install_healthy_host_shims(
     make_python_shim(bin_dir, "agc", agc_body, log_path=log_path)
 
     default_agy = agy_plugins if agy_plugins is not None else [
-        {"name": "agrein", "enabled": True, "version": "0.1.0"},
+        {"name": "agrein", "enabled": True, "version": agrein_ver},
         {"name": "agcoord", "enabled": True, "version": agc_ver},
         {"name": "howhard", "enabled": True, "version": howhard_ver},
         {"name": "agroute", "enabled": True, "version": agr_ver},
@@ -200,7 +214,7 @@ def install_healthy_host_shims(
     )
 
     default_claude = claude_plugins if claude_plugins is not None else [
-        {"id": "agrein@agrein", "version": "0.1.0", "scope": "user", "enabled": True},
+        {"id": "agrein@agrein", "version": agrein_ver, "scope": "user", "enabled": True},
         {"id": "agcoord@agcoord", "version": agc_ver, "scope": "user", "enabled": True},
         {"id": "howhard@howhard", "version": howhard_ver, "scope": "user", "enabled": True},
         {"id": "agroute@agroute", "version": agr_ver, "scope": "user", "enabled": True},
@@ -233,7 +247,7 @@ def install_healthy_host_shims(
     )
 
     c_versions = codex_versions if codex_versions is not None else {
-        "agrein": "0.1.0",
+        "agrein": agrein_ver,
         "agcoord": agc_ver,
         "howhard": howhard_ver,
         "agroute": agr_ver,

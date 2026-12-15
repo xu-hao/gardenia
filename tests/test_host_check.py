@@ -35,6 +35,10 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
     assert data["format"] == "gardenia-check-v1"
     assert data["ok"] is True
     assert data["findings"] == []
+    assert data["host"]["clis"]["agrein"]["binary"] == "agrein"
+    assert data["host"]["clis"]["agrein"]["min_version"] == "0.7.0"
+    assert data["host"]["clis"]["agrein"]["version"] == "0.7.0"
+    assert data["host"]["clis"]["agrein"]["status"] == "ok"
     assert data["host"]["clis"]["howhard"]["min_version"] == "6.0.0"
     assert data["host"]["clis"]["howhard"]["version"] == "6.0.0"
     assert data["host"]["clis"]["howhard"]["status"] == "ok"
@@ -93,13 +97,19 @@ def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path
         agr_ver="0.7.0",
         agc_ver="0.10.1",
         agy_plugins=[
-            {"name": "agrein", "enabled": True, "version": "0.1.0"},
+            {"name": "agrein", "enabled": True, "version": "0.7.0"},
             {"name": "agcoord", "enabled": True, "version": "0.9.1"},
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
         ],
+        claude_plugins=[
+            {"id": "agrein@agrein", "version": "0.6.0", "scope": "user", "enabled": True},
+            {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
+            {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
+            {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
+        ],
         codex_versions={
-            "agrein": "0.1.0",
+            "agrein": "0.7.0",
             "agcoord": "0.10.1",
             "howhard": "6.0.0",
             "agroute": "0.5.2",
@@ -110,11 +120,12 @@ def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path
     assert non_strict.returncode == 0
     payload = json.loads(non_strict.stdout)
     warnings = [f for f in payload["findings"] if f["severity"] == "warning"]
-    assert len(warnings) == 2
+    assert len(warnings) == 3
     assert all(f["scope"] == "host" for f in warnings)
     components = {f["component"] for f in warnings}
-    assert components == {"agy:agcoord", "codex:agroute"}
+    assert components == {"agy:agcoord", "claude:agrein", "codex:agroute"}
     assert any("agy plugin uninstall agcoord" in f["remediation"] for f in warnings)
+    assert any("claude plugin marketplace update agrein" in f["remediation"] for f in warnings)
     assert any("codex plugin marketplace upgrade agroute" in f["remediation"] for f in warnings)
 
     strict = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env)
@@ -148,6 +159,11 @@ def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config
         f["component"] == "howhard" and "version 5.0.0 is below minimum 6.0.0" in f["message"]
         for f in data["findings"]
     )
+    assert data["host"]["clis"]["agrein"]["status"] == "missing"
+    assert any(
+        f["component"] == "agrein" and "agrein >= 0.7.0" in f["message"]
+        for f in data["findings"]
+    )
     assert data["host"]["clis"]["agroute"]["status"] == "missing"
     assert data["host"]["clis"]["agcoord"]["status"] == "missing"
     assert data["host"]["agroute_config"]["valid"] is False
@@ -157,6 +173,7 @@ def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config
 @pytest.mark.parametrize(
     ("shim_kwarg", "component", "installed_version", "min_version"),
     [
+        ("agrein_ver", "agrein", "0.6.9", "0.7.0"),
         ("howhard_ver", "howhard", "5.0.0", "6.0.0"),
         ("agr_ver", "agroute", "0.6.9", "0.7.0"),
     ],
@@ -193,6 +210,7 @@ def test_host_check_skips_agcoord_on_non_linux_unless_requested(tmp_path: Path) 
 
     mac = check_host(env=env, platform="darwin", strict=True)
     assert mac["ok"] is True
+    assert mac["host"]["clis"]["agrein"]["status"] == "ok"
     assert mac["host"]["clis"]["agcoord"]["status"] == "skipped"
     assert mac["host"]["clis"]["agcoord"]["reason"] == "platform-unsupported"
     assert mac["host"]["broker"]["status"] == "skipped"

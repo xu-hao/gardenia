@@ -473,6 +473,9 @@ def _format_repo_human(repo: dict[str, Any]) -> list[str]:
         lines.append(f"    AGENTS.md {name} block: {block_status}")
     lines.append(f"    CLAUDE.md: {tracked['claude_md']['status']}")
     lines.append(f"  Local per-clone .git/ state ({local['git_common_dir']}):")
+    ag = local["agrein_store"]
+    ag_note = "present" if ag["exists"] else "not initialized"
+    lines.append(f"    agrein store: {ag_note}")
     hh = local["howhard_store"]
     hh_note = "present" if hh["exists"] else "not initialized"
     if hh["has_legacy_loose_json"]:
