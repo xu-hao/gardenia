@@ -1998,3 +1998,70 @@ def test_repos_upgrade_policy_sync_exemption_with_docs_exemption_false_and_contr
         env,
         [*policy_repos, gated_policy, uv_plus_agents, cargo_plus_agents, docs_allowed, docs_blocked],
     )
+
+
+@pytest.mark.parametrize("package", ["agrein", "agrein==0.7.0"])
+def test_repos_upgrade_package_agrein_refreshes_policy_unless_declared_dependency(
+    tmp_path: Path, package: str
+) -> None:
+    env, _, bin_dir = make_isolated_env(tmp_path)
+    _ensure_bash_in_bin(bin_dir)
+
+    uv_log = tmp_path / "uv.jsonl"
+    cargo_log = tmp_path / "cargo.jsonl"
+    gate_marker = tmp_path / "gate-ran.log"
+    _install_venv_uv_shim(bin_dir, uv_log)
+    make_python_shim(bin_dir, "cargo", "import sys\nsys.exit(2)\n", log_path=cargo_log)
+
+    # 1. Host-tool repository selecting agrein in profile.tools (not in pyproject.toml / uv.lock):
+    #    --package agrein refreshes drifted agrein block without handing agrein to uv or cargo.
+    host_tool_repo, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "host-tool-repo",
+        env,
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 1\n",
+        tools="agrein,agroute",
+        docs_exemption=False,
+        extra_files={
+            "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\n',
+            "uv.lock": "version = 1\n",
+            "Cargo.lock": "version = 3\n",
+        },
+    )
+    agents_path = host_tool_repo / "AGENTS.md"
+    drifted_agents = agents_path.read_text(encoding="utf-8").replace(
+        "workstream-coordinator", "legacy-agrein-wording"
+    )
+    assert drifted_agents != agents_path.read_text(encoding="utf-8")
+    agents_path.write_text(drifted_agents, encoding="utf-8")
+    _git(host_tool_repo, env, "add", "AGENTS.md")
+    _git(host_tool_repo, env, "commit", "-m", "Simulate drifted agrein sibling block")
+    _git(host_tool_repo, env, "push", "origin", "main")
+
+    res = _run_upgrade(tmp_path, env, [host_tool_repo], "--package", package)["host-tool-repo"]
+    assert res["status"] == "changes_verified"
+    assert res["changed_files"] == ["AGENTS.md"]
+    assert f"skip_dependency_upgrade:{package}:host-tool" in res["upgrade_actions"]
+    assert "skip_gate:policy_sync" in res["upgrade_actions"]
+    assert _read_jsonl(uv_log) == []
+    assert _read_jsonl(cargo_log) == []
+    assert not gate_marker.exists()
+
+    # 2. Control: a repository declaring agrein as a Python dependency upgrades it and runs the gate.
+    dep_repo, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "dep-repo",
+        env,
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 0\n",
+        tools="agrein,agroute",
+        extra_files={
+            "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["agrein>=0.7.0"]\n',
+        },
+    )
+    dep_res = _run_upgrade(tmp_path, env, [dep_repo], "--package", package)["dep-repo"]
+    assert dep_res["status"] == "up_to_date"
+    assert f"skip_dependency_upgrade:{package}:host-tool" not in dep_res["upgrade_actions"]
+    uv_calls = [item["argv"][1:] for item in _read_jsonl(uv_log)]
+    assert any(call[:2] == ["pip", "install"] and call[-2:] == ["--upgrade", package] for call in uv_calls)
+    assert gate_marker.read_text(encoding="utf-8") == "ran\n"
+    _assert_no_upgrade_leftovers(tmp_path, env, [host_tool_repo, dep_repo])

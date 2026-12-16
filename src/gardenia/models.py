@@ -61,13 +61,14 @@ class PluginSpec:
 
 
 BUILTIN_TOOLS: tuple[CliSpec, ...] = (
+    CliSpec(name="agrein", binary="agrein", min_version="0.7.0", linux_only=False),
     CliSpec(name="howhard", binary="howhard", min_version="6.0.0", linux_only=False),
     CliSpec(name="agroute", binary="agr", min_version="0.7.0", linux_only=False),
     CliSpec(name="agcoord", binary="agc", min_version="0.10.0", linux_only=True),
 )
 
 BUILTIN_PLUGINS: tuple[PluginSpec, ...] = (
-    PluginSpec(name="agrein", source=f"{GITHUB_OWNER}/agrein"),
+    PluginSpec(name="agrein", source=f"{GITHUB_OWNER}/agrein", cli="agrein"),
     PluginSpec(name="agcoord", source=f"{GITHUB_OWNER}/agcoord", cli="agcoord"),
     PluginSpec(name="howhard", source=f"{GITHUB_OWNER}/howhard", cli="howhard"),
     PluginSpec(name="agroute", source=f"{GITHUB_OWNER}/agroute", cli="agroute"),

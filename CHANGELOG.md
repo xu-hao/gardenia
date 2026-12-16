@@ -2,6 +2,13 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- Manage `agrein` (`>= 0.7.0`) as a built-in host CLI alongside its plugin: `gardenia host setup` installs and upgrades the `agrein` CLI and refreshes drifted client plugins, while `gardenia host check` verifies `agrein --version >= 0.7.0` and reports CLI-vs-plugin version drift (#65).
+- Refresh installed client plugins in the same `gardenia host setup` run that installs or upgrades their linked CLI, without `--upgrade`, and enable a disabled Claude Code plugin after refreshing it, so a second run is no longer needed (#65).
+- Check optional tracked `agrein.toml` TOML syntax (`repo.tracked.agrein_toml`) and report optional per-clone `<git-common-dir>/agrein` store presence additively (`repo.local_state.agrein_store` and human-readable `gardenia repo check` output) without requiring initialization when absent (#65).
+- Refresh the built-in offline `_AGREIN` fallback snippet in `src/gardenia/snippets.py` to match `agrein`'s canonical `AGENTS.snippet.md` (`workstream-coordinator`, `handoff`, and top-level delegation vs. leaf/epic worker roles) (#65).
+
 ## 0.4.1 — 2026-12-10
 
 - Stage Git plugin sources unsupported by `agy` in a temporary shallow clone, acquiring refreshes before uninstalling the existing plugin (#59).

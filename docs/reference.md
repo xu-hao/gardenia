@@ -89,7 +89,7 @@ and unsupported sources fail with exit code `2` before any host mutation. See th
 [`hotgate` example](host-vs-repo.md#custom-and-private-tools) and the
 [Creating a tool guide](creating-a-tool.md).
 
-An entry whose `name` matches a built-in (`howhard`, `agroute`, `agcoord` tools;
+An entry whose `name` matches a built-in (`agrein`, `howhard`, `agroute`, `agcoord` tools;
 `agrein`, `agcoord`, `howhard`, `agroute` plugins) overrides only the keys it sets,
 including `min_version`. Any other entry is added after the built-ins. Names use letters,
 digits, `.`, `_`, and `-`, start with a letter or digit, and cannot be `gardenia`.
@@ -121,7 +121,7 @@ Accepted install sources:
 | `name` | yes | | Plugin name, also its Claude Code and Codex marketplace name (`<name>@<name>`). |
 | `source` | for new plugins | | Git URL (`git+ssh://`, `git+https://`, `git+file://`, `ssh://`, `https://`, `file://`, or `user@host:path`), GitHub `owner/repo`, or a local path as above. A PyPI name is rejected. |
 | `clients` | no | `["codex", "claude", "agy"]` | Clients that should have the plugin. |
-| `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift. |
+| `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift and to refresh the plugin when `host setup` installs or upgrades that tool. |
 
 `claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
 
@@ -290,8 +290,8 @@ Checks performed (items 1, 3, and 4 also cover [configured tools and
 plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for its listed
 `clients`):
 
-1. Host CLIs on `PATH`: `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`), and on Linux `agc`
-   (`>= 0.10.0`).
+1. Host CLIs on `PATH`: `agrein` (`>= 0.7.0`), `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`),
+   and on Linux `agc` (`>= 0.10.0`).
 2. Linux `agcoord` broker status via `agc --json list --limit 1` (`30s` timeout),
    classifying `resource_bindings` into `cgroup-v2` (enforced) vs. `admission-only`
    (user mode) and distinguishing probe timeouts (`reason: "timeout"`, non-destructive
@@ -303,8 +303,8 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
      `[plugins."<pkg>@<pkg>"]`) and reads `~/.codex/plugins/cache/<pkg>/<pkg>/*/plugin.json`
      (selecting the highest semver, falling back to
      `~/.codex/.tmp/marketplaces/<pkg>/plugin.json`). Never runs `codex plugin list`.
-4. CLI-vs-plugin version drift (`howhard`, `agroute`, `agcoord`) and disabled/missing
-   plugins.
+4. CLI-vs-plugin version drift (`agrein`, `howhard`, `agroute`, `agcoord`) and
+   disabled/missing plugins.
 5. Host `agroute` reserve configuration at `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`
    (or `AGROUTE_USER_CONFIG` when set): TOML syntax, numeric bounds, and per-agent
    summary (`plan`, `enabled`, `host_reserve_pct`, `host_reserve_credit_usd`,
@@ -345,6 +345,10 @@ gardenia host setup \
 | `--overwrite-config` | Permit replacing an existing `~/.config/agroute/config.toml`. |
 | `--dry-run` | Return the ordered action plan without executing commands or writing files. |
 | `--json` | Emit structured JSON result including the ordered `actions` list. |
+
+Without `--upgrade`, setup still installs missing CLIs, upgrades CLIs below their minimum
+version, and refreshes an installed plugin when its version differs from its linked CLI or
+when the same run installs or upgrades that CLI. `--dry-run` plans the same refreshes.
 
 `gardenia host setup` installs configured tools from their install source and registers
 configured plugins from their `source` in the same ordered plan as the built-ins. In JSON,
@@ -389,13 +393,14 @@ Reports:
 - `repo.tracked`: `stealth`, `sibling_blocks` (`present` and `malformed` per expected block), `root`, `is_linked_worktree`, `config` (`gardenia.toml`, `[tool.gardenia]`,
   or `defaults`), `agents_md` (presence, managed block markers, drift vs. rendered block,
   referenced layers), `claude_md` (`symlink_to_agents`, `symlink_other`, `regular_file`,
-  `missing`), and optional `howhard.toml` / `agroute.toml` / `agcoord.toml` TOML validity
-  (`howhard_toml`, `agroute_toml`, `agcoord_toml`). Only TOML syntax is checked;
-  `gardenia` never inspects the keys of `agcoord.toml`.
-- `repo.local_state`: `git_dir`, `git_common_dir`, `howhard_store` (`store.json`,
-  `payloads.sqlite3`, and non-destructive counts of legacy loose `requests/*.json` /
-  `decisions/*.json`), and `agroute_store` (directory presence and non-mutating
-  `agr prices pending --json` check when `agr` is on `PATH`).
+  `missing`), and optional `agrein.toml` / `howhard.toml` / `agroute.toml` / `agcoord.toml`
+  TOML validity (`agrein_toml`, `howhard_toml`, `agroute_toml`, `agcoord_toml`). Only TOML
+  syntax is checked; `gardenia` never inspects tool-owned keys.
+- `repo.local_state`: `git_dir`, `git_common_dir`, `agrein_store` (directory, `store.json`,
+  and `topology.sqlite3` presence without requiring initialization when absent),
+  `howhard_store` (`store.json`, `payloads.sqlite3`, and non-destructive counts of legacy
+  loose `requests/*.json` / `decisions/*.json`), and `agroute_store` (directory presence
+  and non-mutating `agr prices pending --json` check when `agr` is on `PATH`).
 
 ## `gardenia repo init` & `gardenia repo render`
 
@@ -711,7 +716,8 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     "home": "/home/user",
     "detected_clients": ["codex", "claude", "agy"],
     "clis": {
-      "howhard": {"package": "howhard", "binary": "howhard", "min_version": "6.0.0", "installed": true, "path": "/home/user/.local/bin/howhard", "version": "6.0.0", "status": "ok", "reason": null}
+      "agrein": {"package": "agrein", "install_target": "agrein", "binary": "agrein", "min_version": "0.7.0", "installed": true, "path": "/home/user/.local/bin/agrein", "version": "0.7.0", "status": "ok", "reason": null},
+      "howhard": {"package": "howhard", "install_target": "howhard", "binary": "howhard", "min_version": "6.0.0", "installed": true, "path": "/home/user/.local/bin/howhard", "version": "6.0.0", "status": "ok", "reason": null}
     },
     "broker": {
       "status": "ok",
@@ -729,6 +735,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
       "config": {"source": "gardenia.toml", "valid": true, "values": {}},
       "agents_md": {"exists": true, "has_managed_block": true, "in_sync": true, "layers_referenced": {"agrein": true, "agroute": true, "howhard": true, "agcoord": true}},
       "claude_md": {"status": "symlink_to_agents", "target": "AGENTS.md"},
+      "agrein_toml": {"exists": false, "valid": null},
       "howhard_toml": {"exists": false, "valid": null},
       "agroute_toml": {"exists": false, "valid": null},
       "agcoord_toml": {"exists": false, "valid": null}
@@ -736,6 +743,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     "local_state": {
       "git_dir": "/path/to/repo/.git",
       "git_common_dir": "/path/to/repo/.git",
+      "agrein_store": {"exists": false, "store_json": false, "topology_sqlite": false},
       "howhard_store": {"exists": false, "store_json": false, "payloads_sqlite": false, "has_legacy_loose_json": false},
       "agroute_store": {"exists": false, "prices_pending_checked": true, "pending_price_count": 0, "pending_models": []}
     }

@@ -14,6 +14,7 @@ from conftest import (
     run_cli,
 )
 from gardenia import __version__
+from gardenia.host import HostInventory, verify_builtin_blocks
 from gardenia.repo import check_repo
 
 
@@ -30,7 +31,7 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
         bin_dir,
         home,
         agy_plugins=[
-            {"name": "agrein", "enabled": True, "version": "0.1.0"},
+            {"name": "agrein", "enabled": True, "version": "0.7.0"},
             {"name": "agcoord", "enabled": True, "version": "0.9.1"},  # drift warning
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
@@ -44,7 +45,10 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
     assert data["format"] == "gardenia-check-v1"
     assert data["ok"] is False
     assert data["host"] is not None
+    assert data["host"]["clis"]["agrein"]["status"] == "ok"
     assert data["repo"] is not None
+    assert data["repo"]["tracked"]["agrein_toml"]["exists"] is False
+    assert data["repo"]["local_state"]["agrein_store"]["exists"] is False
 
     host_findings = [f for f in data["findings"] if f["scope"] == "host"]
     repo_findings = [f for f in data["findings"] if f["scope"] == "repo"]
@@ -98,3 +102,8 @@ def test_repository_dogfoods_gardenia_cleanly(tmp_path: Path) -> None:
     assert result["repo"]["tracked"]["claude_md"]["status"] == "symlink_to_agents"
     non_info = [f for f in result["findings"] if f["severity"] != "info"]
     assert non_info == []
+    assert verify_builtin_blocks(
+        result["repo"]["tracked"]["config"]["values"]["tools"],
+        HostInventory(env),
+        repo_root=repo_root,
+    ) == []

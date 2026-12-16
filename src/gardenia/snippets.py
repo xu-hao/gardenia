@@ -11,12 +11,16 @@ from types import MappingProxyType
 from typing import Mapping
 
 _AGREIN = """\
-Use the installed agrein skills: ticket-delivery before changing code, docs,
-config, infrastructure, or live state; epic-queue when decomposing multi-ticket
-work or coordinating subagent workers; bug-investigation before fixing defects or
-failing checks; and owner-escalation for unsettled product/policy rulings, live
-operation approvals, and decision handoffs. An assigned leaf worker implements
-its ticket directly without recursively delegating it.
+Default top-level implementation intake, first and later requests, to
+workstream-coordinator; honor explicit workflows. Use ticket-delivery before
+changes, epic-queue within epics, bug-investigation for defects, owner-escalation
+for rulings/live approvals, and handoff to wrap up. Delegate non-trivial
+implementation, bug-fix, and independent-review tickets where subagents exist;
+keep read-only questions, ticket upkeep, owner escalations, and explicit
+single-session/no-subagent fallback inline. Briefs name role and owning ticket
+or epic: leaf workers execute directly via ticket-delivery without delegation;
+epic/interior coordinators use epic-queue and dispatch the next level, returning
+child briefs to their parent if nested spawning is unavailable.
 """
 
 _AGROUTE = """\

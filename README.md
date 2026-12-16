@@ -8,7 +8,7 @@
 
 Scaling coding agents beyond a single chat window takes three things working together:
 
-- **Standardized workflow ([`agrein`](https://github.com/xu-hao/agrein)):** Turns individual agents from ad-hoc sessions into a repeatable production line — issue-isolated worktrees, bug-first reproduction, dependency DAGs for epics, and clean PR handoffs.
+- **Standardized workflow ([`agrein`](https://github.com/xu-hao/agrein)):** Turns individual agents from ad-hoc sessions into a repeatable production line — workstream coordination, issue-isolated worktrees, bug-first reproduction, dependency DAGs for epics, worktree-shared topology state, and clean PR handoffs.
 - **Agent-agnostic routing & token optimization ([`agroute`](https://github.com/xu-hao/agroute) + [`howhard`](https://github.com/xu-hao/howhard)):** Interoperates across coding agents (`Claude Code`, `Codex`, `Antigravity`, and beyond), balances live usage limits, and learns the lightest model and effort level each task actually needs.
 - **Resource management & distributed compute ([`agcoord`](https://github.com/xu-hao/agcoord)):** Enforces local CPU and memory limits, overflows heavy or queued jobs onto remote/cloud runners, and lands concurrent PRs safely through a merge queue.
 
@@ -21,7 +21,7 @@ uv tool install gardenia
 cd /path/to/your/repo && gardenia init
 ```
 
-Open your coding agent (`claude`, `codex`, `agy`, etc.) in that repository and give it a task — your agents handle the rest. To watch live activity, run `agr tui` (routing & quotas) or `agc tui` (jobs, compute & merge queue).
+Open your coding agent (`claude`, `codex`, `agy`, etc.) in that repository (or start a single-baton coordinator session with `agrein coord`) and give it a task — your agents handle the rest. To watch live activity, run `agrein status` (workstream & epic topology), `agr tui` (routing & quotas), or `agc tui` (jobs, compute & merge queue).
 
 ## Commands
 

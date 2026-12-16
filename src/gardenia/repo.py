@@ -823,6 +823,16 @@ def _inspect_claude_md(repo_root: Path, profile: RepoProfile, findings: list[Fin
     return {"path": str(claude_path), "status": "missing", "target": None}
 
 
+def _inspect_agrein_local_store(git_common_dir: Path) -> dict[str, Any]:
+    store_dir = git_common_dir / "agrein"
+    return {
+        "path": str(store_dir),
+        "exists": store_dir.is_dir(),
+        "store_json": (store_dir / "store.json").is_file(),
+        "topology_sqlite": (store_dir / "topology.sqlite3").is_file(),
+    }
+
+
 def _inspect_howhard_local_store(git_common_dir: Path, findings: list[Finding]) -> dict[str, Any]:
     store_dir = git_common_dir / "howhard"
     exists = store_dir.is_dir()
@@ -1212,11 +1222,13 @@ def check_repo(
         replace(profile, claude_symlink=False) if stealth else profile,
         findings,
     )
+    agrein_toml = _inspect_optional_toml(git_info.root / "agrein.toml", "agrein-toml", findings)
     howhard_toml = _inspect_optional_toml(git_info.root / "howhard.toml", "howhard-toml", findings)
     agroute_toml = _inspect_optional_toml(git_info.root / "agroute.toml", "agroute-toml", findings)
     # ``agc`` owns this file's keys, so only its TOML syntax is checked.
     agcoord_toml = _inspect_optional_toml(git_info.root / AGCOORD_CONFIG_FILENAME, "agcoord-toml", findings)
 
+    agrein_store = _inspect_agrein_local_store(git_info.git_common_dir)
     howhard_store = _inspect_howhard_local_store(git_info.git_common_dir, findings)
     agroute_store = _inspect_agroute_local_store(git_info.root, git_info.git_common_dir, effective_env, findings)
 
@@ -1244,6 +1256,7 @@ def check_repo(
                 "layers_referenced": layers_referenced,
             },
             "claude_md": claude_md,
+            "agrein_toml": agrein_toml,
             "howhard_toml": howhard_toml,
             "agroute_toml": agroute_toml,
             "agcoord_toml": agcoord_toml,
@@ -1251,6 +1264,7 @@ def check_repo(
         "local_state": {
             "git_dir": str(git_info.git_dir),
             "git_common_dir": str(git_info.git_common_dir),
+            "agrein_store": agrein_store,
             "howhard_store": howhard_store,
             "agroute_store": agroute_store,
         },

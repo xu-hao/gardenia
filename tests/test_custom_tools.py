@@ -110,7 +110,7 @@ def _hotgate_host(
     }
     builtin_agy = [
         {"name": spec.name, "enabled": True, "version": version}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.1.0", "0.10.1", "6.0.0", "0.7.0"))
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.7.0", "0.10.1", "6.0.0", "0.7.0"))
     ]
     builtin_claude = [
         {"id": f"{item['name']}@{item['name']}", "version": item["version"], "scope": "user", "enabled": True}
@@ -189,7 +189,7 @@ def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> Non
 
     (home / "custom.toml").write_text(HOTGATE_CONFIG, encoding="utf-8")
     merged = load_host_config(override)
-    assert [spec.name for spec in merged.tools] == ["howhard", "agroute", "agcoord", "hotgate"]
+    assert [spec.name for spec in merged.tools] == ["agrein", "howhard", "agroute", "agcoord", "hotgate"]
     assert [spec.name for spec in merged.plugins] == ["agrein", "agcoord", "howhard", "agroute", "hotgate"]
 
 
@@ -239,6 +239,7 @@ source = "git+ssh://git@example.com/fork/agrein.git"
     config = load_host_config(env)
     targets = {spec.name: spec.target for spec in config.tools}
     assert targets == {
+        "agrein": "agrein",
         "howhard": "howhard",
         "agroute": "agroute",
         "agcoord": "agcoord",
@@ -742,7 +743,7 @@ def _builtin_snippet_host(tmp_path: Path) -> tuple[HotgateHost, Path]:
     (root / "AGENTS.snippet.md").write_text("<!-- agrein:begin -->\n- Installed agrein guidance.\n<!-- agrein:end -->\n")
     claude = [
         {"id": f"{spec.name}@{spec.name}", "version": version, "scope": "user", "enabled": True}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.1.0", "0.10.1", "6.0.0", "0.7.0"))
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.7.0", "0.10.1", "6.0.0", "0.7.0"))
     ]
     claude[0]["installPath"] = str(root)
     install_healthy_host_shims(host.bin_dir, host.home, claude_plugins=claude)
