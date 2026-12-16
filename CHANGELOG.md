@@ -2,7 +2,7 @@
 
 All notable changes to `gardenia` are documented in this file.
 
-## Unreleased
+## 0.5.0 — 2026-12-16
 
 - Manage `agrein` (`>= 0.7.0`) as a built-in host CLI alongside its plugin: `gardenia host setup` installs and upgrades the `agrein` CLI and refreshes drifted client plugins, while `gardenia host check` verifies `agrein --version >= 0.7.0` and reports CLI-vs-plugin version drift (#65).
 - Refresh installed client plugins in the same `gardenia host setup` run that installs or upgrades their linked CLI, without `--upgrade`, and enable a disabled Claude Code plugin after refreshing it, so a second run is no longer needed (#65).
