@@ -407,3 +407,54 @@ def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_p
         ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
         ["claude", "plugin", "enable", "agrein@agrein"],
     ]
+
+
+_DISABLED_AGREIN_REFRESH_AND_ENABLE = [
+    ["claude", "plugin", "marketplace", "update", "agrein"],
+    ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+    ["claude", "plugin", "enable", "agrein@agrein"],
+]
+
+
+@pytest.mark.parametrize(
+    ("plugin_ver", "extra_args"),
+    [
+        # The disabled plugin matches the healthy 0.7.0 CLI, so only --upgrade refreshes it.
+        pytest.param("0.7.0", ["--upgrade"], id="upgrade"),
+        # The disabled plugin drifted from the healthy 0.7.0 CLI, so a plain run refreshes it.
+        pytest.param("0.6.0", [], id="version-drift"),
+    ],
+)
+def test_host_setup_enables_disabled_claude_plugin_after_refresh(
+    tmp_path: Path, plugin_ver: str, extra_args: list[str]
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    _install_logging_installer(bin_dir, "uv", log_path)
+    install_healthy_host_shims(
+        bin_dir,
+        home,
+        claude_plugins=[
+            {"id": "agrein@agrein", "version": plugin_ver, "scope": "user", "enabled": False},
+            {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
+            {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
+            {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
+        ],
+        log_path=log_path,
+    )
+    args = ["host", "setup", "--clients", "claude", *extra_args, "--json"]
+
+    def agrein_plugin_cmds(cmds: list[list[str]]) -> list[list[str]]:
+        return [c for c in cmds if c[:2] == ["claude", "plugin"] and any("agrein" in part for part in c)]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stderr
+    planned_cmds = [a["command"] for a in json.loads(planned.stdout)["actions"] if a["kind"] == "command"]
+    # The dry run plans the refresh followed by the re-enable, and executes none of it.
+    assert agrein_plugin_cmds(planned_cmds) == _DISABLED_AGREIN_REFRESH_AND_ENABLE
+    assert not any(c in planned_cmds for c in _read_logged_commands(log_path))
+
+    log_path.unlink()
+    live = run_cli(args, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stderr
+    assert agrein_plugin_cmds(_read_logged_commands(log_path)) == _DISABLED_AGREIN_REFRESH_AND_ENABLE
