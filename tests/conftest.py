@@ -289,6 +289,10 @@ def install_agcoord_pair(
     client_ver: str,
     broker_ver: str,
     latest_ver: str = "0.15.0",
+    broker_mode: str = "cgroup-v2",
+    discovery: str = "ok",
+    reachable: bool = True,
+    installers: tuple[str, ...] = ("uv", "pipx"),
     log_path: Path | None = None,
 ) -> Path:
     """Replace the fake ``agc`` and installers with a version-coupled client/broker pair.
@@ -296,6 +300,10 @@ def install_agcoord_pair(
     The fake client refuses a broker on another minor line (as AGCoord does), the fake
     installers "install" the newest release their requirement admits, and the fake broker
     executable answers ``identity --json``. Returns the file holding the client version.
+
+    ``discovery`` breaks one step of reading the broker version: ``no-path`` (host config names
+    no executable), ``config-fails`` (``agc --json host config`` exits non-zero), or
+    ``identity-fails`` (the executable does not answer). ``reachable=False`` models a stopped broker.
     """
 
     version_file = root / "agc-client-version.txt"
@@ -305,23 +313,33 @@ def install_agcoord_pair(
         "agcoord-broker",
         f"""
         import json, sys
-        if sys.argv[1:] == ["identity", "--json"]:
+        if sys.argv[1:] == ["identity", "--json"] and {discovery!r} != "identity-fails":
             print(json.dumps({{"name": "agcoord-broker", "version": {broker_ver!r}, "protocol": 5}}))
             sys.exit(0)
         sys.exit(2)
         """,
     )
+    enforced = broker_mode == "cgroup-v2"
+    bindings: dict[str, Any] = (
+        {
+            "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"},
+            "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
+        }
+        if enforced
+        else {"jobs": {"backend": None, "kind": "generic", "mode": "admission-only", "unit": "admission-unit"}}
+    )
     list_payload = {
         "protocol": 5,
         "broker_pid": 12345,
         "capacities": {"cpu": 8, "jobs": 8, "memory": 17179869184},
-        "resource_bindings": {
-            "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"},
-            "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
-        },
+        "resource_bindings": bindings,
         "active": [],
         "queued": [],
     }
+    native_broker: dict[str, Any] = {"managed_service": enforced}
+    if discovery != "no-path":
+        native_broker["path"] = str(broker_path)
+    host_config = {"bindings": bindings, "native_broker": native_broker}
     make_python_shim(
         bin_dir,
         "agc",
@@ -332,9 +350,15 @@ def install_agcoord_pair(
             print(f"agc {{version}}")
             sys.exit(0)
         if sys.argv[1:] == ["--json", "host", "config"]:
-            print(json.dumps({{"native_broker": {{"managed_service": True, "path": {str(broker_path)!r}}}}}))
+            if {discovery!r} == "config-fails":
+                print("error: cannot derive host configuration", file=sys.stderr)
+                sys.exit(1)
+            print({json.dumps(json.dumps(host_config))})
             sys.exit(0)
         if sys.argv[1:3] == ["--json", "list"]:
+            if not {reachable!r}:
+                print("broker unreachable", file=sys.stderr)
+                sys.exit(1)
             if version.split(".")[:2] != {broker_ver!r}.split(".")[:2]:
                 print("error: native broker version is unsupported by this client: {broker_ver}", file=sys.stderr)
                 sys.exit(1)
@@ -346,6 +370,9 @@ def install_agcoord_pair(
     )
     older_minor = ".".join(latest_ver.split(".")[:2])
     for installer in ("uv", "pipx"):
+        if installer not in installers:
+            (bin_dir / installer).unlink(missing_ok=True)
+            continue
         make_python_shim(
             bin_dir,
             installer,

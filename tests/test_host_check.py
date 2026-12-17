@@ -340,3 +340,43 @@ def test_host_check_reports_broker_version_for_matching_agc_client(tmp_path: Pat
     assert data["host"]["broker"]["version"] == "0.14.0"
     assert data["host"]["broker"]["reachable"] is True
     assert not [f for f in data["findings"] if f["component"] == "agcoord-broker"]
+
+
+def test_host_check_recovers_enforcement_mode_of_broker_a_skewed_agc_client_cannot_reach(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0")
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    assert data["host"]["broker"]["reason"] == "version-mismatch"
+    assert data["host"]["broker"]["mode"] == "cgroup-v2"
+    assert data["host"]["broker"]["enforced"] is True
+
+
+def test_host_check_reads_broker_version_from_client_refusal_when_broker_cannot_be_identified(
+    tmp_path: Path,
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0", discovery="config-fails")
+
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["host"]["broker"]["reason"] == "version-mismatch"
+    assert data["host"]["broker"]["version"] == "0.14.0"
+    assert data["host"]["broker"]["mode"] is None
+
+
+def test_host_check_names_pipx_remediation_for_version_mismatch_on_pipx_host(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0", installers=("pipx",))
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    finding = next(f for f in data["findings"] if f["component"] == "agcoord-broker")
+    assert "pipx install --force 'agcoord>=0.14.0,<0.15.0'" in finding["remediation"]
+    assert "uv tool install" not in finding["remediation"]
