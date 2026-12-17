@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from conftest import (
+    install_agcoord_pair,
     install_healthy_host_shims,
     make_isolated_env,
     make_python_shim,
@@ -298,3 +299,84 @@ def test_host_check_broker_probe_timeout_emits_non_destructive_remediation(
     unreach_findings = [f for f in res_unreach["findings"] if f["component"] == "agcoord-broker"]
     assert len(unreach_findings) == 1
     assert "agc host install --user" in unreach_findings[0]["remediation"]
+
+
+def test_host_check_reports_agc_client_and_broker_on_different_minor_lines_as_error(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0")
+
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["ok"] is False
+    assert data["host"]["broker"]["reason"] == "version-mismatch"
+    assert data["host"]["broker"]["version"] == "0.14.0"
+    broker_findings = [f for f in data["findings"] if f["component"] == "agcoord-broker"]
+    assert len(broker_findings) == 1
+    finding = broker_findings[0]
+    assert finding["severity"] == "error"
+    assert "0.15.0" in finding["message"]
+    assert "0.14.0" in finding["message"]
+    assert "agcoord>=0.14.0,<0.15.0" in finding["remediation"]
+    assert "gardenia host setup --upgrade --broker enforced" in finding["remediation"]
+    assert "agc host install --user" not in finding["remediation"]
+
+    human = run_cli(["host", "check"], cwd=tmp_path, env=env)
+    assert human.returncode == 1
+    assert "version-mismatch" in human.stdout
+
+
+def test_host_check_reports_broker_version_for_matching_agc_client(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.14.1")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.14.1", broker_ver="0.14.0")
+
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["host"]["broker"]["version"] == "0.14.0"
+    assert data["host"]["broker"]["reachable"] is True
+    assert not [f for f in data["findings"] if f["component"] == "agcoord-broker"]
+
+
+def test_host_check_recovers_enforcement_mode_of_broker_a_skewed_agc_client_cannot_reach(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0")
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    assert data["host"]["broker"]["reason"] == "version-mismatch"
+    assert data["host"]["broker"]["mode"] == "cgroup-v2"
+    assert data["host"]["broker"]["enforced"] is True
+
+
+def test_host_check_reads_broker_version_from_client_refusal_when_broker_cannot_be_identified(
+    tmp_path: Path,
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0", discovery="config-fails")
+
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["host"]["broker"]["reason"] == "version-mismatch"
+    assert data["host"]["broker"]["version"] == "0.14.0"
+    assert data["host"]["broker"]["mode"] is None
+
+
+def test_host_check_names_pipx_remediation_for_version_mismatch_on_pipx_host(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
+    install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0", installers=("pipx",))
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    finding = next(f for f in data["findings"] if f["component"] == "agcoord-broker")
+    assert "pipx install --force 'agcoord>=0.14.0,<0.15.0'" in finding["remediation"]
+    assert "uv tool install" not in finding["remediation"]

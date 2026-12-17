@@ -9,7 +9,7 @@
 | ---: | --- |
 | `0` | Success; checks found no errors (and no warnings when `--strict` is set). |
 | `1` | Check found one or more errors (or warnings under `--strict`), or a host setup command failed. |
-| `2` | Invalid CLI usage, invalid configuration, or safety precondition refusal (for example: invalid host `config.toml`, `--stealth` over a tracked profile, non-Git directory, linked worktree without `--allow-worktree`, invalid [plugin params](#typed-plugin-parameters), `--broker user` against an active `cgroup-v2` enforced broker without `--force-broker`, broker mutation when the `agc --json list --limit 1` probe timed out without `--broker skip` or `--force-broker`, or overwriting an existing `~/.config/agroute/config.toml` without `--overwrite-config`). |
+| `2` | Invalid CLI usage, invalid configuration, or safety precondition refusal (for example: invalid host `config.toml`, `--stealth` over a tracked profile, non-Git directory, linked worktree without `--allow-worktree`, invalid [plugin params](#typed-plugin-parameters), `--broker user` against an active `cgroup-v2` enforced broker without `--force-broker`, broker mutation when the `agc --json list --limit 1` probe timed out without `--broker skip` or `--force-broker`, an `agcoord` client change that cannot stay on the [running broker's minor line](#agcoord-client-and-broker-release-line), or overwriting an existing `~/.config/agroute/config.toml` without `--overwrite-config`). |
 
 ## Global options
 
@@ -295,7 +295,12 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
 2. Linux `agcoord` broker status via `agc --json list --limit 1` (`30s` timeout),
    classifying `resource_bindings` into `cgroup-v2` (enforced) vs. `admission-only`
    (user mode) and distinguishing probe timeouts (`reason: "timeout"`, non-destructive
-   `agc --json list --limit 1` remediation) from missing or stopped brokers.
+   `agc --json list --limit 1` remediation) from missing or stopped brokers. The broker
+   version (`host.broker.version`) comes from the broker executable named by
+   `agc --json host config` (`<path> identity --json`); a client and broker on different
+   minor release lines are an error (`reason: "version-mismatch"`), because the client
+   refuses such a broker and every `agc` command fails. The remediation names the
+   reinstall command for the host's installer (`uv`, or `pipx` when `uv` is absent).
 3. User-scoped plugins (`agrein`, `agcoord`, `howhard`, `agroute`) per target client:
    - `agy`: `agy plugin list --json`.
    - `claude`: `claude plugin list --json`.
@@ -338,7 +343,7 @@ gardenia host setup \
 | `--installer MODE` | `auto` (prefers `uv`, falls back to `pipx`), `uv`, or `pipx`. |
 | `--broker MODE` | `auto` (preserves active `cgroup-v2` enforced broker; installs user broker only when confirmed missing/stopped; refuses with exit `2` if broker probe times out unless `--force-broker`), `user` (refuses with exit `2` if enforced broker active or probe times out unless `--force-broker`), `enforced` (`agc host install --download` or `upgrade --download`; refuses with exit `2` if probe times out unless `--force-broker`), or `skip`. |
 | `--force-broker` | Allow `--broker user` over an active `cgroup-v2` enforced broker, or override broker mutation refusal when the `agc --json list --limit 1` probe times out. |
-| `--upgrade` | Upgrade already-installed CLIs and refresh plugins across target clients. |
+| `--upgrade` | Upgrade already-installed CLIs and refresh plugins across target clients. The `agcoord` client stays on the [running broker's minor line](#agcoord-client-and-broker-release-line) unless the same run upgrades the broker. |
 | `--reserve-pct FLOAT` | Write `host_reserve_pct` (`0..100`) for `codex`, `claude`, and `agy` in `~/.config/agroute/config.toml`. |
 | `--host-reserve-credit FLOAT` | Write `host_reserve_credit_usd` (`>= 0`) for each agent. |
 | `--min-remaining-credit FLOAT` | Write `min_remaining_credit_usd` (`>= 0`) for each agent. |
@@ -349,6 +354,57 @@ gardenia host setup \
 Without `--upgrade`, setup still installs missing CLIs, upgrades CLIs below their minimum
 version, and refreshes an installed plugin when its version differs from its linked CLI or
 when the same run installs or upgrades that CLI. `--dry-run` plans the same refreshes.
+
+### AGCoord client and broker release line
+
+The `agc` client refuses a broker on a different minor release line, so `gardenia host
+setup` never leaves the two on different lines:
+
+- When the run installs or upgrades the broker (`--broker enforced`, `--broker user`, or
+  a user-mode broker refreshed under `--broker auto`), the client is upgraded freely and
+  the broker follows it in the same run. `gardenia host setup --upgrade --broker enforced`
+  is the command that moves the client and a managed `cgroup-v2` broker to a newer line
+  together.
+- When the run leaves the broker in place (an enforced broker preserved under
+  `--broker auto`, or `--broker skip`), the client is installed or upgraded only within
+  the broker's minor line, for example
+  `uv tool install --upgrade 'agcoord>=0.14.0,<0.15.0'` for a `0.14.0` broker (with
+  `pipx`: `pipx install --force 'agcoord>=0.14.0,<0.15.0'`). The planned action names
+  both versions.
+- A client already on another line than the broker is returned to the broker's line,
+  even without `--upgrade`, and the broker is left untouched.
+- Setup refuses with exit `2` before any mutation, naming both versions and the command
+  above, when the client cannot be kept on the broker's line: the configured
+  `min_version` lies on a newer line, or the client needs a change and its install
+  target is not a bare PyPI name (a Git URL, a local path, or a name with extras or a
+  version clause). A healthy client with such a target that is already on the broker's
+  line is left untouched instead.
+
+When the broker version cannot be read (`agc --json host config` fails or names no
+executable, or the executable does not answer `identity --json`), setup does not upgrade
+the client freely while the broker stays in place:
+
+- The client is held to its own current minor line instead. A broker the client reaches
+  is proven to be on that line, and an unidentified broker is at least not moved away
+  from.
+- A client that refuses the broker still names the broker's version in its refusal, and
+  setup uses that version.
+- When the installed client's version is unknown as well, setup refuses with exit `2`.
+- A client that is not installed is installed without a constraint, because no broker can
+  be identified without it; if that leaves it on another line than an existing broker,
+  `gardenia host check` reports the mismatch and the next `gardenia host setup` returns
+  the client to the broker's line.
+
+While the client cannot reach a broker on another line, the broker's enforcement mode is
+taken from `agc --json host config` (`native_broker.managed_service` and `cgroup-v2`
+`bindings`), so `--broker enforced --upgrade` still runs `agc host upgrade --download`
+and `--broker user` is still refused over an enforced broker. If the mode cannot be
+determined either, `--broker user` is refused with exit `2` unless `--force-broker` is
+passed.
+
+The broker version is read from the installed broker executable, not from the running
+process, so a broker whose executable was replaced without a restart is reported at the
+executable's version.
 
 `gardenia host setup` installs configured tools from their install source and registers
 configured plugins from their `source` in the same ordered plan as the built-ins. In JSON,
@@ -721,7 +777,9 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     },
     "broker": {
       "status": "ok",
+      "reason": null,
       "reachable": true,
+      "version": "0.14.0",
       "mode": "cgroup-v2",
       "enforced": true
     },

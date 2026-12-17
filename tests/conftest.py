@@ -282,6 +282,114 @@ def install_healthy_host_shims(
         manifest.write_text(json.dumps({"name": pkg, "version": ver}), encoding="utf-8")
 
 
+def install_agcoord_pair(
+    bin_dir: Path,
+    root: Path,
+    *,
+    client_ver: str,
+    broker_ver: str,
+    latest_ver: str = "0.15.0",
+    broker_mode: str = "cgroup-v2",
+    discovery: str = "ok",
+    reachable: bool = True,
+    installers: tuple[str, ...] = ("uv", "pipx"),
+    log_path: Path | None = None,
+) -> Path:
+    """Replace the fake ``agc`` and installers with a version-coupled client/broker pair.
+
+    The fake client refuses a broker on another minor line (as AGCoord does), the fake
+    installers "install" the newest release their requirement admits, and the fake broker
+    executable answers ``identity --json``. Returns the file holding the client version.
+
+    ``discovery`` breaks one step of reading the broker version: ``no-path`` (host config names
+    no executable), ``config-fails`` (``agc --json host config`` exits non-zero), or
+    ``identity-fails`` (the executable does not answer). ``reachable=False`` models a stopped broker.
+    """
+
+    version_file = root / "agc-client-version.txt"
+    version_file.write_text(client_ver, encoding="utf-8")
+    broker_path = make_python_shim(
+        root / "libexec",
+        "agcoord-broker",
+        f"""
+        import json, sys
+        if sys.argv[1:] == ["identity", "--json"] and {discovery!r} != "identity-fails":
+            print(json.dumps({{"name": "agcoord-broker", "version": {broker_ver!r}, "protocol": 5}}))
+            sys.exit(0)
+        sys.exit(2)
+        """,
+    )
+    enforced = broker_mode == "cgroup-v2"
+    bindings: dict[str, Any] = (
+        {
+            "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"},
+            "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
+        }
+        if enforced
+        else {"jobs": {"backend": None, "kind": "generic", "mode": "admission-only", "unit": "admission-unit"}}
+    )
+    list_payload = {
+        "protocol": 5,
+        "broker_pid": 12345,
+        "capacities": {"cpu": 8, "jobs": 8, "memory": 17179869184},
+        "resource_bindings": bindings,
+        "active": [],
+        "queued": [],
+    }
+    native_broker: dict[str, Any] = {"managed_service": enforced}
+    if discovery != "no-path":
+        native_broker["path"] = str(broker_path)
+    host_config = {"bindings": bindings, "native_broker": native_broker}
+    make_python_shim(
+        bin_dir,
+        "agc",
+        f"""
+        import json, sys
+        version = open({str(version_file)!r}, encoding="utf-8").read().strip()
+        if "--version" in sys.argv:
+            print(f"agc {{version}}")
+            sys.exit(0)
+        if sys.argv[1:] == ["--json", "host", "config"]:
+            if {discovery!r} == "config-fails":
+                print("error: cannot derive host configuration", file=sys.stderr)
+                sys.exit(1)
+            print({json.dumps(json.dumps(host_config))})
+            sys.exit(0)
+        if sys.argv[1:3] == ["--json", "list"]:
+            if not {reachable!r}:
+                print("broker unreachable", file=sys.stderr)
+                sys.exit(1)
+            if version.split(".")[:2] != {broker_ver!r}.split(".")[:2]:
+                print("error: native broker version is unsupported by this client: {broker_ver}", file=sys.stderr)
+                sys.exit(1)
+            print({json.dumps(json.dumps(list_payload))})
+            sys.exit(0)
+        sys.exit(0)
+        """,
+        log_path=log_path,
+    )
+    older_minor = ".".join(latest_ver.split(".")[:2])
+    for installer in ("uv", "pipx"):
+        if installer not in installers:
+            (bin_dir / installer).unlink(missing_ok=True)
+            continue
+        make_python_shim(
+            bin_dir,
+            installer,
+            f"""
+            import sys
+            for arg in sys.argv[1:]:
+                if arg == "agcoord" or arg.startswith(("agcoord>", "agcoord<", "agcoord=")):
+                    held = "<{older_minor}" in arg
+                    with open({str(version_file)!r}, "w", encoding="utf-8") as fh:
+                        fh.write({broker_ver!r}.rsplit(".", 1)[0] + ".9" if held else {latest_ver!r})
+            sys.exit(0)
+            """,
+            log_path=log_path,
+        )
+    return version_file
+
+
 def init_git_repo(repo_dir: Path, env: dict[str, str]) -> Path:
     repo_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, env=env, check=True, capture_output=True)

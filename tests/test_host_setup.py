@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import tomllib
+from typing import Any
 
 from conftest import (
+    install_agcoord_pair,
     install_healthy_host_shims,
     make_isolated_env,
     make_python_shim,
@@ -458,3 +461,289 @@ def test_host_setup_enables_disabled_claude_plugin_after_refresh(
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stderr
     assert agrein_plugin_cmds(_read_logged_commands(log_path)) == _DISABLED_AGREIN_REFRESH_AND_ENABLE
+
+
+def _agcoord_pair_host(
+    tmp_path: Path, *, client_ver: str, broker_ver: str = "0.14.0", **pair_options: Any
+) -> tuple[dict[str, str], Path, Path]:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    install_healthy_host_shims(bin_dir, home, agc_ver=client_ver, log_path=log_path)
+    install_agcoord_pair(
+        bin_dir, tmp_path, client_ver=client_ver, broker_ver=broker_ver, log_path=log_path, **pair_options
+    )
+    return env, bin_dir, log_path
+
+
+def _agc_reaches_broker(bin_dir: Path, env: dict[str, str]) -> bool:
+    proc = subprocess.run(
+        [str(bin_dir / "agc"), "--json", "list", "--limit", "1"], env=env, capture_output=True, text=True, check=False
+    )
+    return proc.returncode == 0
+
+
+def _broker_errors(tmp_path: Path, env: dict[str, str]) -> list[dict[str, str]]:
+    check = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+    return [f for f in check["findings"] if f["component"] == "agcoord-broker" and f["severity"] == "error"]
+
+
+@pytest.mark.parametrize(
+    ("installer", "expected_command"),
+    [
+        ("uv", ["uv", "tool", "install", "--upgrade", "agcoord>=0.14.0,<0.15.0"]),
+        ("pipx", ["pipx", "install", "--force", "agcoord>=0.14.0,<0.15.0"]),
+    ],
+)
+def test_host_setup_upgrade_keeps_agc_client_on_preserved_broker_minor_line(
+    tmp_path: Path, installer: str, expected_command: list[str]
+) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
+
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--installer", installer, "--clients", "agy", "--json"], cwd=tmp_path, env=env
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    assert _broker_errors(tmp_path, env) == []
+    cmds = _read_logged_commands(log_path)
+    assert expected_command in cmds
+    assert not any(c[:2] == ["agc", "host"] for c in cmds)
+    agcoord_action = next(a for a in json.loads(proc.stdout)["actions"] if a["component"] == "agcoord")
+    assert "0.14.0" in agcoord_action["description"]
+    assert "0.14.1" in agcoord_action["description"]
+    assert "gardenia host setup --upgrade --broker enforced" in agcoord_action["description"]
+
+
+def test_host_setup_upgrade_moves_agc_client_to_new_minor_when_same_run_upgrades_broker(tmp_path: Path) -> None:
+    env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
+
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--broker", "enforced", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    cmds = _read_logged_commands(log_path)
+    assert ["uv", "tool", "install", "--upgrade", "agcoord"] in cmds
+    assert cmds.index(["uv", "tool", "install", "--upgrade", "agcoord"]) < cmds.index(
+        ["agc", "host", "upgrade", "--download"]
+    )
+
+
+def test_host_setup_returns_skewed_agc_client_to_running_broker_minor_line(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0")
+    assert not _agc_reaches_broker(bin_dir, env)
+
+    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    assert _broker_errors(tmp_path, env) == []
+    cmds = _read_logged_commands(log_path)
+    assert ["uv", "tool", "install", "--upgrade", "agcoord>=0.14.0,<0.15.0"] in cmds
+    assert not any(c[:2] == ["agc", "host"] for c in cmds)
+    agcoord_action = next(a for a in json.loads(proc.stdout)["actions"] if a["component"] == "agcoord")
+    assert agcoord_action["description"].startswith("Move agcoord CLI")
+    assert "Upgrade" not in agcoord_action["description"]
+
+
+@pytest.mark.parametrize(
+    ("tool_override", "expected_in_error"),
+    [
+        ('min_version = "0.15.0"', ">= 0.15.0"),
+        ('min_version = "0.14.5"\ninstall_target = "git+https://example.invalid/agcoord.git"', "git+https://example.invalid/agcoord.git"),
+    ],
+)
+def test_host_setup_refuses_agc_client_change_it_cannot_keep_on_broker_minor_line(
+    tmp_path: Path, tool_override: str, expected_in_error: str
+) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
+    config_path = tmp_path / "home" / ".config" / "gardenia" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(f'[[tools]]\nname = "agcoord"\n{tool_override}\n', encoding="utf-8")
+
+    proc = run_cli(["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    error = json.loads(proc.stdout)["error"]
+    assert "0.14.0" in error
+    assert "0.14.1" in error
+    assert expected_in_error in error
+    assert "gardenia host setup --upgrade --broker enforced" in error
+    assert not any(c[0] in ("uv", "pipx") for c in _read_logged_commands(log_path))
+    assert _agc_reaches_broker(bin_dir, env)
+
+
+def test_host_setup_upgrade_leaves_unpinnable_agc_client_already_on_broker_minor_line(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
+    config_path = tmp_path / "home" / ".config" / "gardenia" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        '[[tools]]\nname = "agcoord"\ninstall_target = "git+https://example.invalid/agcoord.git"\n', encoding="utf-8"
+    )
+
+    proc = run_cli(["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    cmds = _read_logged_commands(log_path)
+    assert not any(c[0] == "uv" and any("agcoord" in arg for arg in c) for c in cmds)
+    agcoord_action = next(a for a in json.loads(proc.stdout)["actions"] if a["component"] == "agcoord")
+    assert agcoord_action["kind"] == "skip"
+    assert "0.14.0" in agcoord_action["description"]
+
+
+_HELD_UV_UPGRADE = ["uv", "tool", "install", "--upgrade", "agcoord>=0.14.0,<0.15.0"]
+
+
+@pytest.mark.parametrize("discovery", ["no-path", "config-fails", "identity-fails"])
+def test_host_setup_upgrade_holds_agc_client_to_its_own_line_when_reachable_broker_version_is_unknown(
+    tmp_path: Path, discovery: str
+) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1", discovery=discovery)
+
+    proc = run_cli(["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    cmds = _read_logged_commands(log_path)
+    assert _HELD_UV_UPGRADE in cmds
+    assert ["uv", "tool", "install", "--upgrade", "agcoord"] not in cmds
+
+
+def test_host_setup_upgrade_holds_agc_client_to_its_own_line_when_skipped_broker_is_unidentified(
+    tmp_path: Path,
+) -> None:
+    env, _bin_dir, log_path = _agcoord_pair_host(
+        tmp_path, client_ver="0.14.1", discovery="config-fails", reachable=False
+    )
+
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    cmds = _read_logged_commands(log_path)
+    assert _HELD_UV_UPGRADE in cmds
+    assert ["uv", "tool", "install", "--upgrade", "agcoord"] not in cmds
+
+
+def test_host_setup_refuses_agc_client_change_when_neither_client_nor_broker_line_is_known(tmp_path: Path) -> None:
+    env, _bin_dir, log_path = _agcoord_pair_host(
+        tmp_path, client_ver="unknown", discovery="config-fails", reachable=False
+    )
+
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+    )
+
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    error = json.loads(proc.stdout)["error"]
+    assert "could not be determined" in error
+    assert "gardenia host setup --upgrade --broker enforced" in error
+    assert not any(c[0] in ("uv", "pipx") for c in _read_logged_commands(log_path))
+
+
+def test_host_setup_upgrade_with_broker_skip_keeps_agc_client_on_broker_minor_line(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
+
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    assert _HELD_UV_UPGRADE in _read_logged_commands(log_path)
+
+
+def test_host_setup_upgrade_with_broker_user_moves_agc_client_and_user_broker_together(tmp_path: Path) -> None:
+    env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1", broker_mode="admission-only")
+
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--broker", "user", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    cmds = _read_logged_commands(log_path)
+    assert cmds.index(["uv", "tool", "install", "--upgrade", "agcoord"]) < cmds.index(
+        ["agc", "host", "install", "--user"]
+    )
+
+
+def test_host_setup_returns_skewed_agc_client_to_broker_minor_line_with_pipx(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0")
+
+    proc = run_cli(["host", "setup", "--installer", "pipx", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    assert ["pipx", "install", "--force", "agcoord>=0.14.0,<0.15.0"] in _read_logged_commands(log_path)
+
+
+def test_host_setup_moves_agc_client_older_than_broker_up_to_broker_minor_line(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.13.2")
+    assert not _agc_reaches_broker(bin_dir, env)
+
+    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    assert _broker_errors(tmp_path, env) == []
+    cmds = _read_logged_commands(log_path)
+    assert _HELD_UV_UPGRADE in cmds
+    assert not any(c[:2] == ["agc", "host"] for c in cmds)
+
+
+def test_host_setup_installs_missing_agc_client_unconstrained_because_no_broker_can_be_identified(
+    tmp_path: Path,
+) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
+    (bin_dir / "agc").unlink()
+
+    proc = run_cli(["host", "setup", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ["uv", "tool", "install", "agcoord"] in _read_logged_commands(log_path)
+
+
+def test_host_setup_upgrades_enforced_broker_and_skewed_agc_client_together(tmp_path: Path) -> None:
+    env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0")
+
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--broker", "enforced", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    cmds = _read_logged_commands(log_path)
+    assert ["agc", "host", "upgrade", "--download"] in cmds
+    assert ["agc", "host", "install", "--download"] not in cmds
+    assert ["uv", "tool", "install", "--upgrade", "agcoord"] in cmds
+
+
+@pytest.mark.parametrize(
+    ("discovery", "expected_in_error"),
+    [("ok", "cgroup-v2"), ("config-fails", "could not be determined")],
+)
+def test_host_setup_refuses_broker_user_over_broker_a_skewed_agc_client_cannot_reach(
+    tmp_path: Path, discovery: str, expected_in_error: str
+) -> None:
+    env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0", discovery=discovery)
+
+    proc = run_cli(["host", "setup", "--broker", "user", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert expected_in_error in json.loads(proc.stdout)["error"]
+    cmds = _read_logged_commands(log_path)
+    assert not any(c[0] in ("uv", "pipx") or c[:2] == ["agc", "host"] for c in cmds)
+
+
+def test_host_setup_returns_skewed_agc_client_using_broker_version_from_client_refusal(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0", discovery="config-fails")
+
+    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _agc_reaches_broker(bin_dir, env)
+    cmds = _read_logged_commands(log_path)
+    assert _HELD_UV_UPGRADE in cmds
+    assert not any(c[:2] == ["agc", "host"] for c in cmds)
