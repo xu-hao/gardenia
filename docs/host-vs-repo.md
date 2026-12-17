@@ -208,6 +208,9 @@ still times out under heavy load, it reports `reason: "timeout"` with a non-dest
   `--force-broker` is explicitly supplied).
 - Uses `agc host upgrade --download` (or `agc host install --download`) only when the
   operator explicitly asks for `--broker enforced`.
+- Keeps the `agc` client on the minor release line of a broker it leaves in place, since
+  the client refuses a broker on another line; see
+  [AGCoord client and broker release line](reference.md#agcoord-client-and-broker-release-line).
 
 ### 2. Non-interactive Codex inspection
 

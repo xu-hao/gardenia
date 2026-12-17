@@ -2,6 +2,10 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- `gardenia host setup` no longer moves the `agc` client to a different minor release line from an AGCoord broker it leaves in place, which made every `agc` command fail. Unless the same run installs or upgrades the broker (`--broker enforced`, `--broker user`, or a user-mode refresh under `--broker auto`), the client is installed or upgraded only within the running broker's minor line (for example `uv tool install --upgrade 'agcoord>=0.14.0,<0.15.0'`), and a client already on another line is returned to the broker's line. Setup refuses with exit `2`, naming both versions and `gardenia host setup --upgrade --broker enforced`, when the client cannot be kept on that line. `gardenia host check` reports the broker version (`host.broker.version`) and a client/broker minor mismatch as an `agcoord-broker` error with `reason: "version-mismatch"` (#71).
+
 ## 0.5.0 — 2026-12-16
 
 - Manage `agrein` (`>= 0.7.0`) as a built-in host CLI alongside its plugin: `gardenia host setup` installs and upgrades the `agrein` CLI and refreshes drifted client plugins, while `gardenia host check` verifies `agrein --version >= 0.7.0` and reports CLI-vs-plugin version drift (#65).
