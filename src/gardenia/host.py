@@ -496,37 +496,62 @@ def _minor_line_requirement(line: tuple[int, int], min_version: str) -> str:
     return f">={floor},<{line[0]}.{line[1] + 1}.0"
 
 
-def _probe_broker_version(agc_path: str, env: Mapping[str, str]) -> str | None:
-    """Ask the installed broker executable for its version without contacting the broker."""
+def _probe_broker_install(agc_path: str, env: Mapping[str, str]) -> tuple[str | None, bool | None, dict[str, Any]]:
+    """Read the installed broker's version and enforcement without contacting the broker.
+
+    Returns ``(version, enforced, bindings)``; ``version`` and ``enforced`` are None when
+    ``agc --json host config`` or the broker executable it names cannot answer.
+    """
 
     config = run_cmd([agc_path, "--json", "host", "config"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
     if not config.ok:
-        return None
+        return None, None, {}
     try:
         payload = json.loads(config.stdout)
     except json.JSONDecodeError:
-        return None
-    native = payload.get("native_broker") if isinstance(payload, dict) else None
-    broker_path = native.get("path") if isinstance(native, dict) else None
+        return None, None, {}
+    if not isinstance(payload, dict):
+        return None, None, {}
+    native = payload.get("native_broker")
+    if not isinstance(native, dict):
+        native = {}
+    bindings = payload.get("bindings")
+    managed = native.get("managed_service")
+    enforced: bool | None = None
+    if isinstance(bindings, dict) or isinstance(managed, bool):
+        enforced = managed is True or any(
+            isinstance(binding, dict) and binding.get("backend") == "cgroup-v2"
+            for binding in (bindings.values() if isinstance(bindings, dict) else ())
+        )
+    if not isinstance(bindings, dict):
+        bindings = {}
+    broker_path = native.get("path")
     if not isinstance(broker_path, str) or not broker_path:
-        return None
+        return None, enforced, bindings
     try:
         identity = run_cmd([broker_path, "identity", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
     except OSError:
-        return None
+        return None, enforced, bindings
     if not identity.ok:
-        return None
+        return None, enforced, bindings
     try:
         data = json.loads(identity.stdout)
     except json.JSONDecodeError:
-        return None
+        return None, enforced, bindings
     version = data.get("version") if isinstance(data, dict) else None
-    return version if isinstance(version, str) and parse_version(version) is not None else None
+    if not isinstance(version, str) or parse_version(version) is None:
+        version = None
+    return version, enforced, bindings
 
 
-def _version_mismatch_finding(client_version: str, broker_version: str) -> Finding:
+def _version_mismatch_finding(client_version: str, broker_version: str, env: Mapping[str, str]) -> Finding:
     line = _minor_line(broker_version)
     assert line is not None
+    requirement = f"'agcoord{_minor_line_requirement(line, '0.0.0')}'"
+    if _which("uv", env) is None and _which("pipx", env) is not None:
+        reinstall = f"pipx install --force {requirement}"
+    else:
+        reinstall = f"uv tool install --force {requirement}"
     return Finding(
         scope="host",
         severity="error",
@@ -536,7 +561,7 @@ def _version_mismatch_finding(client_version: str, broker_version: str) -> Findi
             "minor release lines, so the client refuses the broker and agc commands fail."
         ),
         remediation=(
-            f"uv tool install --force 'agcoord{_minor_line_requirement(line, '0.0.0')}'  # or: gardenia host setup; "
+            f"{reinstall}  # or: gardenia host setup; "
             f"to upgrade client and broker together: {BROKER_PAIR_UPGRADE_COMMAND}"
         ),
     )
@@ -579,7 +604,7 @@ def _inspect_agcoord_broker(
         }
 
     client_version = agc_info.get("version")
-    broker_version = _probe_broker_version(agc_info["path"], env)
+    broker_version, installed_enforced, installed_bindings = _probe_broker_install(agc_info["path"], env)
     result = run_cmd([agc_info["path"], "--json", "list", "--limit", "1"], timeout=BROKER_PROBE_TIMEOUT_SECONDS, env=env)
     if broker_version is None and not result.ok:
         refused = _BROKER_VERSION_REFUSAL_RE.search(f"{result.stderr}\n{result.stdout}")
@@ -591,18 +616,23 @@ def _inspect_agcoord_broker(
     if not result.ok:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
         if mismatch and not result.timed_out:
-            findings.append(_version_mismatch_finding(client_version, broker_version))
+            # The client cannot ask the broker for its bindings, so the enforcement mode comes
+            # from the host configuration; None means it could not be determined.
+            findings.append(_version_mismatch_finding(client_version, broker_version, env))
+            skewed_mode = None
+            if installed_enforced is not None:
+                skewed_mode = "cgroup-v2" if installed_enforced else "admission-only"
             return {
                 "status": "unreachable",
                 "reason": "version-mismatch",
                 "reachable": False,
                 "version": broker_version,
-                "mode": None,
-                "enforced": False,
+                "mode": skewed_mode,
+                "enforced": bool(installed_enforced),
                 "protocol": None,
                 "broker_pid": None,
                 "capacities": {},
-                "resource_bindings": {},
+                "resource_bindings": installed_bindings,
                 "error": detail,
             }
         if result.timed_out:
@@ -686,7 +716,7 @@ def _inspect_agcoord_broker(
         )
 
     if mismatch:
-        findings.append(_version_mismatch_finding(client_version, broker_version))
+        findings.append(_version_mismatch_finding(client_version, broker_version, env))
 
     return {
         "status": "error" if mismatch else "ok",
@@ -1440,6 +1470,20 @@ def setup_host(
             "Retry when host load subsides, pass '--broker skip', or pass '--force-broker' to override.",
             exit_code=2,
         )
+    if (
+        include_agcoord
+        and broker == "user"
+        and broker_state.get("reason") == "version-mismatch"
+        and broker_state.get("mode") is None
+        and not force_broker
+    ):
+        raise GardeniaError(
+            f"Refusing '--broker user': the agc client cannot reach AGCoord broker {broker_state.get('version')} "
+            "(different minor release lines), so its enforcement mode ('cgroup-v2' vs 'admission-only') could not "
+            "be determined safely. Run 'gardenia host setup' to return the client to the broker's line first, "
+            "or pass '--force-broker' to override.",
+            exit_code=2,
+        )
     if include_agcoord and broker == "user" and broker_enforced and not force_broker:
         raise GardeniaError(
             "Refusing '--broker user': an active cgroup-v2 enforced AGCoord broker is already running "
@@ -1471,7 +1515,9 @@ def setup_host(
     ]
 
     # The agc client refuses a broker on another minor release line, so unless this run also
-    # installs or upgrades the broker, the client stays on the broker's line.
+    # installs or upgrades the broker, the client stays on the broker's line. When the broker
+    # version cannot be read, the client's own line stands in: a reachable broker is proven to
+    # be on it, and an unidentified one is at least not moved away from.
     agc_state = state["clis"]["agcoord"]
     broker_version = broker_state.get("version")
     broker_line = _minor_line(broker_version)
@@ -1487,21 +1533,31 @@ def setup_host(
         and (not broker_reachable or upgrade or agcoord_changes)
     )
     broker_changes = include_agcoord and (broker in ("user", "enforced") or refresh_user_broker)
-    hold_line = broker_line if (agcoord_targeted and not broker_changes) else None
+    broker_kept = agcoord_targeted and not broker_changes
+    hold_line = (broker_line or client_line) if broker_kept else None
+    broker_label = broker_version or "of undetermined version"
+    line_owner = "the running AGCoord broker's" if broker_line is not None else "its current"
+    client_label = agc_state.get("version") or ("of undetermined version" if agc_state["installed"] else "not installed")
+    pair_hint = (
+        f"Run '{BROKER_PAIR_UPGRADE_COMMAND}' to upgrade the client and a managed cgroup-v2 broker together "
+        "(or pass '--broker user' for a user-mode broker)."
+    )
     held_requirement: str | None = None
     held_skip = False
+    if broker_kept and hold_line is None and agc_state["installed"] and agcoord_changes:
+        raise GardeniaError(
+            "Refusing to change the agcoord client: its version and the AGCoord broker's could not be "
+            "determined, so the client cannot be kept on the broker's minor release line while this run leaves "
+            f"the broker in place. {pair_hint}",
+            exit_code=2,
+        )
     if hold_line is not None and (agcoord_changes or version_mismatch):
         agc_spec = next(spec for spec in target_specs if spec.name == "agcoord")
-        client_label = agc_state.get("version") or "not installed"
-        pair_hint = (
-            f"Run '{BROKER_PAIR_UPGRADE_COMMAND}' to upgrade the client and a managed cgroup-v2 broker together "
-            "(or pass '--broker user' for a user-mode broker)."
-        )
         min_line = _minor_line(agc_spec.min_version)
         if min_line is not None and min_line > hold_line:
             raise GardeniaError(
                 f"Refusing to change the agcoord client: it must be >= {agc_spec.min_version}, but the running "
-                f"AGCoord broker is {broker_version} (client: {client_label}) and this run does not upgrade the "
+                f"AGCoord broker is {broker_label} (client: {client_label}) and this run does not upgrade the "
                 f"broker; a client on a newer minor line cannot reach it. {pair_hint}",
                 exit_code=2,
             )
@@ -1511,7 +1567,7 @@ def setup_host(
             else:
                 raise GardeniaError(
                     f"Refusing to change the agcoord client: its install target '{agc_spec.target}' cannot be held "
-                    f"to the {hold_line[0]}.{hold_line[1]} line of the running AGCoord broker {broker_version} "
+                    f"to the {hold_line[0]}.{hold_line[1]} line of the running AGCoord broker {broker_label} "
                     f"(client: {client_label}), and this run does not upgrade the broker. {pair_hint}",
                     exit_code=2,
                 )
@@ -1540,7 +1596,7 @@ def setup_host(
         if spec.name == "agcoord" and (held_requirement is not None or held_skip):
             assert hold_line is not None
             line_label = f"{hold_line[0]}.{hold_line[1]}"
-            versions = f"broker {broker_version}, client {cli_info['version'] or 'not installed'}"
+            versions = f"broker {broker_label}, client {client_label}"
             move_both = f"run '{BROKER_PAIR_UPGRADE_COMMAND}' to move both to a newer line"
             if held_requirement is None:
                 actions.append(
@@ -1549,7 +1605,7 @@ def setup_host(
                         component=spec.name,
                         description=(
                             f"Leaving {spec.name} CLI untouched: its install target cannot be held to the "
-                            f"running AGCoord broker's {line_label} line ({versions}); {move_both}."
+                            f"{line_owner.removeprefix('the ')} {line_label} line ({versions}); {move_both}."
                         ),
                         status="skipped",
                     )
@@ -1564,8 +1620,11 @@ def setup_host(
                     kind="command",
                     component=spec.name,
                     description=(
-                        f"{'Upgrade' if installed else 'Install'} {spec.name} CLI via {chosen_installer} within the "
-                        f"running AGCoord broker's {line_label} line ({versions}); {move_both}."
+                        f"Move {spec.name} CLI via {chosen_installer} onto {line_owner} {line_label} line "
+                        f"({versions}); {move_both}."
+                        if version_mismatch
+                        else f"{'Upgrade' if installed else 'Install'} {spec.name} CLI via {chosen_installer} within "
+                        f"{line_owner} {line_label} line ({versions}); {move_both}."
                     ),
                     command=cmd,
                 )

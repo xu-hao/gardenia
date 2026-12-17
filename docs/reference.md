@@ -299,7 +299,8 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
    version (`host.broker.version`) comes from the broker executable named by
    `agc --json host config` (`<path> identity --json`); a client and broker on different
    minor release lines are an error (`reason: "version-mismatch"`), because the client
-   refuses such a broker and every `agc` command fails.
+   refuses such a broker and every `agc` command fails. The remediation names the
+   reinstall command for the host's installer (`uv`, or `pipx` when `uv` is absent).
 3. User-scoped plugins (`agrein`, `agcoord`, `howhard`, `agroute`) per target client:
    - `agy`: `agy plugin list --json`.
    - `claude`: `claude plugin list --json`.
@@ -379,8 +380,31 @@ setup` never leaves the two on different lines:
   version clause). A healthy client with such a target that is already on the broker's
   line is left untouched instead.
 
-When the broker version cannot be determined, setup behaves as if there were no broker
-constraint.
+When the broker version cannot be read (`agc --json host config` fails or names no
+executable, or the executable does not answer `identity --json`), setup does not upgrade
+the client freely while the broker stays in place:
+
+- The client is held to its own current minor line instead. A broker the client reaches
+  is proven to be on that line, and an unidentified broker is at least not moved away
+  from.
+- A client that refuses the broker still names the broker's version in its refusal, and
+  setup uses that version.
+- When the installed client's version is unknown as well, setup refuses with exit `2`.
+- A client that is not installed is installed without a constraint, because no broker can
+  be identified without it; if that leaves it on another line than an existing broker,
+  `gardenia host check` reports the mismatch and the next `gardenia host setup` returns
+  the client to the broker's line.
+
+While the client cannot reach a broker on another line, the broker's enforcement mode is
+taken from `agc --json host config` (`native_broker.managed_service` and `cgroup-v2`
+`bindings`), so `--broker enforced --upgrade` still runs `agc host upgrade --download`
+and `--broker user` is still refused over an enforced broker. If the mode cannot be
+determined either, `--broker user` is refused with exit `2` unless `--force-broker` is
+passed.
+
+The broker version is read from the installed broker executable, not from the running
+process, so a broker whose executable was replaced without a restart is reported at the
+executable's version.
 
 `gardenia host setup` installs configured tools from their install source and registers
 configured plugins from their `source` in the same ordered plan as the built-ins. In JSON,

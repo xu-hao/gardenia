@@ -404,7 +404,7 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
         ver = info["version"] or "-"
         lines.append(f"  CLI {info['binary']} ({pkg}): {info['status']} ({ver})")
     broker = host["broker"]
-    broker_detail = broker["mode"] or broker.get("reason") or broker["status"]
+    broker_detail = broker.get("reason") or broker["mode"] or broker["status"]
     lines.append(f"  AGCoord broker: {broker['status']} ({broker_detail})")
     if host["clients"]:
         for client, cinfo in host["clients"].items():
