@@ -304,8 +304,9 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
    (`>= 0.10.0`) and `portula` (`>= 0.1.0`). `portula` also needs `tmux`, which `gardenia`
    neither installs nor checks. An `agrein` CLI is not expected any more: one found on
    `PATH` is a [leftover](#plugin-only-agrein-and-leftover-clis), reported as a `warning`
-   (component `agrein`) with the remediation `gardenia host setup`, unless a host config
-   defines a tool of that name.
+   (component `agrein`) that names the clients whose installed agrein plugin still runs it
+   and the `gardenia host setup` command that deals with them, unless a host config defines a
+   tool of that name.
 2. Linux `agcoord` broker status via `agc --json list --limit 1` (`30s` timeout),
    classifying `resource_bindings` into `cgroup-v2` (enforced) vs. `admission-only`
    (user mode) and distinguishing probe timeouts (`reason: "timeout"`, non-destructive
@@ -322,6 +323,10 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
      `[plugins."<pkg>@<pkg>"]`) and reads `~/.codex/plugins/cache/<pkg>/<pkg>/*/plugin.json`
      (selecting the highest semver, falling back to
      `~/.codex/.tmp/marketplaces/<pkg>/plugin.json`). Never runs `codex plugin list`.
+   - A plugin whose hooks run a CLI that is skipped as `platform-unsupported` is not
+     expected: its entry in `host.clients.<client>.plugins` carries `"status": "skipped"`
+     and `"reason": "platform-unsupported"`, and it is never reported as missing, disabled, or
+     drifted. Only the `portula` plugin is one (see [portula](#portula)).
 4. CLI-vs-plugin version drift (`howhard`, `agroute`, `agcoord`, `portula`) and
    disabled/missing plugins. The `agrein` plugin has no CLI, so its version is not compared
    with one.
@@ -377,8 +382,11 @@ its CLI (`>= 0.1.0`, Linux only) with the selected installer, and its plugin on 
 client: from the `portula` marketplace as `portula@portula` on Codex and Claude Code, and from
 the GitHub repository on Antigravity. The plugin version equals the CLI version, so a drifted
 plugin is refreshed like the `howhard` or `agcoord` plugin. `--with-agcoord` does not affect
-`portula`. On other platforms the CLI is skipped as `platform-unsupported`, while the plugin
-is still registered, and `portula` needs `tmux`, which `gardenia` neither installs nor checks.
+`portula`. On other platforms the CLI is skipped as `platform-unsupported`, and so is its
+plugin on every client, because the plugin's hooks run `portula`: the plan has a `skip` action
+per client that names the reason and installs nothing, and `gardenia host check` reports the
+plugin as skipped instead of missing. `portula` needs `tmux`, which `gardenia` neither
+installs nor checks.
 
 ### Plugin-only agrein and leftover CLIs
 
@@ -386,22 +394,36 @@ is still registered, and `portula` needs `tmux`, which `gardenia` neither instal
 no `agrein` command. The agrein plugin is installed and refreshed like any other plugin, and
 its version is never compared with a CLI. An `agrein` CLI from 0.8.0 or earlier is a leftover,
 and `gardenia host setup` removes it so that `agrein coord` cannot start a second coordinator
-beside `portula`:
+beside `portula`, but only once no installed agrein plugin still runs it:
 
 - Setup looks for `agrein` on `PATH` and asks both `uv` and `pipx` (`uv tool list`,
   `pipx list --short`, regardless of `--installer`) whether they installed it.
-- The removal is the last step of the plan. Every target client's agrein plugin is refreshed
-  first, because an installed 0.8.0 plugin still runs `agrein hook` on every session start,
-  and a failed refresh stops the run before the CLI is removed. Select every client (the
-  default) when you run it: a client left out of `--clients` keeps its old plugin, whose
-  hooks fail once the CLI is gone, until `gardenia host setup --upgrade --clients <client>`
-  refreshes it.
-- It then runs `uv tool uninstall agrein`, `pipx uninstall agrein`, or both when both list the
-  CLI. `--dry-run` shows the refresh and the removal without running either.
-- When neither lists it, setup leaves the file, says where it is, and still refreshes the
-  plugin. Remove it with the tool that installed it.
+- An installed agrein 0.8.0 plugin runs `agrein hook` on every session start, and fails once
+  the CLI is gone. Setup therefore plans the removal only when **every client that has the
+  agrein plugin installed, enabled or disabled,** either gets it refreshed earlier in the same
+  run or already runs a plugin-only version (0.9.0 or later). A client without the plugin does
+  not matter. Setup reads every client found on `PATH`, not only the `--clients` selection, and
+  a plugin whose version or list cannot be read counts as still running the CLI.
+- A target client's older agrein plugin is refreshed first even without `--upgrade`, while a
+  plugin-only one is left alone unless `--upgrade` is given. The exception is a client that the
+  agrein [`[[plugins]]` entry](#host-tool-and-plugin-configuration-configtoml) in the host config
+  leaves out of its `clients`. A failed refresh stops the run, so the CLI stays.
+- Otherwise setup keeps the CLI and plans a `skip` action for it that names the clients and
+  their plugin versions. A client left out of `--clients` needs
+  `gardenia host setup --upgrade --clients <client>`. A client whose agrein plugin the host
+  config does not manage (a `[[plugins]]` entry for `agrein` whose `clients` leave it out)
+  cannot be refreshed by setup at all: update or uninstall the plugin there yourself, or add
+  the client to `clients`. Once no client runs the CLI, the next `gardenia host setup` removes it.
+- The removal runs `uv tool uninstall agrein`, `pipx uninstall agrein`, or both when both list
+  the CLI, as the last step of the plan. `--dry-run` shows the refreshes and the removal, or the
+  kept CLI, without running anything.
+- When neither lists it, setup leaves the file and says where it is. Remove it with the tool
+  that installed it, once no installed agrein plugin runs it.
 - A host config `[[tools]]` entry named `agrein` means you manage that CLI yourself: it is
   checked like any tool, and never removed.
+
+`gardenia host check` reports the same assessment in its `warning` (component `agrein`) and in
+`host.leftover_clis.agrein.plugins`, so it shows a left-out client even under `--clients`.
 
 Without the CLI, a stale 0.8.0 plugin is no longer detected as drifted, so refresh it with
 `gardenia host setup --upgrade`.
@@ -884,8 +906,13 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
 
 `host.leftover_clis` is keyed by package name and is `{}` when no retired CLI is installed. An
 entry carries `package`, `binary`, `path`, `version` (`null` when it does not answer
-`--version`), and `installers`, the subset of `["uv", "pipx"]` that lists the package. For the
-`agrein` CLI left by 0.8.0 it is paired with a `warning` finding in the `host` scope whose
-component is `agrein`. `repo.tracked.agrein_toml` and `repo.local_state.agrein_store` are no
-longer reported: leftover agrein files appear only as `repo`-scope `warning` findings with the
-components `agrein-toml` and `agrein-store`.
+`--version`), `installers`, the subset of `["uv", "pipx"]` that lists the package, and
+`plugins`, which maps every client found on `PATH` to the state of its installed copy of the
+package's plugin: `status` (`absent` when it is not installed, `plugin-only` for 0.9.0 or
+later, `legacy` for an older or unversioned copy that still runs the CLI, or `unknown` with an
+`error` when the client's plugins could not be read), `version`, `enabled`, and `managed`
+(whether the host config lets setup manage the plugin on that client). For the `agrein` CLI left
+by 0.8.0 it is paired with a `warning` finding in the `host` scope whose component is `agrein`.
+`repo.tracked.agrein_toml` and `repo.local_state.agrein_store` are no longer reported: leftover
+agrein files appear only as `repo`-scope `warning` findings with the components `agrein-toml` and
+`agrein-store`.

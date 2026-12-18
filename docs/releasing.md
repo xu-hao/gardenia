@@ -34,8 +34,9 @@ remove that CLI.
 1. agrein releases its plugin-only version (no CLI, no PyPI release), with no hook that calls
    `agrein`.
 2. `gardenia` releases the version that installs `portula` and removes the leftover CLI.
-3. Each host runs `gardenia host setup`, after a `--dry-run` preview. The plan refreshes the
-   agrein plugin on every client and removes the CLI last.
+3. Each host runs `gardenia host setup`, after a `--dry-run` preview. The plan refreshes every
+   older agrein plugin and removes the CLI last, and keeps the CLI while a client left out of
+   `--clients` (or of a host config entry) still runs an older plugin.
 
 CI workflows contain no PyPI upload credentials. The Read the Docs site builds from
 `.readthedocs.yaml` with `fail_on_warning: true`.

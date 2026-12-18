@@ -65,6 +65,8 @@ def install_healthy_host_shims(
     home: Path,
     *,
     agrein_ver: str = "0.9.0",
+    agrein_client_vers: dict[str, str | None] | None = None,
+    agrein_disabled: tuple[str, ...] = (),
     agrein_cli_ver: str | None = None,
     howhard_ver: str = "6.0.0",
     agr_ver: str = "0.7.0",
@@ -81,7 +83,12 @@ def install_healthy_host_shims(
 
     ``agrein_ver`` is the version of the plugin-only agrein plugin; the agrein CLI is a leftover of
     agrein 0.8.0 and earlier, so it exists only when ``agrein_cli_ver`` names its version.
+    ``agrein_client_vers`` overrides the plugin version per client (``codex``, ``claude``, ``agy``), with
+    ``None`` meaning not installed there, and ``agrein_disabled`` lists the clients where it is disabled.
     """
+
+    def agrein_on(client: str) -> str | None:
+        return (agrein_client_vers or {}).get(client, agrein_ver)
 
     if agrein_cli_ver is not None:
         make_python_shim(
@@ -214,8 +221,13 @@ def install_healthy_host_shims(
 
     make_python_shim(bin_dir, "agc", agc_body, log_path=log_path)
 
+    agy_agrein = agrein_on("agy")
     default_agy = agy_plugins if agy_plugins is not None else [
-        {"name": "agrein", "enabled": True, "version": agrein_ver},
+        *(
+            [{"name": "agrein", "enabled": "agy" not in agrein_disabled, "version": agy_agrein}]
+            if agy_agrein is not None
+            else []
+        ),
         {"name": "agcoord", "enabled": True, "version": agc_ver},
         {"name": "howhard", "enabled": True, "version": howhard_ver},
         {"name": "agroute", "enabled": True, "version": agr_ver},
@@ -234,8 +246,13 @@ def install_healthy_host_shims(
         log_path=log_path,
     )
 
+    claude_agrein = agrein_on("claude")
     default_claude = claude_plugins if claude_plugins is not None else [
-        {"id": "agrein@agrein", "version": agrein_ver, "scope": "user", "enabled": True},
+        *(
+            [{"id": "agrein@agrein", "version": claude_agrein, "scope": "user", "enabled": "claude" not in agrein_disabled}]
+            if claude_agrein is not None
+            else []
+        ),
         {"id": "agcoord@agcoord", "version": agc_ver, "scope": "user", "enabled": True},
         {"id": "howhard@howhard", "version": howhard_ver, "scope": "user", "enabled": True},
         {"id": "agroute@agroute", "version": agr_ver, "scope": "user", "enabled": True},
@@ -268,14 +285,19 @@ def install_healthy_host_shims(
         log_path=log_path,
     )
 
+    codex_agrein = agrein_on("codex")
     c_versions = codex_versions if codex_versions is not None else {
-        "agrein": agrein_ver,
+        **({"agrein": codex_agrein} if codex_agrein is not None else {}),
         "agcoord": agc_ver,
         "howhard": howhard_ver,
         "agroute": agr_ver,
         "portula": portula_ver,
     }
-    c_enabled = codex_enabled if codex_enabled is not None else {pkg: True for pkg in c_versions}
+    c_enabled = (
+        codex_enabled
+        if codex_enabled is not None
+        else {pkg: not (pkg == "agrein" and "codex" in agrein_disabled) for pkg in c_versions}
+    )
 
     codex_dir = home / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
@@ -458,12 +480,20 @@ def run_cli(
     *,
     cwd: Path,
     env: dict[str, str],
+    platform: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run the gardenia CLI in a child process; ``platform`` simulates another ``sys.platform`` (such as darwin)."""
+
     run_env = dict(env)
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     run_env["PYTHONPATH"] = src_dir
+    if platform is None:
+        command = [sys.executable, "-m", "gardenia", *args]
+    else:
+        code = f"import sys; from gardenia.cli import main; sys.platform = {platform!r}; sys.exit(main())"
+        command = [sys.executable, "-c", code, *args]
     return subprocess.run(
-        [sys.executable, "-m", "gardenia", *args],
+        command,
         cwd=cwd,
         env=run_env,
         capture_output=True,

@@ -406,6 +406,13 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
     for pkg, info in host["leftover_clis"].items():
         owner = f"managed by {' and '.join(info['installers'])}" if info["installers"] else "not managed by uv or pipx"
         lines.append(f"  Leftover CLI {info['binary']} ({pkg}): {info['version'] or '-'} at {info['path']} ({owner})")
+        calling = [
+            f"{client} ({'unreadable' if rec['status'] == 'unknown' else rec['version'] or 'unknown version'})"
+            for client, rec in info["plugins"].items()
+            if rec["status"] in ("legacy", "unknown")
+        ]
+        if calling:
+            lines.append(f"    {pkg} plugin still runs it on: {', '.join(calling)}")
     broker = host["broker"]
     broker_detail = broker.get("reason") or broker["mode"] or broker["status"]
     lines.append(f"  AGCoord broker: {broker['status']} ({broker_detail})")
@@ -416,7 +423,9 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
                 continue
             parts = []
             for pkg, pinfo in cinfo.get("plugins", {}).items():
-                if not pinfo.get("installed"):
+                if pinfo.get("status") == "skipped":
+                    parts.append(f"{pkg}=skipped")
+                elif not pinfo.get("installed"):
                     parts.append(f"{pkg}=missing")
                 elif not pinfo.get("enabled"):
                     parts.append(f"{pkg}=disabled")

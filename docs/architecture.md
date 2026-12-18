@@ -120,7 +120,7 @@ synchronizes, and audits the environment around that loop:
   Linux `agc` broker (preserving active `cgroup-v2` enforcement), user-scoped client
   plugins (`codex`, `claude`, `agy`), and `~/.config/agroute/config.toml` reserves are
   installed and version-aligned. `agrein` is a plugin only, so no CLI is expected for it, and
-  a leftover `agrein` CLI is removed once the agrein plugin is refreshed.
+  a leftover `agrein` CLI is removed once no client's installed agrein plugin still runs it.
 - **Repository (`gardenia repo`)** — `gardenia repo init` and `gardenia repo check`
   render and verify the delimited `<!-- gardenia:begin --> ... <!-- gardenia:end -->`
   contract inside `AGENTS.md` (encoding the gate rule and documentation-only exemption

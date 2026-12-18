@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 from conftest import (
     init_git_repo,
@@ -123,19 +126,49 @@ def test_gardenia_svg_monochrome_and_provenance_checksum() -> None:
     assert digest in readme_path.read_text(encoding="utf-8")
 
 
+def _copy_working_tree(source: Path, destination: Path, env: dict[str, str]) -> None:
+    """Copy what a fresh checkout of the working tree holds: tracked and untracked but not ignored files."""
+
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8")
+    for name in sorted(set(filter(None, listed.split("\0")))):
+        origin = source / name
+        if origin.is_dir() and not origin.is_symlink():
+            continue  # a submodule
+        if not (origin.is_symlink() or origin.exists()):
+            continue  # deleted in the working tree but still in the index
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+        if origin.is_symlink():
+            target.symlink_to(os.readlink(origin))
+        else:
+            shutil.copy2(origin, target)
+
+
 def test_repository_dogfoods_gardenia_cleanly(tmp_path: Path) -> None:
     env, _, _ = make_isolated_env(tmp_path)
-    repo_root = Path(__file__).resolve().parents[1]
+    source_root = Path(__file__).resolve().parents[1]
+    # Check a copy in a fresh repository. A linked worktree shares its git directory with the primary checkout, which
+    # can hold machine-local leftovers (such as the store of a retired agrein coordinator) that are not repository
+    # content, so checking the checkout itself would depend on the machine running the test.
+    repo_root = init_git_repo(tmp_path / "dogfood", env)
+    _copy_working_tree(source_root, repo_root, env)
+    subprocess.run(["git", "add", "--all"], cwd=repo_root, env=env, check=True)
+    subprocess.run(["git", "commit", "-m", "Copy of the working tree"], cwd=repo_root, env=env, check=True, capture_output=True)
+
     result = check_repo(repo_root, strict=True, env=env)
-    # The git directory shared with the primary checkout can hold a leftover agrein store from a
-    # coordinator that ran on this machine. That is machine-local state, not repository content.
-    local_state = [f for f in result["findings"] if f["component"] == "agrein-store"]
-    assert result["ok"] is (not local_state), result["findings"]
+
+    assert result["ok"] is True, result["findings"]
     assert result["repo"]["tracked"]["config"]["source"] == "gardenia.toml"
     assert result["repo"]["tracked"]["agents_md"]["in_sync"] is True
     assert result["repo"]["tracked"]["claude_md"]["status"] == "symlink_to_agents"
-    non_info = [f for f in result["findings"] if f["severity"] != "info" and f not in local_state]
-    assert non_info == []
+    assert [f for f in result["findings"] if f["severity"] != "info"] == []
     assert verify_builtin_blocks(
         result["repo"]["tracked"]["config"]["values"]["tools"],
         HostInventory(env),

@@ -17,7 +17,7 @@ modules:
 | Artifact or Setting | Zone | Location | Managed / Checked By | Shared Across |
 | --- | --- | --- | --- | --- |
 | `howhard`, `agr`, `agc`, `portula`, `gardenia` binaries | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | `gardenia host setup` / `host check` | All repos on workstation |
-| Leftover `agrein` binary (0.8.0 and earlier; `agrein` is plugin-only now) | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | Reported by `gardenia host check`; removed by `gardenia host setup` after the agrein plugin is refreshed | All repos on workstation |
+| Leftover `agrein` binary (0.8.0 and earlier; `agrein` is plugin-only now) | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | Reported by `gardenia host check`; removed by `gardenia host setup` once no installed agrein plugin still runs it | All repos on workstation |
 | `agcoord` host broker & cgroup-v2 bindings | **Per-Host** | `~/.local/state/agcoord`, `~/.local/libexec/agcoord`, or `/usr/libexec/agcoord` | `gardenia host setup --broker ...` / `host check` | All repos & worktrees for OS user |
 | User-scoped Codex plugins & cache | **Per-Host** | `~/.codex/config.toml`, `~/.codex/plugins/cache/<pkg>/<pkg>/*/plugin.json` | `gardenia host setup --clients codex` / `host check` | All Codex sessions |
 | User-scoped Claude Code plugins | **Per-Host** | `~/.claude/plugins/` (`--scope user`) | `gardenia host setup --clients claude` / `host check` | All Claude Code sessions |

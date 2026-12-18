@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import sys
 import tomllib
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from gardenia import __version__
 from gardenia.models import (
@@ -32,6 +32,7 @@ from gardenia.models import (
     GardeniaError,
     PlannedAction,
     PluginSpec,
+    RetiredCliSpec,
     compute_ok,
     extract_version,
     is_finite_number,
@@ -510,13 +511,8 @@ def _uninstall_command(installer: str, package: str) -> list[str]:
     return ["uv", "tool", "uninstall", package] if installer == "uv" else ["pipx", "uninstall", package]
 
 
-def _inspect_leftover_clis(
-    config: HostConfig,
-    *,
-    env: Mapping[str, str],
-    findings: list[Finding],
-) -> dict[str, dict[str, Any]]:
-    """Find retired CLIs that are still installed and report how to remove them (read-only)."""
+def _inspect_leftover_clis(config: HostConfig, *, env: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+    """Find retired CLIs that are still installed and which installers manage them (read-only)."""
 
     leftovers: dict[str, dict[str, Any]] = {}
     for spec in RETIRED_TOOLS:
@@ -527,30 +523,15 @@ def _inspect_leftover_clis(
         if path is None:
             continue
         probe = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
-        version = extract_version(f"{probe.stdout}\n{probe.stderr}") if probe.ok else None
-        installers = [name for name in _INSTALLERS if _installer_lists(name, spec.name, env)]
         leftovers[spec.name] = {
             "package": spec.name,
             "binary": spec.binary,
             "path": path,
-            "version": version,
-            "installers": installers,
+            "version": extract_version(f"{probe.stdout}\n{probe.stderr}") if probe.ok else None,
+            "installers": [name for name in _INSTALLERS if _installer_lists(name, spec.name, env)],
+            # Filled in once the clients are inspected: where an installed plugin may still call the CLI.
+            "plugins": {},
         }
-        refresh = f"refreshes the {spec.plugin} plugin, then " if spec.plugin else ""
-        if installers:
-            commands = " && ".join(shlex.join(_uninstall_command(name, spec.name)) for name in installers)
-            removal = f"runs: {commands}"
-        else:
-            removal = f"remove {path} with the tool that installed it (neither uv nor pipx lists it)"
-        findings.append(
-            Finding(
-                scope="host",
-                severity="warning",
-                component=spec.name,
-                message=f"Leftover host CLI '{spec.binary}'{_version_label(version)} found at {path}: {spec.reason}",
-                remediation=f"gardenia host setup  # {refresh}{removal}",
-            )
-        )
     return leftovers
 
 
@@ -1185,6 +1166,225 @@ def _evaluate_client_plugins(
                 )
 
 
+def _inspect_client_plugins(
+    client: str,
+    path: str,
+    *,
+    home: Path,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    specs: tuple[PluginSpec, ...],
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Read ``specs`` from one client's user-scoped plugins (read-only), returning ``(plugins, error)``."""
+
+    if client == "codex":
+        return _inspect_codex_plugins(home, findings, specs)
+    if client == "agy":
+        return _inspect_agy_plugins(path, env, findings, specs)
+    return _inspect_claude_plugins(path, env, findings, specs)
+
+
+def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux: bool, with_agcoord: bool) -> bool:
+    """Whether ``plugin`` is skipped because its hooks run a CLI that is skipped as platform-unsupported."""
+
+    if not plugin.requires_cli or plugin.cli is None:
+        return False
+    cli = config.tool(plugin.cli)
+    return cli is not None and not _tool_applies(cli, is_linux=is_linux, with_agcoord=with_agcoord)
+
+
+def _retired_plugin_clients(
+    retired: RetiredCliSpec,
+    *,
+    config: HostConfig,
+    home: Path,
+    env: Mapping[str, str],
+    detected_clients: Sequence[str],
+    clients_report: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Report, for every detected client, whether an installed copy of the retired CLI's plugin may still call it.
+
+    The CLI can go only once none does, so this also reads the clients outside the check's ``--clients`` and the
+    clients whose host config entry does not manage the plugin. The status is ``absent`` (not installed),
+    ``plugin-only`` (the first version that no longer calls the CLI, or later), ``legacy`` (older, or a version
+    that cannot be read), or ``unknown`` (the client's plugins could not be listed).
+    """
+
+    spec = config.plugin(retired.plugin) if retired.plugin else None
+    if spec is None:
+        return {}
+    report: dict[str, dict[str, Any]] = {}
+    for client in detected_clients:
+        inspected = clients_report.get(client)
+        if inspected is not None and (inspected["error"] is not None or spec.name in inspected["plugins"]):
+            plugins, error = inspected["plugins"], inspected["error"]
+        else:
+            plugins, error = _inspect_client_plugins(
+                client, _which(client, env) or client, home=home, env=env, findings=[], specs=(spec,)
+            )
+        info = plugins.get(spec.name) or {}
+        installed = bool(info.get("installed"))
+        version = info.get("version") if installed else None
+        if error is not None:
+            status = "unknown"
+        elif not installed:
+            status = "absent"
+        elif retired.plugin_only_from is not None and version_lt(version, retired.plugin_only_from) is False:
+            status = "plugin-only"
+        else:
+            status = "legacy"
+        report[client] = {
+            "status": status,
+            "version": version,
+            "enabled": installed and bool(info.get("enabled")),
+            # Whether ``host setup`` manages this plugin on the client at all (the host config can limit it).
+            "managed": client in spec.clients,
+        }
+        if error is not None:
+            report[client]["error"] = error
+    return report
+
+
+def _calling_clients(entry: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """The clients whose installed copy of a retired CLI's plugin still runs that CLI, or may (it was unreadable)."""
+
+    return {client: rec for client, rec in entry["plugins"].items() if rec["status"] in ("legacy", "unknown")}
+
+
+def _and_join(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _calling_clause(plugin: str, calling: Mapping[str, Mapping[str, Any]]) -> str:
+    """Say which clients' installed copy of ``plugin`` still runs the retired CLI (lower case, no final period)."""
+
+    clauses = []
+    running = [
+        f"{client} ({rec['version'] or 'unknown version'})" for client, rec in calling.items() if rec["status"] == "legacy"
+    ]
+    unreadable = [client for client, rec in calling.items() if rec["status"] == "unknown"]
+    if running:
+        clauses.append(f"the installed {plugin} plugin on {', '.join(running)} still runs it")
+    if unreadable:
+        clauses.append(f"the {plugin} plugin on {', '.join(unreadable)} could not be read, so it may still run it")
+    return "; ".join(clauses)
+
+
+def _manual_steps(plugin: str, calling: Mapping[str, Mapping[str, Any]], *, config_path: Path) -> list[str]:
+    """What the user must do before ``host setup`` can refresh the clients that still run a retired CLI."""
+
+    steps = []
+    unreadable = [client for client, rec in calling.items() if rec["status"] == "unknown"]
+    unmanaged = [client for client, rec in calling.items() if not rec["managed"]]
+    if unreadable:
+        steps.append(
+            f"run 'gardenia host check --clients {','.join(unreadable)}' to see why the {plugin} plugin there "
+            "could not be read"
+        )
+    if unmanaged:
+        # Setup never touches a plugin the host config does not manage.
+        pronoun = "it" if len(unmanaged) == 1 else "them"
+        steps.append(
+            f"update or uninstall the {plugin} plugin on {_and_join(unmanaged)} yourself, or add {pronoun} to the "
+            f"'clients' of its [[plugins]] entry in {config_path}"
+        )
+    return steps
+
+
+def _leftover_cli_finding(retired: RetiredCliSpec, entry: Mapping[str, Any], *, config_path: Path) -> Finding:
+    """Report a retired CLI that is still installed, with what ``host setup`` does about it."""
+
+    path = entry["path"]
+    plugin = retired.plugin
+    calling = _calling_clients(entry)
+    message = f"Leftover host CLI '{retired.binary}'{_version_label(entry['version'])} found at {path}: {retired.reason}"
+    if calling:
+        clause = _calling_clause(plugin, calling)
+        message += f" {clause[0].upper()}{clause[1:]}."
+    if entry["installers"]:
+        commands = " && ".join(shlex.join(_uninstall_command(name, retired.name)) for name in entry["installers"])
+        removal = f"runs: {commands}"
+    else:
+        removal = f"remove {path} with the tool that installed it (neither uv nor pipx lists it)"
+    steps = _manual_steps(plugin, calling, config_path=config_path) if calling else []
+    if steps:
+        remediation = (
+            f"{'; '.join(steps)}; then run: gardenia host setup --upgrade --clients {','.join(calling)}  "
+            f"# setup keeps the CLI while an installed {plugin} plugin still runs it, then {removal}"
+        )
+    elif calling:
+        remediation = (
+            f"gardenia host setup --upgrade --clients {','.join(calling)}  # refreshes the {plugin} plugin there, "
+            f"then {removal}"
+        )
+    elif entry["installers"]:
+        remediation = f"gardenia host setup  # {removal}"
+    else:
+        remediation = removal
+    return Finding(scope="host", severity="warning", component=retired.name, message=message, remediation=remediation)
+
+
+def _retired_cli_removal_actions(
+    retired: RetiredCliSpec,
+    leftover: Mapping[str, Any],
+    *,
+    target_clients: Sequence[str],
+    config_path: Path,
+) -> list[PlannedAction]:
+    """Plan the removal of a leftover retired CLI, or say why it stays.
+
+    The CLI goes only when every installed copy of its plugin either gets refreshed earlier in this run (the plugin
+    loop refreshes each target client that the host config manages and that still runs the CLI) or is already
+    plugin-only. Any other copy, including one that could not be read, keeps calling the CLI, so the CLI stays
+    until a later run has dealt with it.
+    """
+
+    label = f"{retired.name} CLI{_version_label(leftover['version'])}"
+    pending = {
+        client: rec
+        for client, rec in _calling_clients(leftover).items()
+        if not (client in target_clients and rec["managed"] and rec["status"] == "legacy")
+    }
+    if pending:
+        plugin = retired.plugin
+        command = f"gardenia host setup --upgrade --clients {','.join(pending)}"
+        parts = [f"Keeping {label} at {leftover['path']}: {_calling_clause(plugin, pending)}."]
+        steps = _manual_steps(plugin, pending, config_path=config_path)
+        if steps:
+            parts.append(f"To remove it, {'; '.join(steps)}; then run '{command}'.")
+        else:
+            parts.append(f"This run does not refresh it there; run '{command}'.")
+        if leftover["installers"]:
+            parts.append(f"Setup removes the CLI once no installed {plugin} plugin runs it.")
+        else:
+            parts.append(
+                "Neither uv nor pipx lists it, so remove it with the tool that installed it once no installed "
+                f"{plugin} plugin runs it."
+            )
+        return [PlannedAction(kind="skip", component=retired.name, description=" ".join(parts), status="skipped")]
+    if not leftover["installers"]:
+        return [
+            PlannedAction(
+                kind="skip",
+                component=retired.name,
+                description=(
+                    f"Leaving {label} at {leftover['path']} in place: neither uv nor pipx lists it, so "
+                    f"remove it with the tool that installed it. {retired.reason}"
+                ),
+                status="skipped",
+            )
+        ]
+    return [
+        PlannedAction(
+            kind="command",
+            component=retired.name,
+            description=f"Uninstall leftover {label} via {installer_name}. {retired.reason}",
+            command=_uninstall_command(installer_name, retired.name),
+        )
+        for installer_name in leftover["installers"]
+    ]
+
+
 def _inspect_agroute_config(
     env: Mapping[str, str],
     findings: list[Finding],
@@ -1337,7 +1537,7 @@ def check_host(
             findings=findings,
         )
 
-    leftover_clis = _inspect_leftover_clis(config, env=effective_env, findings=findings)
+    leftover_clis = _inspect_leftover_clis(config, env=effective_env)
 
     cli_versions = {pkg: info.get("version") for pkg, info in clis.items()}
     broker = _inspect_agcoord_broker(
@@ -1384,15 +1584,23 @@ def check_host(
             continue
 
         specs = config.plugins_for(client)
-        if client == "codex":
-            plugins, err = _inspect_codex_plugins(home, findings, specs)
-        elif client == "agy":
-            plugins, err = _inspect_agy_plugins(path, effective_env, findings, specs)
-        else:
-            plugins, err = _inspect_claude_plugins(path, effective_env, findings, specs)
+        plugins, err = _inspect_client_plugins(
+            client, path, home=home, env=effective_env, findings=findings, specs=specs
+        )
+        # A plugin whose hooks run a CLI that is platform-unsupported here is not expected, so it is neither
+        # required nor compared with the CLI.
+        unsupported = {
+            spec.name
+            for spec in specs
+            if _plugin_unsupported_here(spec, config, is_linux=is_linux, with_agcoord=with_agcoord)
+        }
+        for pkg in unsupported & plugins.keys():
+            plugins[pkg] = {**plugins[pkg], "status": "skipped", "reason": "platform-unsupported"}
 
         if err is None:
-            _evaluate_client_plugins(client, plugins, cli_versions, findings, specs)
+            _evaluate_client_plugins(
+                client, plugins, cli_versions, findings, tuple(spec for spec in specs if spec.name not in unsupported)
+            )
 
         clients_report[client] = {
             "installed": True,
@@ -1400,6 +1608,20 @@ def check_host(
             "plugins": plugins,
             "error": err,
         }
+
+    for retired in RETIRED_TOOLS:
+        entry = leftover_clis.get(retired.name)
+        if entry is None:
+            continue
+        entry["plugins"] = _retired_plugin_clients(
+            retired,
+            config=config,
+            home=home,
+            env=effective_env,
+            detected_clients=detected_clients,
+            clients_report=clients_report,
+        )
+        findings.append(_leftover_cli_finding(retired, entry, config_path=config.path))
 
     agroute_config = _inspect_agroute_config(effective_env, findings)
     ok = compute_ok(findings, strict=strict)
@@ -1832,11 +2054,28 @@ def setup_host(
     cli_versions = {pkg: info.get("version") for pkg, info in state["clis"].items()}
     # A leftover CLI is removed below, so the plugin whose installed copy may still call it is refreshed first.
     leftover_clis = state["leftover_clis"]
-    retiring_plugins = {spec.plugin for spec in RETIRED_TOOLS if spec.plugin and spec.name in leftover_clis}
+    retiring_plugins = {
+        retired.plugin: leftover_clis[retired.name]["plugins"]
+        for retired in RETIRED_TOOLS
+        if retired.plugin and retired.name in leftover_clis
+    }
     for client in target_clients:
         client_plugins = state["clients"].get(client, {}).get("plugins", {})
         for plugin in config.plugins_for(client):
             pkg = plugin.name
+            if _plugin_unsupported_here(plugin, config, is_linux=is_linux, with_agcoord=with_agcoord):
+                actions.append(
+                    PlannedAction(
+                        kind="skip",
+                        component=f"{client}:{pkg}",
+                        description=(
+                            f"Skipping {client} plugin '{pkg}' (platform-unsupported): its hooks run the "
+                            f"{plugin.cli} CLI, which is skipped on this host."
+                        ),
+                        status="skipped",
+                    )
+                )
+                continue
             pinfo = client_plugins.get(pkg, {})
             installed = bool(pinfo.get("installed"))
             enabled = bool(pinfo.get("enabled"))
@@ -1844,7 +2083,9 @@ def setup_host(
             cli_ver = cli_versions.get(plugin.cli) if plugin.cli is not None else None
             drifted = bool(cli_ver and plugin_ver and cli_ver != plugin_ver)
             # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
-            needs_refresh = upgrade or drifted or plugin.cli in changed_clis or pkg in retiring_plugins
+            # An installed copy that may still call a CLI removed below is refreshed first; a plugin-only one is not.
+            still_calls_cli = retiring_plugins.get(pkg, {}).get(client, {}).get("status") in ("legacy", "unknown")
+            needs_refresh = upgrade or drifted or plugin.cli in changed_clis or still_calls_cli
 
             if client == "agy":
                 url = _agy_source(plugin)
@@ -2045,32 +2286,13 @@ def setup_host(
             )
         )
 
-    # 5. Remove retired CLIs last, once every plugin refresh above has dropped its calls to them.
+    # 5. Remove retired CLIs last, once every installed plugin that called them has been refreshed or is plugin-only.
     for retired in RETIRED_TOOLS:
         leftover = leftover_clis.get(retired.name)
-        if leftover is None:
-            continue
-        label = f"{retired.name} CLI{_version_label(leftover['version'])}"
-        if not leftover["installers"]:
-            actions.append(
-                PlannedAction(
-                    kind="skip",
-                    component=retired.name,
-                    description=(
-                        f"Leaving {label} at {leftover['path']} in place: neither uv nor pipx lists it, so "
-                        f"remove it with the tool that installed it. {retired.reason}"
-                    ),
-                    status="skipped",
-                )
-            )
-            continue
-        for installer_name in leftover["installers"]:
-            actions.append(
-                PlannedAction(
-                    kind="command",
-                    component=retired.name,
-                    description=f"Uninstall leftover {label} via {installer_name}. {retired.reason}",
-                    command=_uninstall_command(installer_name, retired.name),
+        if leftover is not None:
+            actions.extend(
+                _retired_cli_removal_actions(
+                    retired, leftover, target_clients=target_clients, config_path=config.path
                 )
             )
 

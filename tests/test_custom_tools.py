@@ -199,6 +199,18 @@ def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> Non
     portula = merged.tool("portula")
     assert portula is not None and (portula.binary, portula.min_version, portula.linux_only) == ("portula", "0.1.0", True)
     assert merged.tool("agrein") is None
+    # Only portula's plugin runs its CLI from hooks, so only it is skipped where that CLI is.
+    assert {spec.name for spec in merged.plugins if spec.requires_cli} == {"portula"}
+
+
+def test_host_config_plugin_override_keeps_the_builtin_cli_requirement(tmp_path: Path) -> None:
+    env, _home, _ = make_isolated_env(tmp_path)
+    _write_config(env, '[[plugins]]\nname = "portula"\nclients = ["claude"]\n')
+
+    portula = load_host_config(env).plugin("portula")
+
+    assert portula is not None
+    assert (portula.clients, portula.cli, portula.requires_cli) == (("claude",), "portula", True)
 
 
 def test_host_config_source_forms_and_builtin_overrides(tmp_path: Path) -> None:

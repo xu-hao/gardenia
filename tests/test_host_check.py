@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from conftest import (
     install_agcoord_pair,
@@ -235,6 +236,45 @@ def test_host_check_skips_agcoord_on_non_linux_unless_requested(tmp_path: Path) 
     assert mac_forced["host"]["clis"]["portula"]["status"] == "skipped"
 
 
+def test_host_check_skips_portula_plugins_wherever_the_portula_cli_is_skipped(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    # No client has the portula plugin, and the portula CLI is gone too.
+    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0"}
+    install_healthy_host_shims(
+        bin_dir,
+        home,
+        agy_plugins=[{"name": name, "enabled": True, "version": ver} for name, ver in {"agrein": "0.9.0", **healthy}.items()],
+        claude_plugins=[
+            {"id": f"{name}@{name}", "version": ver, "scope": "user", "enabled": True}
+            for name, ver in {"agrein": "0.9.0", **healthy}.items()
+        ],
+        codex_versions={"agrein": "0.9.0", **healthy},
+    )
+    (bin_dir / "portula").unlink()
+
+    for with_agcoord in (False, True):
+        extra = ["--with-agcoord"] if with_agcoord else []
+        mac = run_cli(["host", "check", "--json", *extra], cwd=tmp_path, env=env, platform="darwin")
+        data = json.loads(mac.stdout)
+        # The portula plugin runs the portula CLI, so it is not expected where that CLI is skipped.
+        assert [f for f in data["findings"] if "portula" in f["component"]] == []
+        for client in ("codex", "claude", "agy"):
+            plugins = data["host"]["clients"][client]["plugins"]
+            assert plugins["portula"]["installed"] is False
+            assert plugins["portula"]["status"] == "skipped"
+            assert plugins["portula"]["reason"] == "platform-unsupported"
+            assert "reason" not in plugins["howhard"]
+
+    human = run_cli(["host", "check"], cwd=tmp_path, env=env, platform="darwin").stdout
+    assert "portula=skipped" in human
+    assert "portula=missing" not in human
+
+    # Where the portula CLI is expected, the same host is missing its plugins.
+    linux = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+    missing = {f["component"] for f in linux["findings"] if f["severity"] == "error" and "is not installed" in f["message"]}
+    assert {"codex:portula", "claude:portula", "agy:portula"} <= missing
+
+
 def test_host_check_admission_only_broker_is_info_not_error(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     install_healthy_host_shims(bin_dir, home, broker_mode="admission-only")
@@ -397,26 +437,45 @@ def test_host_check_names_pipx_remediation_for_version_mismatch_on_pipx_host(tmp
 
 
 def _leftover_agrein_host(
-    tmp_path: Path, *, installers: dict[str, dict[str, str]], log_path: Path | None = None
+    tmp_path: Path, *, installers: dict[str, dict[str, str]], log_path: Path | None = None, **shim_options: Any
 ) -> tuple[dict[str, str], Path]:
-    """A healthy host that still has the agrein 0.8.0 CLI next to a 0.9.0 plugin-only agrein plugin."""
+    """A healthy host that still has the agrein 0.8.0 CLI next to plugin-only (0.9.0) agrein plugins.
+
+    The shim options reach install_healthy_host_shims, for example agrein_client_vers to give one client another
+    plugin version or none.
+    """
 
     env, home, bin_dir = make_isolated_env(tmp_path)
     for installer, tools in installers.items():
         install_installer_shim(bin_dir, installer, tools=tools, log_path=log_path)
-    install_healthy_host_shims(bin_dir, home, agrein_cli_ver="0.8.0")
+    install_healthy_host_shims(bin_dir, home, agrein_cli_ver="0.8.0", **shim_options)
     return env, bin_dir
 
 
+def _write_host_config(tmp_path: Path, text: str) -> Path:
+    config_path = tmp_path / "home" / ".config" / "gardenia" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(text, encoding="utf-8")
+    return config_path
+
+
+def _agrein_plugin_state(status: str, version: str | None, *, managed: bool = True) -> dict[str, Any]:
+    return {"status": status, "version": version, "enabled": version is not None, "managed": managed}
+
+
 @pytest.mark.parametrize(
-    ("installers", "owners", "removal"),
+    ("installers", "owners", "remediation"),
     [
-        pytest.param({"uv": {"agrein": "0.8.0"}}, ["uv"], "runs: uv tool uninstall agrein", id="uv"),
-        pytest.param({"pipx": {"agrein": "0.8.0"}}, ["pipx"], "runs: pipx uninstall agrein", id="pipx"),
+        pytest.param(
+            {"uv": {"agrein": "0.8.0"}}, ["uv"], "gardenia host setup  # runs: uv tool uninstall agrein", id="uv"
+        ),
+        pytest.param(
+            {"pipx": {"agrein": "0.8.0"}}, ["pipx"], "gardenia host setup  # runs: pipx uninstall agrein", id="pipx"
+        ),
         pytest.param(
             {"uv": {"agrein": "0.8.0"}, "pipx": {"agrein": "0.8.0"}},
             ["uv", "pipx"],
-            "runs: uv tool uninstall agrein && pipx uninstall agrein",
+            "gardenia host setup  # runs: uv tool uninstall agrein && pipx uninstall agrein",
             id="both",
         ),
         pytest.param(
@@ -428,7 +487,7 @@ def _leftover_agrein_host(
     ],
 )
 def test_host_check_reports_leftover_agrein_cli_with_the_removal_that_host_setup_runs(
-    tmp_path: Path, installers: dict[str, dict[str, str]], owners: list[str], removal: str
+    tmp_path: Path, installers: dict[str, dict[str, str]], owners: list[str], remediation: str
 ) -> None:
     log_path = tmp_path / "installers.jsonl"
     env, bin_dir = _leftover_agrein_host(tmp_path, installers=installers, log_path=log_path)
@@ -441,16 +500,23 @@ def test_host_check_reports_leftover_agrein_cli_with_the_removal_that_host_setup
     data = json.loads(proc.stdout)
     assert data["ok"] is True
     assert data["host"]["leftover_clis"] == {
-        "agrein": {"package": "agrein", "binary": "agrein", "path": path, "version": "0.8.0", "installers": owners}
+        "agrein": {
+            "package": "agrein",
+            "binary": "agrein",
+            "path": path,
+            "version": "0.8.0",
+            "installers": owners,
+            # Every client already runs the plugin-only agrein plugin, so nothing calls the CLI.
+            "plugins": {client: _agrein_plugin_state("plugin-only", "0.9.0") for client in ("codex", "claude", "agy")},
+        }
     }
     # The 0.9.0 plugin differs from the 0.8.0 CLI, which never counts as drift: agrein has no linked CLI.
     assert [(f["scope"], f["severity"], f["component"]) for f in data["findings"]] == [("host", "warning", "agrein")]
     finding = data["findings"][0]
     assert f"Leftover host CLI 'agrein' 0.8.0 found at {path}" in finding["message"]
     assert "plugin-only" in finding["message"]
-    assert finding["remediation"] == (
-        "gardenia host setup  # refreshes the agrein plugin, then " + removal.format(path=path)
-    )
+    assert "still runs it" not in finding["message"]
+    assert finding["remediation"] == remediation.format(path=path)
     # Reporting only asks the installers what they list; nothing is removed.
     assert (bin_dir / "agrein").exists()
     logged = [json.loads(line)["argv"][1:] for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -460,6 +526,128 @@ def test_host_check_reports_leftover_agrein_cli_with_the_removal_that_host_setup
     human = run_cli(["host", "check"], cwd=tmp_path, env=env).stdout
     owner_text = f"managed by {' and '.join(owners)}" if owners else "not managed by uv or pipx"
     assert f"Leftover CLI agrein (agrein): 0.8.0 at {path} ({owner_text})" in human
+    assert "plugin still runs it on" not in human
+
+
+def test_host_check_names_the_clients_whose_agrein_plugin_still_runs_the_leftover_cli(tmp_path: Path) -> None:
+    env, bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}}, agrein_ver="0.8.0")
+
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["host"]["leftover_clis"]["agrein"]["plugins"] == {
+        client: _agrein_plugin_state("legacy", "0.8.0") for client in ("codex", "claude", "agy")
+    }
+    (finding,) = data["findings"]
+    assert "The installed agrein plugin on codex (0.8.0), claude (0.8.0), agy (0.8.0) still runs it." in finding["message"]
+    assert finding["remediation"] == (
+        "gardenia host setup --upgrade --clients codex,claude,agy  "
+        "# refreshes the agrein plugin there, then runs: uv tool uninstall agrein"
+    )
+    human = run_cli(["host", "check"], cwd=tmp_path, env=env).stdout
+    assert "    agrein plugin still runs it on: codex (0.8.0), claude (0.8.0), agy (0.8.0)" in human
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_check_with_clients_still_assesses_the_agrein_plugin_on_every_other_detected_client(
+    tmp_path: Path,
+) -> None:
+    # Setup limited to Antigravity would leave Codex running agrein 0.8.0, so check must see it too.
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": None, "agy": "0.9.0"},
+    )
+
+    proc = run_cli(["host", "check", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert list(data["host"]["clients"]) == ["agy"]
+    assert data["host"]["leftover_clis"]["agrein"]["plugins"] == {
+        "codex": _agrein_plugin_state("legacy", "0.8.0"),
+        "claude": {"status": "absent", "version": None, "enabled": False, "managed": True},
+        "agy": _agrein_plugin_state("plugin-only", "0.9.0"),
+    }
+    (finding,) = data["findings"]
+    assert "The installed agrein plugin on codex (0.8.0) still runs it." in finding["message"]
+    assert finding["remediation"] == (
+        "gardenia host setup --upgrade --clients codex  # refreshes the agrein plugin there, then runs: uv tool uninstall agrein"
+    )
+
+
+def test_host_check_tells_the_host_config_to_manage_the_agrein_plugin_that_still_runs_the_leftover_cli(
+    tmp_path: Path,
+) -> None:
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.8.0", "agy": "0.9.0"},
+    )
+    config_path = _write_host_config(tmp_path, '[[plugins]]\nname = "agrein"\nclients = ["agy"]\n')
+
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["host"]["leftover_clis"]["agrein"]["plugins"] == {
+        "codex": _agrein_plugin_state("legacy", "0.8.0", managed=False),
+        "claude": _agrein_plugin_state("legacy", "0.8.0", managed=False),
+        "agy": _agrein_plugin_state("plugin-only", "0.9.0"),
+    }
+    (finding,) = data["findings"]
+    assert finding["remediation"] == (
+        "update or uninstall the agrein plugin on codex and claude yourself, or add them to the 'clients' of its "
+        f"[[plugins]] entry in {config_path}; then run: gardenia host setup --upgrade --clients codex,claude  "
+        "# setup keeps the CLI while an installed agrein plugin still runs it, then runs: uv tool uninstall agrein"
+    )
+
+
+def test_host_check_treats_an_unreadable_agrein_plugin_list_as_possibly_running_the_leftover_cli(
+    tmp_path: Path,
+) -> None:
+    env, bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    make_python_shim(bin_dir, "claude", 'import sys\nprint("claude is broken", file=sys.stderr)\nsys.exit(1)\n')
+
+    data = json.loads(run_cli(["host", "check", "--clients", "agy", "--json"], cwd=tmp_path, env=env).stdout)
+
+    plugins = data["host"]["leftover_clis"]["agrein"]["plugins"]
+    assert plugins["claude"]["status"] == "unknown"
+    assert plugins["claude"]["error"]
+    assert plugins["codex"]["status"] == plugins["agy"]["status"] == "plugin-only"
+    (finding,) = data["findings"]
+    assert "The agrein plugin on claude could not be read, so it may still run it." in finding["message"]
+    assert finding["remediation"].startswith(
+        "run 'gardenia host check --clients claude' to see why the agrein plugin there could not be read; "
+        "then run: gardenia host setup --upgrade --clients claude  "
+    )
+
+
+@pytest.mark.parametrize(
+    "plugin_versions",
+    [
+        pytest.param({"codex": None, "claude": None, "agy": None}, id="not-installed"),
+        pytest.param({"codex": "0.9.0", "claude": None, "agy": "1.2.3"}, id="plugin-only-or-not-installed"),
+    ],
+)
+def test_host_check_asks_for_no_agrein_plugin_refresh_when_no_installed_agrein_plugin_runs_the_leftover_cli(
+    tmp_path: Path, plugin_versions: dict[str, str | None]
+) -> None:
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path, installers={"uv": {"agrein": "0.8.0"}}, agrein_client_vers=plugin_versions
+    )
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    states = data["host"]["leftover_clis"]["agrein"]["plugins"]
+    assert {client: rec["status"] for client, rec in states.items()} == {
+        client: ("absent" if version is None else "plugin-only") for client, version in plugin_versions.items()
+    }
+    findings = [f for f in data["findings"] if f["component"] == "agrein"]
+    assert [f["severity"] for f in findings if "Leftover" in f["message"]] == ["warning"]
+    leftover = next(f for f in findings if "Leftover" in f["message"])
+    assert leftover["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
 
 
 def test_host_check_leaves_agrein_cli_to_the_host_config_that_defines_that_tool(tmp_path: Path) -> None:

@@ -58,6 +58,8 @@ class PluginSpec:
     source: str
     clients: tuple[str, ...] = SUPPORTED_CLIENTS
     cli: str | None = None
+    # The plugin's hooks run ``cli``, so it is skipped wherever that CLI is skipped as platform-unsupported.
+    requires_cli: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,8 @@ class RetiredCliSpec:
     reason: str
     # The plugin whose installed copies may still call the CLI, so they are refreshed before it is removed.
     plugin: str | None = None
+    # The first version of ``plugin`` that no longer calls the CLI; any older or unreadable version still does.
+    plugin_only_from: str | None = None
 
 
 BUILTIN_TOOLS: tuple[CliSpec, ...] = (
@@ -85,7 +89,7 @@ BUILTIN_PLUGINS: tuple[PluginSpec, ...] = (
     PluginSpec(name="agcoord", source=f"{GITHUB_OWNER}/agcoord", cli="agcoord"),
     PluginSpec(name="howhard", source=f"{GITHUB_OWNER}/howhard", cli="howhard"),
     PluginSpec(name="agroute", source=f"{GITHUB_OWNER}/agroute", cli="agroute"),
-    PluginSpec(name="portula", source=f"{GITHUB_OWNER}/portula", cli="portula"),
+    PluginSpec(name="portula", source=f"{GITHUB_OWNER}/portula", cli="portula", requires_cli=True),
 )
 
 RETIRED_TOOLS: tuple[RetiredCliSpec, ...] = (
@@ -93,6 +97,7 @@ RETIRED_TOOLS: tuple[RetiredCliSpec, ...] = (
         name="agrein",
         binary="agrein",
         plugin="agrein",
+        plugin_only_from="0.9.0",
         reason=(
             "agrein is plugin-only from 0.9.0, and its 'agrein coord' would start a second coordinator "
             "beside portula."
