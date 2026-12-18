@@ -25,6 +25,7 @@ from gardenia.models import (
     PLUGIN_MANIFEST_FILENAME,
     PLUGIN_SNIPPET_FILENAME,
     RESERVED_ENTRY_NAMES,
+    RETIRED_TOOLS,
     SUPPORTED_CLIENTS,
     CliSpec,
     Finding,
@@ -44,6 +45,9 @@ from gardenia.snippets import BUILTIN_SNIPPETS
 
 SETUP_COMMAND_TIMEOUT_SECONDS = 300.0
 BROKER_PROBE_TIMEOUT_SECONDS = 30.0
+
+# The installers that put gardenia's CLI tools on a host, in the order they are consulted.
+_INSTALLERS = ("uv", "pipx")
 
 HOST_CONFIG_KEYS = frozenset({"tools", "plugins"})
 HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_version", "linux_only"})
@@ -476,6 +480,78 @@ def _inspect_cli(
         "status": "ok",
         "reason": None,
     }
+
+
+def _normalized_package(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _installer_lists(installer: str, package: str, env: Mapping[str, str]) -> bool:
+    """Return whether ``uv`` or ``pipx`` reports ``package`` among its installed tools (read-only)."""
+
+    argv = ["uv", "tool", "list"] if installer == "uv" else ["pipx", "list", "--short"]
+    result = run_cmd(argv, timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+    if not result.ok:
+        return False
+    wanted = _normalized_package(package)
+    # Both installers print ``<name> <version>`` per tool; ``uv`` also prints ``- <executable>`` lines.
+    return any(
+        _normalized_package(parts[0]) == wanted
+        for parts in (line.split() for line in result.stdout.splitlines())
+        if parts and not parts[0].startswith("-")
+    )
+
+
+def _version_label(version: str | None) -> str:
+    return f" {version}" if version else ""
+
+
+def _uninstall_command(installer: str, package: str) -> list[str]:
+    return ["uv", "tool", "uninstall", package] if installer == "uv" else ["pipx", "uninstall", package]
+
+
+def _inspect_leftover_clis(
+    config: HostConfig,
+    *,
+    env: Mapping[str, str],
+    findings: list[Finding],
+) -> dict[str, dict[str, Any]]:
+    """Find retired CLIs that are still installed and report how to remove them (read-only)."""
+
+    leftovers: dict[str, dict[str, Any]] = {}
+    for spec in RETIRED_TOOLS:
+        # A host config that defines a tool of this name manages that CLI itself.
+        if config.tool(spec.name) is not None:
+            continue
+        path = _which(spec.binary, env)
+        if path is None:
+            continue
+        probe = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        version = extract_version(f"{probe.stdout}\n{probe.stderr}") if probe.ok else None
+        installers = [name for name in _INSTALLERS if _installer_lists(name, spec.name, env)]
+        leftovers[spec.name] = {
+            "package": spec.name,
+            "binary": spec.binary,
+            "path": path,
+            "version": version,
+            "installers": installers,
+        }
+        refresh = f"refreshes the {spec.plugin} plugin, then " if spec.plugin else ""
+        if installers:
+            commands = " && ".join(shlex.join(_uninstall_command(name, spec.name)) for name in installers)
+            removal = f"runs: {commands}"
+        else:
+            removal = f"remove {path} with the tool that installed it (neither uv nor pipx lists it)"
+        findings.append(
+            Finding(
+                scope="host",
+                severity="warning",
+                component=spec.name,
+                message=f"Leftover host CLI '{spec.binary}'{_version_label(version)} found at {path}: {spec.reason}",
+                remediation=f"gardenia host setup  # {refresh}{removal}",
+            )
+        )
+    return leftovers
 
 
 _BROKER_VERSION_REFUSAL_RE = re.compile(r"native broker version is unsupported by this client: (\S+)")
@@ -1261,6 +1337,8 @@ def check_host(
             findings=findings,
         )
 
+    leftover_clis = _inspect_leftover_clis(config, env=effective_env, findings=findings)
+
     cli_versions = {pkg: info.get("version") for pkg, info in clis.items()}
     broker = _inspect_agcoord_broker(
         clis["agcoord"],
@@ -1331,6 +1409,7 @@ def check_host(
         "home": str(home),
         "detected_clients": detected_clients,
         "clis": clis,
+        "leftover_clis": leftover_clis,
         "broker": broker,
         "clients": clients_report,
         "agroute_config": agroute_config,
@@ -1751,6 +1830,9 @@ def setup_host(
 
     # 3. Native client plugins across target clients.
     cli_versions = {pkg: info.get("version") for pkg, info in state["clis"].items()}
+    # A leftover CLI is removed below, so the plugin whose installed copy may still call it is refreshed first.
+    leftover_clis = state["leftover_clis"]
+    retiring_plugins = {spec.plugin for spec in RETIRED_TOOLS if spec.plugin and spec.name in leftover_clis}
     for client in target_clients:
         client_plugins = state["clients"].get(client, {}).get("plugins", {})
         for plugin in config.plugins_for(client):
@@ -1762,7 +1844,7 @@ def setup_host(
             cli_ver = cli_versions.get(plugin.cli) if plugin.cli is not None else None
             drifted = bool(cli_ver and plugin_ver and cli_ver != plugin_ver)
             # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
-            needs_refresh = upgrade or drifted or plugin.cli in changed_clis
+            needs_refresh = upgrade or drifted or plugin.cli in changed_clis or pkg in retiring_plugins
 
             if client == "agy":
                 url = _agy_source(plugin)
@@ -1962,6 +2044,35 @@ def setup_host(
                 path=str(reserve_config_path),
             )
         )
+
+    # 5. Remove retired CLIs last, once every plugin refresh above has dropped its calls to them.
+    for retired in RETIRED_TOOLS:
+        leftover = leftover_clis.get(retired.name)
+        if leftover is None:
+            continue
+        label = f"{retired.name} CLI{_version_label(leftover['version'])}"
+        if not leftover["installers"]:
+            actions.append(
+                PlannedAction(
+                    kind="skip",
+                    component=retired.name,
+                    description=(
+                        f"Leaving {label} at {leftover['path']} in place: neither uv nor pipx lists it, so "
+                        f"remove it with the tool that installed it. {retired.reason}"
+                    ),
+                    status="skipped",
+                )
+            )
+            continue
+        for installer_name in leftover["installers"]:
+            actions.append(
+                PlannedAction(
+                    kind="command",
+                    component=retired.name,
+                    description=f"Uninstall leftover {label} via {installer_name}. {retired.reason}",
+                    command=_uninstall_command(installer_name, retired.name),
+                )
+            )
 
     # Execute unless --dry-run.
     ok = True

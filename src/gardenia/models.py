@@ -60,18 +60,44 @@ class PluginSpec:
     cli: str | None = None
 
 
+@dataclass(frozen=True)
+class RetiredCliSpec:
+    """A host CLI that gardenia no longer manages and removes when it finds it left installed."""
+
+    name: str
+    binary: str
+    # Why the CLI must go, worded to follow "<binary> found at <path>:" in findings and plans.
+    reason: str
+    # The plugin whose installed copies may still call the CLI, so they are refreshed before it is removed.
+    plugin: str | None = None
+
+
 BUILTIN_TOOLS: tuple[CliSpec, ...] = (
-    CliSpec(name="agrein", binary="agrein", min_version="0.7.0", linux_only=False),
     CliSpec(name="howhard", binary="howhard", min_version="6.0.0", linux_only=False),
     CliSpec(name="agroute", binary="agr", min_version="0.7.0", linux_only=False),
     CliSpec(name="agcoord", binary="agc", min_version="0.10.0", linux_only=True),
+    CliSpec(name="portula", binary="portula", min_version="0.1.0", linux_only=True),
 )
 
+# agrein is plugin-only: its plugin has no CLI to compare versions with.
 BUILTIN_PLUGINS: tuple[PluginSpec, ...] = (
-    PluginSpec(name="agrein", source=f"{GITHUB_OWNER}/agrein", cli="agrein"),
+    PluginSpec(name="agrein", source=f"{GITHUB_OWNER}/agrein"),
     PluginSpec(name="agcoord", source=f"{GITHUB_OWNER}/agcoord", cli="agcoord"),
     PluginSpec(name="howhard", source=f"{GITHUB_OWNER}/howhard", cli="howhard"),
     PluginSpec(name="agroute", source=f"{GITHUB_OWNER}/agroute", cli="agroute"),
+    PluginSpec(name="portula", source=f"{GITHUB_OWNER}/portula", cli="portula"),
+)
+
+RETIRED_TOOLS: tuple[RetiredCliSpec, ...] = (
+    RetiredCliSpec(
+        name="agrein",
+        binary="agrein",
+        plugin="agrein",
+        reason=(
+            "agrein is plugin-only from 0.9.0, and its 'agrein coord' would start a second coordinator "
+            "beside portula."
+        ),
+    ),
 )
 
 

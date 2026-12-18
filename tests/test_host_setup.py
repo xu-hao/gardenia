@@ -11,6 +11,7 @@ from typing import Any
 from conftest import (
     install_agcoord_pair,
     install_healthy_host_shims,
+    install_installer_shim,
     make_isolated_env,
     make_python_shim,
     run_cli,
@@ -23,17 +24,12 @@ from gardenia.host import setup_host
 from gardenia.models import GardeniaError
 
 
-def _install_logging_installer(bin_dir: Path, name: str, log_path: Path) -> None:
-    make_python_shim(
-        bin_dir,
-        name,
-        f"""
-        import json, sys
-        with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:
-            fh.write(json.dumps({{'argv': sys.argv}}) + '\\n')
-        sys.exit(0)
-        """,
-    )
+def _install_logging_installer(
+    bin_dir: Path, name: str, log_path: Path, tools: dict[str, str] | None = None
+) -> None:
+    """Install a fake ``uv`` or ``pipx`` that logs every call and lists ``tools`` as installed."""
+
+    install_installer_shim(bin_dir, name, tools=tools, log_path=log_path)
 
 
 def _read_logged_commands(log_path: Path) -> list[list[str]]:
@@ -86,12 +82,15 @@ def test_host_setup_dry_run_plans_without_mutating(tmp_path: Path) -> None:
     assert data["dry_run"] is True
     assert data["ok"] is True
     commands = [a["command"] for a in data["actions"] if a["kind"] == "command"]
-    assert ["uv", "tool", "install", "agrein"] in commands
+    # agrein is plugin-only: its plugin is installed, but there is no agrein CLI to install.
+    assert not any("agrein" in command and command[0] == "uv" for command in commands)
     assert ["uv", "tool", "install", "howhard"] in commands
     assert ["uv", "tool", "install", "agroute"] in commands
     assert ["uv", "tool", "install", "agcoord"] in commands
+    assert ["uv", "tool", "install", "portula"] in commands
     assert ["agc", "host", "install", "--user"] in commands
     assert ["agy", "plugin", "install", "https://github.com/xu-hao/agrein"] in commands
+    assert ["agy", "plugin", "install", "https://github.com/xu-hao/portula"] in commands
     assert any(a["kind"] == "write_file" and a["component"] == "agroute-config" for a in data["actions"])
     assert not (home / ".config" / "agroute" / "config.toml").exists()
     assert _read_logged_commands(log_path) == []
@@ -108,7 +107,9 @@ def test_host_setup_preserves_enforced_cgroup_v2_broker_and_refuses_user_downgra
     assert proc_auto.returncode == 0, proc_auto.stderr
     cmds = _read_logged_commands(log_path)
     assert not any(c[:3] == ["agc", "host", "install"] for c in cmds)
-    assert any(c == ["uv", "tool", "install", "--upgrade", "agrein"] for c in cmds)
+    # --upgrade refreshes the plugin-only agrein plugin, and there is no agrein CLI to upgrade.
+    assert ["uv", "tool", "install", "--upgrade", "agrein"] not in cmds
+    assert any(c == ["uv", "tool", "install", "--upgrade", "portula"] for c in cmds)
     assert any(c == ["agy", "plugin", "uninstall", "agrein"] for c in cmds)
     assert any(c == ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"] for c in cmds)
     assert any(c == ["codex", "plugin", "marketplace", "upgrade", "agrein"] for c in cmds)
@@ -294,68 +295,139 @@ def test_host_setup_refuses_broker_mutation_on_probe_timeout_unless_skip_or_forc
     assert ["agc", "host", "install", "--download"] in force_enf_cmds
 
 
-def test_host_setup_installs_or_upgrades_agrein_cli_and_refreshes_drifted_agrein_plugin(tmp_path: Path) -> None:
-    # 1. Missing agrein CLI is installed even when other CLIs are healthy.
+def test_host_setup_dry_run_plans_portula_cli_and_plugins_on_a_fresh_host(tmp_path: Path) -> None:
+    env, _home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    _install_logging_installer(bin_dir, "uv", log_path)
+    for client in ("agy", "claude"):
+        make_python_shim(
+            bin_dir,
+            client,
+            """
+            import sys
+            if sys.argv[1:] == ["plugin", "list", "--json"]:
+                print("[]")
+            """,
+            log_path=log_path,
+        )
+    make_python_shim(bin_dir, "codex", "pass\n", log_path=log_path)
+    args = ["host", "setup", "--clients", "agy,claude,codex", "--broker", "skip", "--json"]
+
+    def portula_commands(commands: list[list[str]]) -> list[list[str]]:
+        return [c for c in commands if any("portula" in part for part in c)]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stderr
+    planned_cmds = [a["command"] for a in json.loads(planned.stdout)["actions"] if a["kind"] == "command"]
+    # The CLI comes first, then the plugin on each client: the portula marketplace for Codex and
+    # Claude Code (portula@portula), and the GitHub repository itself for Antigravity.
+    assert portula_commands(planned_cmds) == _PORTULA_INSTALL_COMMANDS
+    assert not [c for c in _read_logged_commands(log_path) if c in planned_cmds]
+
+    log_path.unlink()
+    live = run_cli(args, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stderr
+    assert portula_commands(_read_logged_commands(log_path)) == _PORTULA_INSTALL_COMMANDS
+
+
+_PORTULA_INSTALL_COMMANDS = [
+    ["uv", "tool", "install", "portula"],
+    ["agy", "plugin", "install", "https://github.com/xu-hao/portula"],
+    ["claude", "plugin", "marketplace", "add", "xu-hao/portula"],
+    ["claude", "plugin", "install", "portula@portula", "--scope", "user"],
+    ["codex", "plugin", "marketplace", "add", "xu-hao/portula"],
+    ["codex", "plugin", "add", "portula@portula"],
+]
+
+
+_PORTULA_REFRESH_COMMANDS = [
+    ["agy", "plugin", "uninstall", "portula"],
+    ["agy", "plugin", "install", "https://github.com/xu-hao/portula"],
+    ["claude", "plugin", "marketplace", "update", "portula"],
+    ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
+    ["codex", "plugin", "marketplace", "upgrade", "portula"],
+    ["codex", "plugin", "add", "portula@portula"],
+]
+
+
+def test_host_setup_adopts_existing_portula_install_and_refreshes_it_under_upgrade(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    _install_logging_installer(bin_dir, "uv", log_path)
+    # portula 0.1.0 and its plugins were installed by hand with the commands gardenia generates.
+    install_healthy_host_shims(bin_dir, home, log_path=log_path)
+    args = ["host", "setup", "--clients", "agy,claude,codex", "--broker", "skip", "--dry-run", "--json"]
+
+    current = json.loads(run_cli(args, cwd=tmp_path, env=env).stdout)
+    portula_actions = [a for a in current["actions"] if a["component"].split(":")[-1] == "portula"]
+    assert [(a["component"], a["kind"], a["status"]) for a in portula_actions] == [
+        ("portula", "skip", "skipped"),
+        ("agy:portula", "skip", "skipped"),
+        ("claude:portula", "skip", "skipped"),
+        ("codex:portula", "skip", "skipped"),
+    ]
+    assert "portula 0.1.0 already satisfies >= 0.1.0" in portula_actions[0]["description"]
+
+    upgraded = json.loads(run_cli([*args, "--upgrade"], cwd=tmp_path, env=env).stdout)
+    upgraded_cmds = [a["command"] for a in upgraded["actions"] if a["kind"] == "command"]
+    assert [c for c in upgraded_cmds if any("portula" in part for part in c)] == [
+        ["uv", "tool", "install", "--upgrade", "portula"],
+        *_PORTULA_REFRESH_COMMANDS,
+    ]
+
+
+def test_host_setup_installs_or_upgrades_portula_cli_and_refreshes_drifted_portula_plugin(tmp_path: Path) -> None:
+    # 1. Missing portula CLI is installed even when other CLIs are healthy.
     env_missing, home_missing, bin_missing = make_isolated_env(tmp_path / "missing")
     missing_log = tmp_path / "missing.jsonl"
     _install_logging_installer(bin_missing, "uv", missing_log)
     install_healthy_host_shims(bin_missing, home_missing, log_path=missing_log)
-    (bin_missing / "agrein").unlink()
+    (bin_missing / "portula").unlink()
 
     res_missing = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env_missing)
     assert res_missing.returncode == 0, res_missing.stderr
     missing_cmds = _read_logged_commands(missing_log)
-    assert ["uv", "tool", "install", "agrein"] in missing_cmds
+    assert ["uv", "tool", "install", "portula"] in missing_cmds
     assert not any(c == ["uv", "tool", "install", "howhard"] for c in missing_cmds)
 
-    # 2. A drifted agrein plugin (0.6.0) is refreshed to match a healthy agrein CLI (0.7.0) without --upgrade.
+    # 2. A drifted portula plugin (0.0.9) is refreshed to match a healthy portula CLI (0.1.0) without --upgrade.
     env_drift, home_drift, bin_drift = make_isolated_env(tmp_path / "drift")
     drift_log = tmp_path / "drift.jsonl"
     _install_logging_installer(bin_drift, "uv", drift_log)
     install_healthy_host_shims(
         bin_drift,
         home_drift,
-        agrein_ver="0.7.0",
         agy_plugins=[
-            {"name": "agrein", "enabled": True, "version": "0.6.0"},
+            {"name": "agrein", "enabled": True, "version": "0.9.0"},
             {"name": "agcoord", "enabled": True, "version": "0.10.1"},
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
+            {"name": "portula", "enabled": True, "version": "0.0.9"},
         ],
         log_path=drift_log,
     )
     res_drift = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env_drift)
     assert res_drift.returncode == 0, res_drift.stderr
     drift_cmds = _read_logged_commands(drift_log)
-    assert ["agy", "plugin", "uninstall", "agrein"] in drift_cmds
-    assert ["agy", "plugin", "install", "https://github.com/xu-hao/agrein"] in drift_cmds
+    assert ["agy", "plugin", "uninstall", "portula"] in drift_cmds
+    assert ["agy", "plugin", "install", "https://github.com/xu-hao/portula"] in drift_cmds
 
-    # 3. An outdated agrein CLI (0.6.0 < 0.7.0) is upgraded without --upgrade.
+    # 3. An outdated portula CLI (0.0.9 < 0.1.0) is upgraded without --upgrade.
     env_outdated, home_outdated, bin_outdated = make_isolated_env(tmp_path / "outdated")
     outdated_log = tmp_path / "outdated.jsonl"
     _install_logging_installer(bin_outdated, "uv", outdated_log)
-    install_healthy_host_shims(bin_outdated, home_outdated, agrein_ver="0.6.0", log_path=outdated_log)
+    install_healthy_host_shims(bin_outdated, home_outdated, portula_ver="0.0.9", log_path=outdated_log)
     res_outdated = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env_outdated)
     assert res_outdated.returncode == 0, res_outdated.stderr
     outdated_cmds = _read_logged_commands(outdated_log)
-    assert ["uv", "tool", "install", "--upgrade", "agrein"] in outdated_cmds
-
-
-_AGREIN_REFRESH_COMMANDS = [
-    ["agy", "plugin", "uninstall", "agrein"],
-    ["agy", "plugin", "install", "https://github.com/xu-hao/agrein"],
-    ["claude", "plugin", "marketplace", "update", "agrein"],
-    ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
-    ["codex", "plugin", "marketplace", "upgrade", "agrein"],
-    ["codex", "plugin", "add", "agrein@agrein"],
-]
+    assert ["uv", "tool", "install", "--upgrade", "portula"] in outdated_cmds
 
 
 @pytest.mark.parametrize(
     ("cli_present", "cli_command"),
     [
-        pytest.param(False, ["uv", "tool", "install", "agrein"], id="missing-cli"),
-        pytest.param(True, ["uv", "tool", "install", "--upgrade", "agrein"], id="outdated-cli"),
+        pytest.param(False, ["uv", "tool", "install", "portula"], id="missing-cli"),
+        pytest.param(True, ["uv", "tool", "install", "--upgrade", "portula"], id="outdated-cli"),
     ],
 )
 def test_host_setup_refreshes_installed_plugins_when_linked_cli_changes(
@@ -364,17 +436,17 @@ def test_host_setup_refreshes_installed_plugins_when_linked_cli_changes(
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_path = tmp_path / "calls.jsonl"
     _install_logging_installer(bin_dir, "uv", log_path)
-    # Every client has the agrein plugin at 0.6.0, so it never drifts from the pre-setup CLI.
-    install_healthy_host_shims(bin_dir, home, agrein_ver="0.6.0", log_path=log_path)
+    # Every client has the portula plugin at 0.0.9, so it never drifts from the pre-setup CLI.
+    install_healthy_host_shims(bin_dir, home, portula_ver="0.0.9", log_path=log_path)
     if not cli_present:
-        (bin_dir / "agrein").unlink()
+        (bin_dir / "portula").unlink()
     args = ["host", "setup", "--clients", "agy,claude,codex", "--json"]
 
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
     assert planned.returncode == 0, planned.stderr
     planned_cmds = [a["command"] for a in json.loads(planned.stdout)["actions"] if a["kind"] == "command"]
     # The CLI change comes first; plugins linked to unchanged CLIs are left alone.
-    assert planned_cmds == [cli_command, *_AGREIN_REFRESH_COMMANDS]
+    assert planned_cmds == [cli_command, *_PORTULA_REFRESH_COMMANDS]
     assert not any(c in planned_cmds for c in _read_logged_commands(log_path))
 
     log_path.unlink()
@@ -391,14 +463,15 @@ def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_p
         bin_dir,
         home,
         claude_plugins=[
-            {"id": "agrein@agrein", "version": "0.6.0", "scope": "user", "enabled": False},
+            {"id": "agrein@agrein", "version": "0.9.0", "scope": "user", "enabled": True},
             {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
             {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
             {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
+            {"id": "portula@portula", "version": "0.0.9", "scope": "user", "enabled": False},
         ],
         log_path=log_path,
     )
-    (bin_dir / "agrein").unlink()
+    (bin_dir / "portula").unlink()
 
     proc = run_cli(["host", "setup", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
     assert proc.returncode == 0, proc.stderr
@@ -406,26 +479,26 @@ def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_p
         c for c in _read_logged_commands(log_path) if c[:2] == ["claude", "plugin"] and c[2] != "list"
     ]
     assert plugin_cmds == [
-        ["claude", "plugin", "marketplace", "update", "agrein"],
-        ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
-        ["claude", "plugin", "enable", "agrein@agrein"],
+        ["claude", "plugin", "marketplace", "update", "portula"],
+        ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
+        ["claude", "plugin", "enable", "portula@portula"],
     ]
 
 
-_DISABLED_AGREIN_REFRESH_AND_ENABLE = [
-    ["claude", "plugin", "marketplace", "update", "agrein"],
-    ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
-    ["claude", "plugin", "enable", "agrein@agrein"],
+_DISABLED_PORTULA_REFRESH_AND_ENABLE = [
+    ["claude", "plugin", "marketplace", "update", "portula"],
+    ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
+    ["claude", "plugin", "enable", "portula@portula"],
 ]
 
 
 @pytest.mark.parametrize(
     ("plugin_ver", "extra_args"),
     [
-        # The disabled plugin matches the healthy 0.7.0 CLI, so only --upgrade refreshes it.
-        pytest.param("0.7.0", ["--upgrade"], id="upgrade"),
-        # The disabled plugin drifted from the healthy 0.7.0 CLI, so a plain run refreshes it.
-        pytest.param("0.6.0", [], id="version-drift"),
+        # The disabled plugin matches the healthy 0.1.0 CLI, so only --upgrade refreshes it.
+        pytest.param("0.1.0", ["--upgrade"], id="upgrade"),
+        # The disabled plugin drifted from the healthy 0.1.0 CLI, so a plain run refreshes it.
+        pytest.param("0.0.9", [], id="version-drift"),
     ],
 )
 def test_host_setup_enables_disabled_claude_plugin_after_refresh(
@@ -438,29 +511,207 @@ def test_host_setup_enables_disabled_claude_plugin_after_refresh(
         bin_dir,
         home,
         claude_plugins=[
-            {"id": "agrein@agrein", "version": plugin_ver, "scope": "user", "enabled": False},
+            {"id": "agrein@agrein", "version": "0.9.0", "scope": "user", "enabled": True},
             {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
             {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
             {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
+            {"id": "portula@portula", "version": plugin_ver, "scope": "user", "enabled": False},
         ],
         log_path=log_path,
     )
     args = ["host", "setup", "--clients", "claude", *extra_args, "--json"]
 
-    def agrein_plugin_cmds(cmds: list[list[str]]) -> list[list[str]]:
-        return [c for c in cmds if c[:2] == ["claude", "plugin"] and any("agrein" in part for part in c)]
+    def portula_plugin_cmds(cmds: list[list[str]]) -> list[list[str]]:
+        return [c for c in cmds if c[:2] == ["claude", "plugin"] and any("portula" in part for part in c)]
 
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
     assert planned.returncode == 0, planned.stderr
     planned_cmds = [a["command"] for a in json.loads(planned.stdout)["actions"] if a["kind"] == "command"]
     # The dry run plans the refresh followed by the re-enable, and executes none of it.
-    assert agrein_plugin_cmds(planned_cmds) == _DISABLED_AGREIN_REFRESH_AND_ENABLE
+    assert portula_plugin_cmds(planned_cmds) == _DISABLED_PORTULA_REFRESH_AND_ENABLE
     assert not any(c in planned_cmds for c in _read_logged_commands(log_path))
 
     log_path.unlink()
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stderr
-    assert agrein_plugin_cmds(_read_logged_commands(log_path)) == _DISABLED_AGREIN_REFRESH_AND_ENABLE
+    assert portula_plugin_cmds(_read_logged_commands(log_path)) == _DISABLED_PORTULA_REFRESH_AND_ENABLE
+
+
+_AGREIN_REFRESH_COMMANDS = [
+    ["agy", "plugin", "uninstall", "agrein"],
+    ["agy", "plugin", "install", "https://github.com/xu-hao/agrein"],
+    ["claude", "plugin", "marketplace", "update", "agrein"],
+    ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+    ["codex", "plugin", "marketplace", "upgrade", "agrein"],
+    ["codex", "plugin", "add", "agrein@agrein"],
+]
+
+
+def _leftover_agrein_host(
+    tmp_path: Path, *, installers: dict[str, dict[str, str]]
+) -> tuple[dict[str, str], Path, Path]:
+    """A healthy host that still has the agrein 0.8.0 CLI and plugin; each fake installer lists its tools."""
+
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    for installer, tools in installers.items():
+        _install_logging_installer(bin_dir, installer, log_path, tools=tools)
+    install_healthy_host_shims(bin_dir, home, agrein_ver="0.8.0", agrein_cli_ver="0.8.0", log_path=log_path)
+    return env, bin_dir, log_path
+
+
+_LEFTOVER_ARGS = ["host", "setup", "--clients", "agy,claude,codex", "--json"]
+
+
+@pytest.mark.parametrize(
+    ("installer", "uninstall"),
+    [
+        pytest.param("uv", ["uv", "tool", "uninstall", "agrein"], id="uv"),
+        pytest.param("pipx", ["pipx", "uninstall", "agrein"], id="pipx"),
+    ],
+)
+def test_host_setup_refreshes_agrein_plugin_then_uninstalls_leftover_agrein_cli(
+    tmp_path: Path, installer: str, uninstall: list[str]
+) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={installer: {"agrein": "0.8.0"}})
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    planned_cmds = [a["command"] for a in actions if a["kind"] == "command"]
+    # The old plugin still runs ``agrein hook`` on every session start, so it is refreshed on every
+    # client before the CLI is removed.
+    assert planned_cmds == [*_AGREIN_REFRESH_COMMANDS, uninstall]
+    assert (actions[-1]["component"], actions[-1]["command"], actions[-1]["status"]) == ("agrein", uninstall, "planned")
+    assert "leftover agrein CLI 0.8.0" in actions[-1]["description"]
+    assert not any(c in planned_cmds for c in _read_logged_commands(log_path))
+    assert (bin_dir / "agrein").exists()
+
+    log_path.unlink()
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stderr
+    assert [c for c in _read_logged_commands(log_path) if c in planned_cmds] == planned_cmds
+    assert [a["status"] for a in json.loads(live.stdout)["actions"] if a["kind"] == "command"] == ["executed"] * 7
+
+
+def test_host_setup_uninstalls_leftover_agrein_cli_from_every_installer_that_lists_it(tmp_path: Path) -> None:
+    env, _bin_dir, _log_path = _leftover_agrein_host(
+        tmp_path, installers={"uv": {"agrein": "0.8.0"}, "pipx": {"agrein": "0.8.0"}}
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stderr
+    planned_cmds = [a["command"] for a in json.loads(planned.stdout)["actions"] if a["kind"] == "command"]
+    assert planned_cmds == [
+        *_AGREIN_REFRESH_COMMANDS,
+        ["uv", "tool", "uninstall", "agrein"],
+        ["pipx", "uninstall", "agrein"],
+    ]
+
+
+def test_host_setup_refreshes_agrein_plugin_but_leaves_leftover_cli_that_no_installer_manages(
+    tmp_path: Path,
+) -> None:
+    # uv is present and lists other tools, but not agrein: something else installed this CLI.
+    env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"howhard": "6.0.0"}})
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    assert [a["command"] for a in actions if a["kind"] == "command"] == _AGREIN_REFRESH_COMMANDS
+    assert (actions[-1]["component"], actions[-1]["kind"], actions[-1]["status"]) == ("agrein", "skip", "skipped")
+    assert str(bin_dir / "agrein") in actions[-1]["description"]
+    assert "neither uv nor pipx lists it" in actions[-1]["description"]
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stderr
+    assert not any(c[1:3] == ["tool", "uninstall"] or c[:2] == ["pipx", "uninstall"] for c in _read_logged_commands(log_path))
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_keeps_leftover_agrein_cli_when_the_plugin_refresh_fails(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    # The very first refresh command fails; every other call reaches the healthy fake.
+    real_agy = bin_dir / "agy"
+    real_agy.rename(bin_dir / "agy-real")
+    make_python_shim(
+        bin_dir,
+        "agy",
+        f"""
+        import os, sys
+        if sys.argv[1:] == ["plugin", "uninstall", "agrein"]:
+            sys.stderr.write("agy: plugin is in use\\n")
+            sys.exit(1)
+        os.execv({str(bin_dir / "agy-real")!r}, ["agy", *sys.argv[1:]])
+        """,
+        log_path=log_path,
+    )
+
+    proc = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+
+    # Setup stops at the failed refresh, so the CLI that the old plugin's hooks still call stays.
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["ok"] is False
+    removal = data["actions"][-1]
+    assert (removal["component"], removal["command"], removal["status"]) == (
+        "agrein",
+        ["uv", "tool", "uninstall", "agrein"],
+        "planned",
+    )
+    assert [a["status"] for a in data["actions"] if a["status"] == "failed"] == ["failed"]
+    assert ["uv", "tool", "uninstall", "agrein"] not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_leaves_agrein_cli_alone_when_host_config_defines_that_tool(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    config_path = tmp_path / "home" / ".config" / "gardenia" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        '[[tools]]\nname = "agrein"\ninstall_target = "git+https://example.invalid/agrein-fork.git"\n'
+        'min_version = "0.8.0"\n',
+        encoding="utf-8",
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    # The configured tool is the host's own: it is checked like any CLI, and nothing is retired.
+    assert [a["command"] for a in actions if a["kind"] == "command"] == []
+    assert any(a["component"] == "agrein" and "already satisfies >= 0.8.0" in a["description"] for a in actions)
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_does_not_compare_agrein_plugin_version_with_any_cli(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    _install_logging_installer(bin_dir, "uv", log_path)
+    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.1.0"}
+    # No agrein CLI exists, and the agrein plugin is at a different version on every client.
+    install_healthy_host_shims(
+        bin_dir,
+        home,
+        agy_plugins=[{"name": name, "enabled": True, "version": version} for name, version in healthy.items()]
+        + [{"name": "agrein", "enabled": True, "version": "0.8.0"}],
+        claude_plugins=[
+            {"id": f"{name}@{name}", "version": version, "scope": "user", "enabled": True}
+            for name, version in {**healthy, "agrein": "0.9.0"}.items()
+        ],
+        codex_versions={**healthy, "agrein": "0.9.1"},
+        log_path=log_path,
+    )
+
+    proc = run_cli(["host", "setup", "--clients", "agy,claude,codex", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    actions = json.loads(proc.stdout)["actions"]
+    assert [a for a in actions if a["kind"] == "command" and a["component"].split(":")[-1] == "agrein"] == []
+    agrein_skips = [a for a in actions if a["component"].split(":")[-1] == "agrein"]
+    assert [a["component"] for a in agrein_skips] == ["agy:agrein", "claude:agrein", "codex:agrein"]
+    assert all(a["status"] == "skipped" and "is up to date" in a["description"] for a in agrein_skips)
 
 
 def _agcoord_pair_host(

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import tomllib
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -823,14 +824,44 @@ def _inspect_claude_md(repo_root: Path, profile: RepoProfile, findings: list[Fin
     return {"path": str(claude_path), "status": "missing", "target": None}
 
 
-def _inspect_agrein_local_store(git_common_dir: Path) -> dict[str, Any]:
+def _report_agrein_leftovers(repo_root: Path, git_common_dir: Path, findings: list[Finding]) -> None:
+    """Report the files of agrein 0.8.0 and earlier as deletable leftovers, never deleting them.
+
+    agrein is plugin-only from 0.9.0: it reads no configuration and keeps no state, so neither
+    ``agrein.toml`` nor ``<git-common-dir>/agrein/`` is live any more.
+    """
+
+    config_path = repo_root / "agrein.toml"
+    if config_path.is_file():
+        findings.append(
+            Finding(
+                scope="repo",
+                severity="warning",
+                component="agrein-toml",
+                message=(
+                    f"{config_path} is a leftover: agrein is plugin-only from 0.9.0 and no longer reads "
+                    "configuration. gardenia never deletes it."
+                ),
+                remediation=(
+                    f"git -C {shlex.quote(str(repo_root))} rm agrein.toml  "
+                    f"# or: rm {shlex.quote(str(config_path))} when it is not tracked"
+                ),
+            )
+        )
     store_dir = git_common_dir / "agrein"
-    return {
-        "path": str(store_dir),
-        "exists": store_dir.is_dir(),
-        "store_json": (store_dir / "store.json").is_file(),
-        "topology_sqlite": (store_dir / "topology.sqlite3").is_file(),
-    }
+    if store_dir.is_dir():
+        findings.append(
+            Finding(
+                scope="repo",
+                severity="warning",
+                component="agrein-store",
+                message=(
+                    f"{store_dir} is leftover agrein state: agrein is plugin-only from 0.9.0 and keeps none, "
+                    "and portula ignores it. gardenia never deletes it."
+                ),
+                remediation=f"rm -rf {shlex.quote(str(store_dir))}  # once no agrein coordinator is running",
+            )
+        )
 
 
 def _inspect_howhard_local_store(git_common_dir: Path, findings: list[Finding]) -> dict[str, Any]:
@@ -1222,13 +1253,12 @@ def check_repo(
         replace(profile, claude_symlink=False) if stealth else profile,
         findings,
     )
-    agrein_toml = _inspect_optional_toml(git_info.root / "agrein.toml", "agrein-toml", findings)
+    _report_agrein_leftovers(git_info.root, git_info.git_common_dir, findings)
     howhard_toml = _inspect_optional_toml(git_info.root / "howhard.toml", "howhard-toml", findings)
     agroute_toml = _inspect_optional_toml(git_info.root / "agroute.toml", "agroute-toml", findings)
     # ``agc`` owns this file's keys, so only its TOML syntax is checked.
     agcoord_toml = _inspect_optional_toml(git_info.root / AGCOORD_CONFIG_FILENAME, "agcoord-toml", findings)
 
-    agrein_store = _inspect_agrein_local_store(git_info.git_common_dir)
     howhard_store = _inspect_howhard_local_store(git_info.git_common_dir, findings)
     agroute_store = _inspect_agroute_local_store(git_info.root, git_info.git_common_dir, effective_env, findings)
 
@@ -1256,7 +1286,6 @@ def check_repo(
                 "layers_referenced": layers_referenced,
             },
             "claude_md": claude_md,
-            "agrein_toml": agrein_toml,
             "howhard_toml": howhard_toml,
             "agroute_toml": agroute_toml,
             "agcoord_toml": agcoord_toml,
@@ -1264,7 +1293,6 @@ def check_repo(
         "local_state": {
             "git_dir": str(git_info.git_dir),
             "git_common_dir": str(git_info.git_common_dir),
-            "agrein_store": agrein_store,
             "howhard_store": howhard_store,
             "agroute_store": agroute_store,
         },

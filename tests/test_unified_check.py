@@ -10,6 +10,7 @@ import re
 from conftest import (
     init_git_repo,
     install_healthy_host_shims,
+    install_installer_shim,
     make_isolated_env,
     run_cli,
 )
@@ -31,10 +32,11 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
         bin_dir,
         home,
         agy_plugins=[
-            {"name": "agrein", "enabled": True, "version": "0.7.0"},
+            {"name": "agrein", "enabled": True, "version": "0.9.0"},
             {"name": "agcoord", "enabled": True, "version": "0.9.1"},  # drift warning
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
+            {"name": "portula", "enabled": True, "version": "0.1.0"},
         ],
     )
     repo = init_git_repo(tmp_path / "repo", env)  # missing AGENTS.md -> repo error
@@ -45,10 +47,11 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
     assert data["format"] == "gardenia-check-v1"
     assert data["ok"] is False
     assert data["host"] is not None
-    assert data["host"]["clis"]["agrein"]["status"] == "ok"
+    assert data["host"]["clis"]["portula"]["status"] == "ok"
+    assert "agrein" not in data["host"]["clis"]
     assert data["repo"] is not None
-    assert data["repo"]["tracked"]["agrein_toml"]["exists"] is False
-    assert data["repo"]["local_state"]["agrein_store"]["exists"] is False
+    assert "agrein_toml" not in data["repo"]["tracked"]
+    assert "agrein_store" not in data["repo"]["local_state"]
 
     host_findings = [f for f in data["findings"] if f["scope"] == "host"]
     repo_findings = [f for f in data["findings"] if f["scope"] == "repo"]
@@ -56,6 +59,34 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
     assert any(f["component"] == "agents-md" and f["severity"] == "error" for f in repo_findings)
     for finding in data["findings"]:
         assert set(finding.keys()) == {"scope", "severity", "component", "message", "remediation"}
+
+
+def test_unified_check_reports_agrein_leftovers_of_both_scopes_without_removing_any(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_installer_shim(bin_dir, "uv", tools={"agrein": "0.8.0"})
+    install_healthy_host_shims(bin_dir, home, agrein_ver="0.8.0", agrein_cli_ver="0.8.0")
+    repo = init_git_repo(tmp_path / "repo", env)
+    init = run_cli(["repo", "init", "--repo", str(repo), "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    assert init.returncode == 0, init.stdout + init.stderr
+    (repo / "agrein.toml").write_text("[policy]\n", encoding="utf-8")
+    store_dir = repo / ".git" / "agrein"
+    store_dir.mkdir()
+    (store_dir / "topology.sqlite3").write_bytes(b"SQLite format 3\x00")
+
+    proc = run_cli(["check", "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
+
+    # Leftovers are warnings, so the check passes; --strict is the switch that fails on them.
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert sorted((f["scope"], f["severity"], f["component"]) for f in data["findings"]) == [
+        ("host", "warning", "agrein"),
+        ("repo", "warning", "agrein-store"),
+        ("repo", "warning", "agrein-toml"),
+    ]
+    assert run_cli(["check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env).returncode == 1
+    assert (bin_dir / "agrein").exists()
+    assert (repo / "agrein.toml").is_file()
+    assert (store_dir / "topology.sqlite3").is_file()
 
 
 def test_unified_check_outside_git_repo_skips_repo_cleanly(tmp_path: Path) -> None:
@@ -96,11 +127,14 @@ def test_repository_dogfoods_gardenia_cleanly(tmp_path: Path) -> None:
     env, _, _ = make_isolated_env(tmp_path)
     repo_root = Path(__file__).resolve().parents[1]
     result = check_repo(repo_root, strict=True, env=env)
-    assert result["ok"] is True, result["findings"]
+    # The git directory shared with the primary checkout can hold a leftover agrein store from a
+    # coordinator that ran on this machine. That is machine-local state, not repository content.
+    local_state = [f for f in result["findings"] if f["component"] == "agrein-store"]
+    assert result["ok"] is (not local_state), result["findings"]
     assert result["repo"]["tracked"]["config"]["source"] == "gardenia.toml"
     assert result["repo"]["tracked"]["agents_md"]["in_sync"] is True
     assert result["repo"]["tracked"]["claude_md"]["status"] == "symlink_to_agents"
-    non_info = [f for f in result["findings"] if f["severity"] != "info"]
+    non_info = [f for f in result["findings"] if f["severity"] != "info" and f not in local_state]
     assert non_info == []
     assert verify_builtin_blocks(
         result["repo"]["tracked"]["config"]["values"]["tools"],

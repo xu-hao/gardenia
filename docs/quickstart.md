@@ -9,11 +9,11 @@ uv tool install gardenia
 cd /path/to/your/repo && gardenia init
 ```
 
-Open `claude`, `codex`, or `agy` there (or run `agrein coord` for single-baton cross-host coordination) and ask for a feature or bug fix. Gardenia has installed the host CLIs (`agrein`, `howhard`, `agr`, and on Linux `agc`) and plugins for your detected clients, added workflow instructions to `AGENTS.md`, and saved a repository profile for future checks.
+Open `claude`, `codex`, or `agy` there (or, on Linux with `tmux`, run `portula coord` for single-baton cross-host coordination) and ask for a feature or bug fix. Gardenia has installed the host CLIs (`howhard`, `agr`, and on Linux `agc` and `portula`) and plugins for your detected clients, added workflow instructions to `AGENTS.md`, and saved a repository profile for future checks. `agrein` is a plugin with no CLI, so if an old `agrein` CLI is still installed, setup removes it after refreshing the plugin.
 
 Run `gardenia check` to verify both scopes. To preview setup before applying it, use `gardenia init --dry-run`. Outside Git, init sets up just the workstation. For each additional repo, run `gardenia init --skip-host` in its primary checkout.
 
-Inspect workstream topology with `agrein status`, and watch routing and subscription usage with `agr tui`. On a workstation with AGCoord enabled (the default on Linux), `agc tui` shows the job and merge queues.
+Inspect coordinator workstreams with `portula status`, and watch routing and subscription usage with `agr tui`. On a workstation with AGCoord enabled (the default on Linux), `agc tui` shows the job and merge queues.
 
 ## Control each scope separately
 

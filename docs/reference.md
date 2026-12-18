@@ -89,10 +89,16 @@ and unsupported sources fail with exit code `2` before any host mutation. See th
 [`hotgate` example](host-vs-repo.md#custom-and-private-tools) and the
 [Creating a tool guide](creating-a-tool.md).
 
-An entry whose `name` matches a built-in (`agrein`, `howhard`, `agroute`, `agcoord` tools;
-`agrein`, `agcoord`, `howhard`, `agroute` plugins) overrides only the keys it sets,
+An entry whose `name` matches a built-in (`howhard`, `agroute`, `agcoord`, `portula` tools;
+`agrein`, `agcoord`, `howhard`, `agroute`, `portula` plugins) overrides only the keys it sets,
 including `min_version`. Any other entry is added after the built-ins. Names use letters,
 digits, `.`, `_`, and `-`, start with a letter or digit, and cannot be `gardenia`.
+
+`agrein` is a built-in plugin with no CLI (see [Plugin-only agrein](#plugin-only-agrein-and-leftover-clis)),
+so a `[[tools]]` entry named `agrein` is not an override. It defines a tool of your own that
+needs an `install_target`, and `host setup` leaves its CLI in place. A host config that still
+carries the old built-in override (a `[[tools]]` entry `name = "agrein"` with only `min_version`, or a
+`[[plugins]]` entry with `cli = "agrein"`) fails with exit code `2` until that entry is deleted.
 
 ### `[[tools]]`
 
@@ -121,7 +127,7 @@ Accepted install sources:
 | `name` | yes | | Plugin name, also its Claude Code and Codex marketplace name (`<name>@<name>`). |
 | `source` | for new plugins | | Git URL (`git+ssh://`, `git+https://`, `git+file://`, `ssh://`, `https://`, `file://`, or `user@host:path`), GitHub `owner/repo`, or a local path as above. A PyPI name is rejected. |
 | `clients` | no | `["codex", "claude", "agy"]` | Clients that should have the plugin. |
-| `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift and to refresh the plugin when `host setup` installs or upgrades that tool. |
+| `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift and to refresh the plugin when `host setup` installs or upgrades that tool. A plugin without `cli`, such as the built-in `agrein` plugin, is installed and refreshed like any other and its version is never compared with a CLI. |
 
 `claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
 
@@ -256,6 +262,10 @@ cannot be selected together because `agroute` already wraps `howhard`. Sibling n
 follow the list order. Tool usage, CLI flags, and procedures stay in installed skills.
 Gate resource claims belong in `agcoord.toml`.
 
+The `portula` plugin ships no `AGENTS.snippet.md`, so it has no block and is not in the
+default selection: it is a host-level tool only. Listing it in `tools` asks for a block that
+no host can stamp, which `repo check` reports as an error like any other custom name.
+
 When `agcoord` is in `tools`, the gate rule always requires `agc`:
 
 ```markdown
@@ -290,8 +300,12 @@ Checks performed (items 1, 3, and 4 also cover [configured tools and
 plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for its listed
 `clients`):
 
-1. Host CLIs on `PATH`: `agrein` (`>= 0.7.0`), `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`),
-   and on Linux `agc` (`>= 0.10.0`).
+1. Host CLIs on `PATH`: `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`), and on Linux `agc`
+   (`>= 0.10.0`) and `portula` (`>= 0.1.0`). `portula` also needs `tmux`, which `gardenia`
+   neither installs nor checks. An `agrein` CLI is not expected any more: one found on
+   `PATH` is a [leftover](#plugin-only-agrein-and-leftover-clis), reported as a `warning`
+   (component `agrein`) with the remediation `gardenia host setup`, unless a host config
+   defines a tool of that name.
 2. Linux `agcoord` broker status via `agc --json list --limit 1` (`30s` timeout),
    classifying `resource_bindings` into `cgroup-v2` (enforced) vs. `admission-only`
    (user mode) and distinguishing probe timeouts (`reason: "timeout"`, non-destructive
@@ -301,15 +315,16 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
    minor release lines are an error (`reason: "version-mismatch"`), because the client
    refuses such a broker and every `agc` command fails. The remediation names the
    reinstall command for the host's installer (`uv`, or `pipx` when `uv` is absent).
-3. User-scoped plugins (`agrein`, `agcoord`, `howhard`, `agroute`) per target client:
+3. User-scoped plugins (`agrein`, `agcoord`, `howhard`, `agroute`, `portula`) per target client:
    - `agy`: `agy plugin list --json`.
    - `claude`: `claude plugin list --json`.
    - `codex`: parses `~/.codex/config.toml` (`[marketplaces.<pkg>]` and
      `[plugins."<pkg>@<pkg>"]`) and reads `~/.codex/plugins/cache/<pkg>/<pkg>/*/plugin.json`
      (selecting the highest semver, falling back to
      `~/.codex/.tmp/marketplaces/<pkg>/plugin.json`). Never runs `codex plugin list`.
-4. CLI-vs-plugin version drift (`agrein`, `howhard`, `agroute`, `agcoord`) and
-   disabled/missing plugins.
+4. CLI-vs-plugin version drift (`howhard`, `agroute`, `agcoord`, `portula`) and
+   disabled/missing plugins. The `agrein` plugin has no CLI, so its version is not compared
+   with one.
 5. Host `agroute` reserve configuration at `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`
    (or `AGROUTE_USER_CONFIG` when set): TOML syntax, numeric bounds, and per-agent
    summary (`plan`, `enabled`, `host_reserve_pct`, `host_reserve_credit_usd`,
@@ -354,6 +369,42 @@ gardenia host setup \
 Without `--upgrade`, setup still installs missing CLIs, upgrades CLIs below their minimum
 version, and refreshes an installed plugin when its version differs from its linked CLI or
 when the same run installs or upgrades that CLI. `--dry-run` plans the same refreshes.
+
+### portula
+
+`portula` takes over coordinator continuity and is part of the default stack. Setup installs
+its CLI (`>= 0.1.0`, Linux only) with the selected installer, and its plugin on every target
+client: from the `portula` marketplace as `portula@portula` on Codex and Claude Code, and from
+the GitHub repository on Antigravity. The plugin version equals the CLI version, so a drifted
+plugin is refreshed like the `howhard` or `agcoord` plugin. `--with-agcoord` does not affect
+`portula`. On other platforms the CLI is skipped as `platform-unsupported`, while the plugin
+is still registered, and `portula` needs `tmux`, which `gardenia` neither installs nor checks.
+
+### Plugin-only agrein and leftover CLIs
+
+`agrein` is plugin-only from 0.9.0: skills, an `AGENTS.snippet.md`, and plugin manifests, with
+no `agrein` command. The agrein plugin is installed and refreshed like any other plugin, and
+its version is never compared with a CLI. An `agrein` CLI from 0.8.0 or earlier is a leftover,
+and `gardenia host setup` removes it so that `agrein coord` cannot start a second coordinator
+beside `portula`:
+
+- Setup looks for `agrein` on `PATH` and asks both `uv` and `pipx` (`uv tool list`,
+  `pipx list --short`, regardless of `--installer`) whether they installed it.
+- The removal is the last step of the plan. Every target client's agrein plugin is refreshed
+  first, because an installed 0.8.0 plugin still runs `agrein hook` on every session start,
+  and a failed refresh stops the run before the CLI is removed. Select every client (the
+  default) when you run it: a client left out of `--clients` keeps its old plugin, whose
+  hooks fail once the CLI is gone, until `gardenia host setup --upgrade --clients <client>`
+  refreshes it.
+- It then runs `uv tool uninstall agrein`, `pipx uninstall agrein`, or both when both list the
+  CLI. `--dry-run` shows the refresh and the removal without running either.
+- When neither lists it, setup leaves the file, says where it is, and still refreshes the
+  plugin. Remove it with the tool that installed it.
+- A host config `[[tools]]` entry named `agrein` means you manage that CLI yourself: it is
+  checked like any tool, and never removed.
+
+Without the CLI, a stale 0.8.0 plugin is no longer detected as drifted, so refresh it with
+`gardenia host setup --upgrade`.
 
 ### AGCoord client and broker release line
 
@@ -449,14 +500,28 @@ Reports:
 - `repo.tracked`: `stealth`, `sibling_blocks` (`present` and `malformed` per expected block), `root`, `is_linked_worktree`, `config` (`gardenia.toml`, `[tool.gardenia]`,
   or `defaults`), `agents_md` (presence, managed block markers, drift vs. rendered block,
   referenced layers), `claude_md` (`symlink_to_agents`, `symlink_other`, `regular_file`,
-  `missing`), and optional `agrein.toml` / `howhard.toml` / `agroute.toml` / `agcoord.toml`
-  TOML validity (`agrein_toml`, `howhard_toml`, `agroute_toml`, `agcoord_toml`). Only TOML
-  syntax is checked; `gardenia` never inspects tool-owned keys.
-- `repo.local_state`: `git_dir`, `git_common_dir`, `agrein_store` (directory, `store.json`,
-  and `topology.sqlite3` presence without requiring initialization when absent),
-  `howhard_store` (`store.json`, `payloads.sqlite3`, and non-destructive counts of legacy
-  loose `requests/*.json` / `decisions/*.json`), and `agroute_store` (directory presence
-  and non-mutating `agr prices pending --json` check when `agr` is on `PATH`).
+  `missing`), and optional `howhard.toml` / `agroute.toml` / `agcoord.toml` TOML validity
+  (`howhard_toml`, `agroute_toml`, `agcoord_toml`). Only TOML syntax is checked; `gardenia`
+  never inspects tool-owned keys.
+- `repo.local_state`: `git_dir`, `git_common_dir`, `howhard_store` (`store.json`,
+  `payloads.sqlite3`, and non-destructive counts of legacy loose `requests/*.json` /
+  `decisions/*.json`), and `agroute_store` (directory presence and non-mutating
+  `agr prices pending --json` check when `agr` is on `PATH`).
+
+### Leftover agrein files
+
+`agrein` is [plugin-only](#plugin-only-agrein-and-leftover-clis) from 0.9.0, with no
+configuration and no state, so `repo check` neither validates `agrein.toml` nor inspects
+`<git-common-dir>/agrein/` any more, and `repo.tracked` and `repo.local_state` have no
+`agrein_toml` or `agrein_store` keys. Files from 0.8.0 and earlier are reported as leftovers
+that can be deleted, each as a `warning` with the command that deletes it:
+
+| Component | Present when | Remediation |
+| --- | --- | --- |
+| `agrein-toml` | `agrein.toml` is a file in the repository root | `git -C <root> rm agrein.toml`, or `rm` of the path when it is not tracked |
+| `agrein-store` | `<git-common-dir>/agrein/` is a directory (shared by every linked worktree of the clone) | `rm -rf <git-common-dir>/agrein`, once no agrein coordinator is running |
+
+`gardenia` never deletes either one. `--strict` fails on the warnings, as it does on any warning.
 
 ## `gardenia repo init` & `gardenia repo render`
 
@@ -772,9 +837,10 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     "home": "/home/user",
     "detected_clients": ["codex", "claude", "agy"],
     "clis": {
-      "agrein": {"package": "agrein", "install_target": "agrein", "binary": "agrein", "min_version": "0.7.0", "installed": true, "path": "/home/user/.local/bin/agrein", "version": "0.7.0", "status": "ok", "reason": null},
-      "howhard": {"package": "howhard", "install_target": "howhard", "binary": "howhard", "min_version": "6.0.0", "installed": true, "path": "/home/user/.local/bin/howhard", "version": "6.0.0", "status": "ok", "reason": null}
+      "howhard": {"package": "howhard", "install_target": "howhard", "binary": "howhard", "min_version": "6.0.0", "installed": true, "path": "/home/user/.local/bin/howhard", "version": "6.0.0", "status": "ok", "reason": null},
+      "portula": {"package": "portula", "install_target": "portula", "binary": "portula", "min_version": "0.1.0", "installed": true, "path": "/home/user/.local/bin/portula", "version": "0.1.0", "status": "ok", "reason": null}
     },
+    "leftover_clis": {},
     "broker": {
       "status": "ok",
       "reason": null,
@@ -793,7 +859,6 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
       "config": {"source": "gardenia.toml", "valid": true, "values": {}},
       "agents_md": {"exists": true, "has_managed_block": true, "in_sync": true, "layers_referenced": {"agrein": true, "agroute": true, "howhard": true, "agcoord": true}},
       "claude_md": {"status": "symlink_to_agents", "target": "AGENTS.md"},
-      "agrein_toml": {"exists": false, "valid": null},
       "howhard_toml": {"exists": false, "valid": null},
       "agroute_toml": {"exists": false, "valid": null},
       "agcoord_toml": {"exists": false, "valid": null}
@@ -801,7 +866,6 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     "local_state": {
       "git_dir": "/path/to/repo/.git",
       "git_common_dir": "/path/to/repo/.git",
-      "agrein_store": {"exists": false, "store_json": false, "topology_sqlite": false},
       "howhard_store": {"exists": false, "store_json": false, "payloads_sqlite": false, "has_legacy_loose_json": false},
       "agroute_store": {"exists": false, "prices_pending_checked": true, "pending_price_count": 0, "pending_models": []}
     }
@@ -817,3 +881,11 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
   ]
 }
 ```
+
+`host.leftover_clis` is keyed by package name and is `{}` when no retired CLI is installed. An
+entry carries `package`, `binary`, `path`, `version` (`null` when it does not answer
+`--version`), and `installers`, the subset of `["uv", "pipx"]` that lists the package. For the
+`agrein` CLI left by 0.8.0 it is paired with a `warning` finding in the `host` scope whose
+component is `agrein`. `repo.tracked.agrein_toml` and `repo.local_state.agrein_store` are no
+longer reported: leftover agrein files appear only as `repo`-scope `warning` findings with the
+components `agrein-toml` and `agrein-store`.

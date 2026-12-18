@@ -16,7 +16,8 @@ modules:
 
 | Artifact or Setting | Zone | Location | Managed / Checked By | Shared Across |
 | --- | --- | --- | --- | --- |
-| `agrein`, `howhard`, `agr`, `agc`, `gardenia` binaries | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | `gardenia host setup` / `host check` | All repos on workstation |
+| `howhard`, `agr`, `agc`, `portula`, `gardenia` binaries | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | `gardenia host setup` / `host check` | All repos on workstation |
+| Leftover `agrein` binary (0.8.0 and earlier; `agrein` is plugin-only now) | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | Reported by `gardenia host check`; removed by `gardenia host setup` after the agrein plugin is refreshed | All repos on workstation |
 | `agcoord` host broker & cgroup-v2 bindings | **Per-Host** | `~/.local/state/agcoord`, `~/.local/libexec/agcoord`, or `/usr/libexec/agcoord` | `gardenia host setup --broker ...` / `host check` | All repos & worktrees for OS user |
 | User-scoped Codex plugins & cache | **Per-Host** | `~/.codex/config.toml`, `~/.codex/plugins/cache/<pkg>/<pkg>/*/plugin.json` | `gardenia host setup --clients codex` / `host check` | All Codex sessions |
 | User-scoped Claude Code plugins | **Per-Host** | `~/.claude/plugins/` (`--scope user`) | `gardenia host setup --clients claude` / `host check` | All Claude Code sessions |
@@ -31,18 +32,18 @@ modules:
 | Gardenia repository profile | **Per-Repo Tracked** | `<repo>/gardenia.toml` (or `[tool.gardenia]` in `pyproject.toml`) | `gardenia repo init --save-config` / `repo check` | All contributors via Git |
 | Per-plugin sibling blocks (`<!-- <name>:begin -->`) for active built-ins and declared `tools` | **Per-Repo Tracked** | `<repo>/AGENTS.md` | Stamped by `repo init` / `repos upgrade`; presence and integrity checked by `repo check` | All contributors via Git |
 | Stealth repository profile (`repo init --stealth`) | **Per-Repo Local `.git/`** | `<git-common-dir>/gardenia/gardenia.toml` | `gardenia repo init` / `repo check` | Primary checkout + all linked worktrees of one clone |
-| Optional project `agrein` policy/profiles/coord settings | **Per-Repo Tracked** | `<repo>/agrein.toml` | Validated by `gardenia repo check` | All contributors via Git |
+| Leftover project `agrein` settings (0.8.0 and earlier) | **Per-Repo Tracked** | `<repo>/agrein.toml` | Reported by `gardenia repo check` as a deletable leftover, never deleted | All contributors via Git |
 | Optional project `howhard` policy/inventories | **Per-Repo Tracked** | `<repo>/howhard.toml` | Validated by `gardenia repo check` | All contributors via Git |
 | Optional project `agroute` overrides | **Per-Repo Tracked** | `<repo>/agroute.toml` | Validated by `gardenia repo check` | All contributors via Git |
 | Optional gate command & resource claims | **Per-Repo Tracked** | `<repo>/agcoord.toml` | Owned by `agc`; `gardenia repo check` validates TOML syntax only, and `repos upgrade` [leaves the gate to `agc`](reference.md#how-repos-upgrade-invokes-agc) when it exists | All contributors via Git |
 | Per-plugin repository arguments | **Per-Repo Tracked** | `[params.<plugin>]` in the gardenia repository profile | Validated by `gardenia repo init` / `render` / `check` against each plugin's schema | All contributors via Git |
-| `agrein` worktree-shared topology & baton store | **Per-Repo Local `.git/`** | `<git-common-dir>/agrein/` (`store.json`, `topology.sqlite3`) | Inspected read-only by `gardenia repo check` | Primary checkout + all linked worktrees of one clone |
+| Leftover `agrein` topology & baton store (0.8.0 and earlier) | **Per-Repo Local `.git/`** | `<git-common-dir>/agrein/` | Reported by `gardenia repo check` as a deletable leftover, never deleted | Primary checkout + all linked worktrees of one clone |
 | `howhard` learned store, payloads, & semantic memory | **Per-Repo Local `.git/`** | `<git-common-dir>/howhard/` (`store.json`, `payloads.sqlite3`, `memory.sqlite3`) | Inspected read-only by `gardenia repo check` | Primary checkout + all linked worktrees of one clone |
 | `agroute` route history, usage, & resolved prices | **Per-Repo Local `.git/`** | `<git-common-dir>/agroute/` (`routes.sqlite3`, `prices.json`, `usage.json`) | Inspected read-only by `gardenia repo check` (`agr prices pending --json`) | Primary checkout + all linked worktrees of one clone |
 
 ## Custom and private tools
 
-The built-in stack (`agrein`, `agroute`, `howhard`, `agcoord`) can be extended with your own
+The built-in stack (`agrein`, `agroute`, `howhard`, `agcoord`, `portula`) can be extended with your own
 CLI packages and agent plugins, including private ones. Which tools exist and where they
 install from is **host** configuration. Which tools a repository follows is **repository**
 configuration. Each tool stays standalone: it needs no `gardenia` dependency or callback,
@@ -233,7 +234,8 @@ Under the `agrein` workflow, ticket work happens in temporary linked Git worktre
   `repos.toml` (and refuses explicit `--register` with exit code `2`) so ephemeral
   `/var/tmp` issue worktrees never pollute the host repository registry.
 - `gardenia repo check` resolves both `--git-dir` and `--git-common-dir` so it accurately
-  locates shared `.git/agrein`, `.git/howhard`, and `.git/agroute` stores from any linked worktree.
+  locates the shared `.git/howhard` and `.git/agroute` stores, and any leftover `.git/agrein`
+  directory, from any linked worktree.
 - `gardenia repos upgrade` never mutates any registered repository's primary checkout:
   each repository is evaluated inside a temporary isolated worktree created under
   `--worktree-root` (default `/var/tmp`) and removed in `finally`, with failure logs

@@ -451,7 +451,7 @@ def test_repo_rejects_removed_keys_and_conflicting_routing_plugins(tmp_path: Pat
         config.unlink()
 
 
-def test_repo_check_validates_optional_agrein_toml_and_reports_agrein_store(tmp_path: Path) -> None:
+def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(tmp_path: Path) -> None:
     env, _, _ = make_isolated_env(tmp_path)
     repo = init_git_repo(tmp_path / "repo", env)
     init_proc = run_cli(
@@ -461,80 +461,57 @@ def test_repo_check_validates_optional_agrein_toml_and_reports_agrein_store(tmp_
     )
     assert init_proc.returncode == 0, init_proc.stderr
 
-    # 1. Absent agrein.toml and absent .git/agrein store pass strictly without requiring initialization.
+    # 1. Without agrein.toml and .git/agrein, a strict check is clean: agrein is plugin-only, so
+    #    none of its files is inspected as live configuration or state.
     chk_absent = run_cli(["repo", "check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env)
     assert chk_absent.returncode == 0, chk_absent.stdout + chk_absent.stderr
     absent_data = json.loads(chk_absent.stdout)
     assert absent_data["ok"] is True
     assert absent_data["findings"] == []
-    assert absent_data["repo"]["tracked"]["agrein_toml"] == {
-        "path": str(repo / "agrein.toml"),
-        "exists": False,
-        "valid": None,
-        "error": None,
-    }
-    assert absent_data["repo"]["local_state"]["agrein_store"] == {
-        "path": str(repo / ".git" / "agrein"),
-        "exists": False,
-        "store_json": False,
-        "topology_sqlite": False,
-    }
-    assert not (repo / ".git" / "agrein").exists()
-
+    assert "agrein_toml" not in absent_data["repo"]["tracked"]
+    assert "agrein_store" not in absent_data["repo"]["local_state"]
     human_absent = run_cli(["repo", "check", "--repo", str(repo)], cwd=tmp_path, env=env)
     assert human_absent.returncode == 0
-    assert "agrein store: not initialized" in human_absent.stdout
+    assert "agrein store" not in human_absent.stdout
 
-    # 2. Valid agrein.toml and populated .git/agrein store (also shared across linked worktrees).
-    (repo / "agrein.toml").write_text(
-        "[policy]\nmulti_ticket_epics_require_coordinator = true\n",
-        encoding="utf-8",
-    )
+    # 2. A committed agrein.toml (its TOML is no longer even parsed) and a populated .git/agrein store,
+    #    which linked worktrees share, are leftovers that can be deleted.
+    agrein_toml = repo / "agrein.toml"
+    agrein_toml.write_text("[policy\nbroken = true\n", encoding="utf-8")
     subprocess.run(["git", "add", "AGENTS.md", "CLAUDE.md", "gardenia.toml", "agrein.toml"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "commit", "-m", "Add gardenia and agrein config"], cwd=repo, env=env, check=True, capture_output=True)
-
+    subprocess.run(["git", "commit", "-m", "Add gardenia config and an old agrein.toml"], cwd=repo, env=env, check=True, capture_output=True)
     store_dir = repo / ".git" / "agrein"
     store_dir.mkdir(parents=True)
     (store_dir / "store.json").write_text('{"format": "agrein-store-v1"}\n', encoding="utf-8")
     (store_dir / "topology.sqlite3").write_bytes(b"SQLite format 3\x00")
-
     wt = tmp_path / "repo-wt"
     subprocess.run(["git", "worktree", "add", "-b", "feat-agrein", str(wt), "main"], cwd=repo, env=env, check=True, capture_output=True)
 
     for target in (repo, wt):
-        chk_valid = run_cli(["repo", "check", "--repo", str(target), "--strict", "--json"], cwd=tmp_path, env=env)
-        assert chk_valid.returncode == 0, chk_valid.stdout + chk_valid.stderr
-        valid_data = json.loads(chk_valid.stdout)
-        assert valid_data["ok"] is True
-        assert valid_data["repo"]["tracked"]["agrein_toml"] == {
-            "path": str(target.resolve() / "agrein.toml"),
-            "exists": True,
-            "valid": True,
-            "error": None,
-        }
-        assert valid_data["repo"]["local_state"]["agrein_store"] == {
-            "path": str((repo / ".git" / "agrein").resolve()),
-            "exists": True,
-            "store_json": True,
-            "topology_sqlite": True,
-        }
-        human_present = run_cli(["repo", "check", "--repo", str(target)], cwd=tmp_path, env=env)
-        assert human_present.returncode == 0
-        assert "agrein store: present" in human_present.stdout
+        root = target.resolve()
+        chk = run_cli(["repo", "check", "--repo", str(target), "--json"], cwd=tmp_path, env=env)
+        assert chk.returncode == 0, chk.stdout + chk.stderr
+        data = json.loads(chk.stdout)
+        assert data["ok"] is True
+        findings = [f for f in data["findings"] if f["severity"] != "info"]
+        assert [(f["scope"], f["severity"], f["component"]) for f in findings] == [
+            ("repo", "warning", "agrein-toml"),
+            ("repo", "warning", "agrein-store"),
+        ]
+        toml_finding, store_finding = findings
+        assert f"{root / 'agrein.toml'} is a leftover" in toml_finding["message"]
+        assert f"git -C {root} rm agrein.toml" in toml_finding["remediation"]
+        assert f"{(repo / '.git' / 'agrein').resolve()} is leftover agrein state" in store_finding["message"]
+        assert store_finding["remediation"].startswith(f"rm -rf {(repo / '.git' / 'agrein').resolve()}")
+        assert all("never deletes" in f["message"] for f in findings)
 
-    # 3. Invalid agrein.toml syntax fails repo check with a repo-scoped agrein-toml error.
-    (repo / "agrein.toml").write_text("[policy\nbroken = true\n", encoding="utf-8")
-    chk_bad = run_cli(["repo", "check", "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
-    assert chk_bad.returncode == 1
-    bad_data = json.loads(chk_bad.stdout)
-    assert bad_data["ok"] is False
-    assert bad_data["repo"]["tracked"]["agrein_toml"]["exists"] is True
-    assert bad_data["repo"]["tracked"]["agrein_toml"]["valid"] is False
-    assert bad_data["repo"]["tracked"]["agrein_toml"]["error"]
-    assert any(
-        f["scope"] == "repo"
-        and f["severity"] == "error"
-        and f["component"] == "agrein-toml"
-        and "agrein.toml has invalid TOML" in f["message"]
-        for f in bad_data["findings"]
-    )
+        # --strict treats the warnings as failures, and the human report shows them.
+        strict = run_cli(["repo", "check", "--repo", str(target), "--strict"], cwd=tmp_path, env=env)
+        assert strict.returncode == 1
+        assert "[repo][warning] agrein-toml:" in strict.stdout
+        assert "[repo][warning] agrein-store:" in strict.stdout
+
+    # Nothing was deleted or rewritten, in either checkout.
+    assert agrein_toml.read_text(encoding="utf-8") == "[policy\nbroken = true\n"
+    assert (wt / "agrein.toml").is_file()
+    assert sorted(path.name for path in store_dir.iterdir()) == ["store.json", "topology.sqlite3"]
