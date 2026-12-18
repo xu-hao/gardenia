@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import sys
 import tomllib
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from gardenia import __version__
 from gardenia.models import (
@@ -25,12 +25,14 @@ from gardenia.models import (
     PLUGIN_MANIFEST_FILENAME,
     PLUGIN_SNIPPET_FILENAME,
     RESERVED_ENTRY_NAMES,
+    RETIRED_TOOLS,
     SUPPORTED_CLIENTS,
     CliSpec,
     Finding,
     GardeniaError,
     PlannedAction,
     PluginSpec,
+    RetiredCliSpec,
     compute_ok,
     extract_version,
     is_finite_number,
@@ -44,6 +46,9 @@ from gardenia.snippets import BUILTIN_SNIPPETS
 
 SETUP_COMMAND_TIMEOUT_SECONDS = 300.0
 BROKER_PROBE_TIMEOUT_SECONDS = 30.0
+
+# The installers that put gardenia's CLI tools on a host, in the order they are consulted.
+_INSTALLERS = ("uv", "pipx")
 
 HOST_CONFIG_KEYS = frozenset({"tools", "plugins"})
 HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_version", "linux_only"})
@@ -478,6 +483,58 @@ def _inspect_cli(
     }
 
 
+def _normalized_package(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _installer_lists(installer: str, package: str, env: Mapping[str, str]) -> bool:
+    """Return whether ``uv`` or ``pipx`` reports ``package`` among its installed tools (read-only)."""
+
+    argv = ["uv", "tool", "list"] if installer == "uv" else ["pipx", "list", "--short"]
+    result = run_cmd(argv, timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+    if not result.ok:
+        return False
+    wanted = _normalized_package(package)
+    # Both installers print ``<name> <version>`` per tool; ``uv`` also prints ``- <executable>`` lines.
+    return any(
+        _normalized_package(parts[0]) == wanted
+        for parts in (line.split() for line in result.stdout.splitlines())
+        if parts and not parts[0].startswith("-")
+    )
+
+
+def _version_label(version: str | None) -> str:
+    return f" {version}" if version else ""
+
+
+def _uninstall_command(installer: str, package: str) -> list[str]:
+    return ["uv", "tool", "uninstall", package] if installer == "uv" else ["pipx", "uninstall", package]
+
+
+def _inspect_leftover_clis(config: HostConfig, *, env: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+    """Find retired CLIs that are still installed and which installers manage them (read-only)."""
+
+    leftovers: dict[str, dict[str, Any]] = {}
+    for spec in RETIRED_TOOLS:
+        # A host config that defines a tool of this name manages that CLI itself.
+        if config.tool(spec.name) is not None:
+            continue
+        path = _which(spec.binary, env)
+        if path is None:
+            continue
+        probe = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        leftovers[spec.name] = {
+            "package": spec.name,
+            "binary": spec.binary,
+            "path": path,
+            "version": extract_version(f"{probe.stdout}\n{probe.stderr}") if probe.ok else None,
+            "installers": [name for name in _INSTALLERS if _installer_lists(name, spec.name, env)],
+            # Filled in once the clients are inspected: where an installed plugin may still call the CLI.
+            "plugins": {},
+        }
+    return leftovers
+
+
 _BROKER_VERSION_REFUSAL_RE = re.compile(r"native broker version is unsupported by this client: (\S+)")
 BROKER_PAIR_UPGRADE_COMMAND = "gardenia host setup --upgrade --broker enforced"
 
@@ -744,12 +801,10 @@ def _read_json_version(manifest_path: Path) -> str | None:
     return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
 
 
-def _inspect_codex_plugins(
-    home: Path,
-    findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Read Codex plugin configuration and cached manifests without running interactive TUI."""
+def _read_codex_config(
+    home: Path, findings: list[Finding]
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    """Read the ``marketplaces`` and ``plugins`` tables of Codex's ``config.toml``, with the error if it fails."""
 
     config_path = home / ".codex" / "config.toml"
     marketplaces: dict[str, Any] = {}
@@ -775,54 +830,82 @@ def _inspect_codex_plugins(
                 marketplaces = parsed["marketplaces"]
             if isinstance(parsed.get("plugins"), dict):
                 plugins_cfg = parsed["plugins"]
+    return marketplaces, plugins_cfg, config_error
 
-    results: dict[str, dict[str, Any]] = {}
-    for pkg in [spec.name for spec in specs]:
-        plugin_id = f"{pkg}@{pkg}"
-        entry = plugins_cfg.get(plugin_id)
-        configured = isinstance(entry, dict)
-        enabled = bool(entry.get("enabled", True)) if configured else False
-        marketplace_present = pkg in marketplaces
 
-        cached_versions: list[tuple[tuple[int, int, int, int, str], str, Path]] = []
-        cache_dir = home / ".codex" / "plugins" / "cache" / pkg / pkg
-        if cache_dir.is_dir():
-            for child in sorted(cache_dir.iterdir()):
-                if not child.is_dir():
-                    continue
-                manifest = child / "plugin.json"
-                if not manifest.is_file():
-                    continue
-                ver = _read_json_version(manifest)
-                parsed_ver = parse_version(ver)
-                if ver and parsed_ver is not None:
-                    cached_versions.append((parsed_ver, ver, manifest))
+def _codex_cached_version(home: Path, marketplace: str, pkg: str) -> tuple[str, Path] | None:
+    """Return the highest readable version Codex cached for plugin ``pkg`` of ``marketplace``, with its manifest.
 
-        version: str | None = None
-        version_source: str | None = None
-        install_path: str | None = None
-        if cached_versions:
-            cached_versions.sort(key=lambda item: item[0], reverse=True)
-            version = cached_versions[0][1]
-            version_source = str(cached_versions[0][2])
-            install_path = str(cached_versions[0][2].parent)
-        else:
-            tmp_manifest = home / ".codex" / ".tmp" / "marketplaces" / pkg / "plugin.json"
-            if tmp_manifest.is_file():
-                ver = _read_json_version(tmp_manifest)
-                if ver:
-                    version = ver
-                    version_source = str(tmp_manifest)
+    Codex caches ``plugins/cache/<marketplace>/<plugin>/<version>/plugin.json``; a version that does not parse is
+    ignored, and a marketplace name that is not one path component names no cache directory.
+    """
 
-        results[pkg] = {
-            "installed": configured,
-            "enabled": enabled,
-            "version": version,
-            "scope": "user" if configured else None,
-            "marketplace_present": marketplace_present,
-            "version_source": version_source,
-            "install_path": install_path,
-        }
+    if marketplace in ("", ".", "..") or "/" in marketplace or "\\" in marketplace:
+        return None
+    cache_dir = home / ".codex" / "plugins" / "cache" / marketplace / pkg
+    cached_versions: list[tuple[tuple[int, int, int, int, str], str, Path]] = []
+    if cache_dir.is_dir():
+        for child in sorted(cache_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            manifest = child / "plugin.json"
+            if not manifest.is_file():
+                continue
+            ver = _read_json_version(manifest)
+            parsed_ver = parse_version(ver)
+            if ver and parsed_ver is not None:
+                cached_versions.append((parsed_ver, ver, manifest))
+    if not cached_versions:
+        return None
+    _, version, manifest = max(cached_versions, key=lambda item: item[0])
+    return version, manifest
+
+
+def _codex_plugin_state(
+    home: Path, pkg: str, marketplaces: Mapping[str, Any], plugins_cfg: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Describe plugin ``<pkg>@<pkg>`` from Codex's configuration, its cached manifests, and the marketplace clone."""
+
+    entry = plugins_cfg.get(f"{pkg}@{pkg}")
+    configured = isinstance(entry, dict)
+    enabled = bool(entry.get("enabled", True)) if configured else False
+
+    version: str | None = None
+    version_source: str | None = None
+    install_path: str | None = None
+    cached = _codex_cached_version(home, pkg, pkg)
+    if cached is not None:
+        version, manifest = cached
+        version_source = str(manifest)
+        install_path = str(manifest.parent)
+    else:
+        tmp_manifest = home / ".codex" / ".tmp" / "marketplaces" / pkg / "plugin.json"
+        if tmp_manifest.is_file():
+            ver = _read_json_version(tmp_manifest)
+            if ver:
+                version = ver
+                version_source = str(tmp_manifest)
+
+    return {
+        "installed": configured,
+        "enabled": enabled,
+        "version": version,
+        "scope": "user" if configured else None,
+        "marketplace_present": pkg in marketplaces,
+        "version_source": version_source,
+        "install_path": install_path,
+    }
+
+
+def _inspect_codex_plugins(
+    home: Path,
+    findings: list[Finding],
+    specs: tuple[PluginSpec, ...],
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Read Codex plugin configuration and cached manifests without running interactive TUI."""
+
+    marketplaces, plugins_cfg, config_error = _read_codex_config(home, findings)
+    results = {spec.name: _codex_plugin_state(home, spec.name, marketplaces, plugins_cfg) for spec in specs}
     return results, config_error
 
 
@@ -830,12 +913,22 @@ def _optional_path(value: Any) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _inspect_agy_plugins(
+def _optional_text(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+# ``plugin list --json`` of one client, keyed by client name and binary path: a client's own answer (``None`` and
+# an error when it failed) is reused instead of running the client again to read the same list.
+_PluginListings = dict[tuple[str, str], tuple[list[Any] | None, str | None]]
+
+
+def _agy_plugin_list(
     binary_path: str,
     env: Mapping[str, str],
     findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-) -> tuple[dict[str, dict[str, Any]], str | None]:
+) -> tuple[list[Any] | None, str | None]:
+    """Return the entries of ``agy plugin list --json``, or ``(None, error)`` after recording a finding."""
+
     result = run_cmd([binary_path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
     if not result.ok:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
@@ -848,7 +941,7 @@ def _inspect_agy_plugins(
                 remediation="agy plugin list --json",
             )
         )
-        return {}, detail
+        return None, detail
 
     try:
         payload = json.loads(result.stdout)
@@ -862,7 +955,7 @@ def _inspect_agy_plugins(
                 remediation="agy plugin list --json",
             )
         )
-        return {}, str(exc)
+        return None, str(exc)
 
     entries = payload.get("plugins") if isinstance(payload, dict) else payload
     if not isinstance(entries, list):
@@ -876,7 +969,20 @@ def _inspect_agy_plugins(
                 remediation="agy plugin list --json",
             )
         )
-        return {}, msg
+        return None, msg
+    return entries, None
+
+
+def _inspect_agy_plugins(
+    binary_path: str,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    specs: tuple[PluginSpec, ...],
+    listings: _PluginListings | None = None,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    entries, error = _plugin_listing("agy", binary_path, env, findings, listings)
+    if entries is None:
+        return {}, error
 
     by_name: dict[str, dict[str, Any]] = {}
     for item in entries:
@@ -905,12 +1011,13 @@ def _inspect_agy_plugins(
     return results, None
 
 
-def _inspect_claude_plugins(
+def _claude_plugin_list(
     binary_path: str,
     env: Mapping[str, str],
     findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-) -> tuple[dict[str, dict[str, Any]], str | None]:
+) -> tuple[list[Any] | None, str | None]:
+    """Return the entries of ``claude plugin list --json``, or ``(None, error)`` after recording a finding."""
+
     result = run_cmd([binary_path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
     if not result.ok:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
@@ -923,7 +1030,7 @@ def _inspect_claude_plugins(
                 remediation="claude plugin list --json",
             )
         )
-        return {}, detail
+        return None, detail
 
     try:
         payload = json.loads(result.stdout)
@@ -937,7 +1044,7 @@ def _inspect_claude_plugins(
                 remediation="claude plugin list --json",
             )
         )
-        return {}, str(exc)
+        return None, str(exc)
 
     entries = payload.get("plugins") if isinstance(payload, dict) else payload
     if not isinstance(entries, list):
@@ -951,17 +1058,56 @@ def _inspect_claude_plugins(
                 remediation="claude plugin list --json",
             )
         )
-        return {}, msg
+        return None, msg
+    return entries, None
+
+
+def _plugin_listing(
+    client: str,
+    binary_path: str,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    listings: _PluginListings | None,
+) -> tuple[list[Any] | None, str | None]:
+    """Run a client's ``plugin list --json`` once per binary when ``listings`` is given, as ``(entries, error)``."""
+
+    key = (client, binary_path)
+    if listings is not None and key in listings:
+        return listings[key]
+    read = _agy_plugin_list if client == "agy" else _claude_plugin_list
+    result = read(binary_path, env, findings)
+    if listings is not None:
+        listings[key] = result
+    return result
+
+
+def _claude_plugin_candidates(entries: list[Any], pkg: str) -> list[dict[str, Any]]:
+    """Every listed entry of plugin ``pkg``, from any marketplace and in any scope."""
+
+    exact_id = f"{pkg}@{pkg}"
+    return [
+        item
+        for item in entries
+        if isinstance(item, dict)
+        and (item.get("id") == exact_id or str(item.get("id", "")).startswith(f"{pkg}@"))
+    ]
+
+
+def _inspect_claude_plugins(
+    binary_path: str,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    specs: tuple[PluginSpec, ...],
+    listings: _PluginListings | None = None,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    entries, error = _plugin_listing("claude", binary_path, env, findings, listings)
+    if entries is None:
+        return {}, error
 
     results: dict[str, dict[str, Any]] = {}
     for pkg in [spec.name for spec in specs]:
         exact_id = f"{pkg}@{pkg}"
-        candidates = [
-            item
-            for item in entries
-            if isinstance(item, dict)
-            and (item.get("id") == exact_id or str(item.get("id", "")).startswith(f"{pkg}@"))
-        ]
+        candidates = _claude_plugin_candidates(entries, pkg)
         # Prefer exact id + user scope when multiple entries exist.
         candidates.sort(
             key=lambda item: (
@@ -1107,6 +1253,470 @@ def _evaluate_client_plugins(
                         remediation=_plugin_upgrade_remediation(client, spec),
                     )
                 )
+
+
+def _inspect_client_plugins(
+    client: str,
+    path: str,
+    *,
+    home: Path,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    specs: tuple[PluginSpec, ...],
+    listings: _PluginListings | None = None,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Read ``specs`` from one client's plugins (read-only), returning ``(plugins, error)``."""
+
+    if client == "codex":
+        return _inspect_codex_plugins(home, findings, specs)
+    if client == "agy":
+        return _inspect_agy_plugins(path, env, findings, specs, listings)
+    return _inspect_claude_plugins(path, env, findings, specs, listings)
+
+
+def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux: bool, with_agcoord: bool) -> bool:
+    """Whether ``plugin`` is skipped because its hooks run a CLI that is skipped as platform-unsupported."""
+
+    if not plugin.requires_cli or plugin.cli is None:
+        return False
+    cli = config.tool(plugin.cli)
+    return cli is not None and not _tool_applies(cli, is_linux=is_linux, with_agcoord=with_agcoord)
+
+
+def _plugin_copy(
+    identifier: str, scope: str | None, version: Any, enabled: Any, project_path: str | None
+) -> dict[str, Any]:
+    return {
+        "id": identifier,
+        "scope": scope,
+        "version": _optional_text(version),
+        "enabled": bool(enabled),
+        "project_path": project_path,
+    }
+
+
+def _copy_status(retired: RetiredCliSpec, version: str | None) -> str:
+    """``plugin-only`` from the first version that no longer calls the retired CLI, else ``legacy`` (incl. unreadable)."""
+
+    if retired.plugin_only_from is not None and version_lt(version, retired.plugin_only_from) is False:
+        return "plugin-only"
+    return "legacy"
+
+
+def _codex_plugin_copies(home: Path, spec: PluginSpec) -> tuple[list[dict[str, Any]], str | None]:
+    """Read every ``<plugin>@<marketplace>`` entry of the ``plugins`` table in Codex's ``config.toml``.
+
+    Setup installs and refreshes only ``<plugin>@<plugin>``, so an entry from another marketplace is a copy it
+    never refreshes. The version of an entry from another marketplace is the one cached in that marketplace's
+    own directory, and is unknown (so counts as legacy) when there is none.
+    """
+
+    pkg = spec.name
+    marketplaces, plugins_cfg, error = _read_codex_config(home, [])
+    copies = []
+    for plugin_id, entry in plugins_cfg.items():
+        if not plugin_id.startswith(f"{pkg}@") or not isinstance(entry, dict):
+            continue
+        marketplace = plugin_id[len(pkg) + 1 :]
+        if marketplace == pkg:
+            version = _codex_plugin_state(home, pkg, marketplaces, plugins_cfg)["version"]
+        else:
+            cached = _codex_cached_version(home, marketplace, pkg)
+            version = cached[0] if cached else None
+        copies.append(_plugin_copy(plugin_id, "user", version, entry.get("enabled", True), None))
+    return copies, error
+
+
+def _plugin_copies(
+    client: str,
+    path: str | None,
+    *,
+    home: Path,
+    env: Mapping[str, str],
+    spec: PluginSpec,
+    listings: _PluginListings | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Read every installed copy of plugin ``spec`` on one client, in every scope it reports, as ``(copies, error)``.
+
+    Unlike the stack-wide inspection, which keeps one entry per plugin, this lists them all: a project-scoped
+    copy still registers its hooks for sessions in that project when a user-scoped copy is newer, and Codex
+    lists the copies installed from every marketplace, not only ``<plugin>@<plugin>``.
+    """
+
+    pkg = spec.name
+    if client == "codex":
+        # Codex keeps its plugin state on disk, so reading it needs no binary.
+        return _codex_plugin_copies(home, spec)
+    if path is None:
+        return [], "not-on-path"
+    if client == "agy":
+        listed, error = _plugin_listing("agy", path, env, [], listings)
+        if listed is None:
+            return [], error
+        return [
+            _plugin_copy(pkg, "user", item.get("version"), item.get("enabled", True), None)
+            for item in listed
+            if isinstance(item, dict) and item.get("name") == pkg
+        ], None
+    listed, error = _plugin_listing("claude", path, env, [], listings)
+    if listed is None:
+        return [], error
+    return [
+        _plugin_copy(
+            str(item.get("id")),
+            # A copy that reports no scope is not known to be a user-scoped one: setup would not refresh it.
+            _optional_text(item.get("scope")),
+            item.get("version"),
+            item.get("enabled", True),
+            _optional_path(item.get("projectPath")),
+        )
+        for item in _claude_plugin_candidates(listed, pkg)
+    ], None
+
+
+def _retired_plugin_clients(
+    retired: RetiredCliSpec,
+    *,
+    config: HostConfig,
+    home: Path,
+    env: Mapping[str, str],
+    listings: _PluginListings | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Report, per client, every installed copy of the retired CLI's plugin and whether it may still call the CLI.
+
+    The CLI can go only once no copy does, so this reads every client found on ``PATH`` (not only the check's
+    ``--clients``), every scope a client reports, and the clients whose host config entry does not manage the
+    plugin. Codex keeps its state on disk, so it is read even when its binary is not on ``PATH``; a Claude Code
+    or Antigravity that is not on ``PATH`` cannot be listed and is not reported. A copy is ``plugin-only``
+    from the first version that no longer calls the CLI, and ``legacy`` when it is older or its version cannot
+    be read. A client is ``absent`` (no copy), ``plugin-only`` (every copy is), ``legacy`` (any copy is), or
+    ``unknown`` (its plugins could not be read).
+    """
+
+    spec = config.plugin(retired.plugin) if retired.plugin else None
+    if spec is None:
+        return {}
+    report: dict[str, dict[str, Any]] = {}
+    for client in SUPPORTED_CLIENTS:
+        path = _which(client, env)
+        if path is None and client != "codex":
+            continue
+        copies, error = _plugin_copies(client, path, home=home, env=env, spec=spec, listings=listings)
+        entries = [{**copy, "status": _copy_status(retired, copy["version"])} for copy in copies]
+        if error is not None:
+            status = "unknown"
+        elif not entries:
+            status = "absent"
+        elif any(entry["status"] == "legacy" for entry in entries):
+            status = "legacy"
+        else:
+            status = "plugin-only"
+        if path is None and status == "absent":
+            continue
+        report[client] = {
+            "status": status,
+            # Whether ``host setup`` manages this plugin on the client at all (the host config can limit it).
+            "managed": client in spec.clients,
+            "on_path": path is not None,
+            "entries": entries,
+        }
+        if error is not None:
+            report[client]["error"] = error
+    return report
+
+
+def _setup_refreshes(client: str, entry: Mapping[str, Any], plugin: str) -> bool:
+    """Whether refreshing ``plugin`` on ``client`` replaces this installed copy.
+
+    Setup refreshes ``<plugin>@<plugin>`` and nothing else. On Claude Code that is its user-scoped copy
+    (``claude plugin update <plugin>@<plugin> --scope user``), so a copy in any other scope, or in none, stays as
+    it is; on Codex it is the entry from the ``<plugin>`` marketplace. A copy installed from another marketplace
+    is never refreshed. Antigravity keeps one copy of each plugin, which setup reinstalls.
+    """
+
+    if client == "agy":
+        return True
+    return entry["id"] == f"{plugin}@{plugin}" and (client == "codex" or entry["scope"] == "user")
+
+
+def _setup_refresh_needed(client: str, record: Mapping[str, Any], plugin: str) -> bool:
+    """Whether a refresh would replace a copy that may still run the retired CLI on this client."""
+
+    return record["status"] == "unknown" or any(
+        entry["status"] == "legacy" and _setup_refreshes(client, entry, plugin) for entry in record["entries"]
+    )
+
+
+@dataclass(frozen=True)
+class _Blocker:
+    """An installed copy of a retired CLI's plugin that may still run the CLI once the current run is over.
+
+    ``kind`` says what must happen to it: ``refresh`` (a ``host setup --clients`` run that includes the client),
+    ``config`` (the host config does not manage the plugin on that client), ``not-on-path`` (the client binary
+    that setup would refresh it with is missing), ``scope`` (a copy setup never refreshes, in whatever scope or
+    from whatever marketplace, so the user must), or ``unreadable`` (the client's plugins could not be read, so
+    ``entry`` is ``None``).
+    """
+
+    client: str
+    kind: str
+    entry: Mapping[str, Any] | None = None
+
+
+def _retired_plugin_blockers(
+    plugin: str,
+    plugins: Mapping[str, Mapping[str, Any]],
+    *,
+    target_clients: Sequence[str] | None,
+) -> list[_Blocker]:
+    """List the installed copies that may still run the retired CLI after a run that refreshes ``target_clients``.
+
+    A copy is not a blocker when it is plugin-only, or when the run refreshes it: its client is a target, the host
+    config manages the plugin there, and setup replaces that copy. A copy that setup never replaces is a blocker
+    whatever the client's ``PATH`` and the host config say, because only the user can deal with it.
+    ``target_clients=None`` means no run is planned, so every copy a ``--clients`` run could refresh is reported
+    as one to refresh.
+    """
+
+    blockers = []
+    for client, record in plugins.items():
+        if record["status"] == "unknown":
+            blockers.append(_Blocker(client, "unreadable"))
+            continue
+        for entry in record["entries"]:
+            if entry["status"] != "legacy":
+                continue
+            if not _setup_refreshes(client, entry, plugin):
+                kind = "scope"
+            elif not record["on_path"]:
+                kind = "not-on-path"
+            elif not record["managed"]:
+                kind = "config"
+            elif target_clients is not None and client in target_clients:
+                continue
+            else:
+                kind = "refresh"
+            blockers.append(_Blocker(client, kind, entry))
+    return blockers
+
+
+def _and_join(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _copies_label(plugin: str, entries: Sequence[Mapping[str, Any]]) -> str:
+    """Describe installed copies by version, naming the scope, the project, or the id when it is not the plain one."""
+
+    plain_ids = (plugin, f"{plugin}@{plugin}")
+    if len(entries) == 1 and entries[0]["scope"] == "user" and entries[0]["id"] in plain_ids:
+        return entries[0]["version"] or "unknown version"
+    parts = []
+    for entry in entries:
+        part = f"{entry['scope'] or 'unscoped'} {entry['version'] or 'unknown version'}"
+        if entry["id"] not in plain_ids:
+            part += f" as {entry['id']}"
+        if entry["project_path"]:
+            part += f" in {entry['project_path']}"
+        parts.append(part)
+    return ", ".join(parts)
+
+
+def leftover_plugin_labels(plugin: str, plugins: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Name each client whose installed copy of a leftover CLI's plugin still runs the CLI, or may."""
+
+    labels = []
+    for client, record in plugins.items():
+        if record["status"] == "unknown":
+            labels.append(f"{client} (unreadable)")
+        elif record["status"] == "legacy":
+            legacy = [entry for entry in record["entries"] if entry["status"] == "legacy"]
+            labels.append(f"{client} ({_copies_label(plugin, legacy)})")
+    return labels
+
+
+def _blocker_clause(plugin: str, blockers: Sequence[_Blocker]) -> str:
+    """Say which clients' installed copy of ``plugin`` still runs the retired CLI (lower case, no final period)."""
+
+    running: dict[str, list[Mapping[str, Any]]] = {}
+    unreadable = []
+    for blocker in blockers:
+        if blocker.entry is None:
+            unreadable.append(blocker.client)
+        else:
+            running.setdefault(blocker.client, []).append(blocker.entry)
+    clauses = []
+    if running:
+        copies = ", ".join(f"{client} ({_copies_label(plugin, entries)})" for client, entries in running.items())
+        clauses.append(f"the installed {plugin} plugin on {copies} still runs it")
+    if unreadable:
+        clauses.append(f"the {plugin} plugin on {', '.join(unreadable)} could not be read, so it may still run it")
+    return "; ".join(clauses)
+
+
+def _unrefreshed_copy_step(client: str, entry: Mapping[str, Any]) -> str:
+    """The step that updates or removes an installed copy of a plugin on a client, which setup does not refresh."""
+
+    scope, identifier = entry["scope"], entry["id"]
+    if client == "codex":
+        # Codex has no per-plugin update: adding the plugin again after upgrading its marketplace refreshes it.
+        marketplace = identifier.partition("@")[2]
+        return (
+            f"run 'codex plugin marketplace upgrade {marketplace}' and 'codex plugin add {identifier}' "
+            f"(or 'codex plugin remove {identifier}')"
+        )
+    if scope is None:
+        return (
+            f"update or remove the copy of {identifier} that 'claude plugin list --json' reports without a scope "
+            "yourself"
+        )
+    if scope == "managed":
+        # An administrator installs a managed copy: it can be updated here but only they can remove it.
+        return f"run 'claude plugin update {identifier} --scope managed', or ask whoever manages it to remove it"
+    if scope not in ("user", "project", "local"):
+        return f"update or remove the {scope}-scoped copy of {identifier} yourself"
+    step = (
+        f"run 'claude plugin update {identifier} --scope {scope}' "
+        f"(or 'claude plugin uninstall {identifier} --scope {scope}')"
+    )
+    if scope != "user":
+        # Claude Code acts on the project it runs in, so the command belongs in the project that owns the copy.
+        step += f" in {entry['project_path'] or 'the project that uses it'}"
+    return step
+
+
+def _blocker_steps(
+    plugin: str,
+    blockers: Sequence[_Blocker],
+    plugins: Mapping[str, Mapping[str, Any]],
+    *,
+    config_path: Path,
+) -> tuple[list[str], list[str]]:
+    """Return the manual steps that come first, and the clients the ``host setup --upgrade --clients`` run after them names."""
+
+    def clients_of(kind: str) -> list[str]:
+        return list(dict.fromkeys(blocker.client for blocker in blockers if blocker.kind == kind))
+
+    steps = []
+    unreadable = clients_of("unreadable")
+    readable_by_check = [client for client in unreadable if plugins[client]["on_path"]]
+    if readable_by_check:
+        steps.append(
+            f"run 'gardenia host check --clients {','.join(readable_by_check)}' to see why the {plugin} plugin "
+            "there could not be read"
+        )
+    unreadable_on_disk = [client for client in unreadable if not plugins[client]["on_path"]]
+    if unreadable_on_disk:
+        steps.append(f"check why the {plugin} plugin state of {_and_join(unreadable_on_disk)} could not be read from disk")
+    unmanaged = clients_of("config")
+    if unmanaged:
+        # Setup never touches a plugin the host config does not manage.
+        pronoun = "it" if len(unmanaged) == 1 else "them"
+        steps.append(
+            f"update or uninstall the {plugin} plugin on {_and_join(unmanaged)} yourself, or add {pronoun} to the "
+            f"'clients' of its [[plugins]] entry in {config_path}"
+        )
+    missing = clients_of("not-on-path")
+    if missing:
+        steps.append(
+            f"put {_and_join(missing)} on PATH so that setup can refresh the {plugin} plugin there, or update or "
+            "uninstall that plugin yourself"
+        )
+    steps.extend(
+        _unrefreshed_copy_step(blocker.client, blocker.entry)
+        for blocker in blockers
+        if blocker.kind == "scope" and blocker.entry
+    )
+    # Whatever setup can refresh, once the steps above are done, is named so that the same run does it.
+    refresh = {*clients_of("refresh"), *clients_of("config"), *(c for c in readable_by_check if plugins[c]["managed"])}
+    return steps, [client for client in plugins if client in refresh]
+
+
+def _leftover_cli_finding(retired: RetiredCliSpec, entry: Mapping[str, Any], *, config_path: Path) -> Finding:
+    """Report a retired CLI that is still installed, with what ``host setup`` does about it."""
+
+    path = entry["path"]
+    plugin = retired.plugin
+    blockers = _retired_plugin_blockers(plugin, entry["plugins"], target_clients=None) if plugin else []
+    message = f"Leftover host CLI '{retired.binary}'{_version_label(entry['version'])} found at {path}: {retired.reason}"
+    if blockers:
+        clause = _blocker_clause(plugin, blockers)
+        message += f" {clause[0].upper()}{clause[1:]}."
+    if entry["installers"]:
+        commands = " && ".join(shlex.join(_uninstall_command(name, retired.name)) for name in entry["installers"])
+        removal = f"runs: {commands}"
+    else:
+        removal = f"remove {path} with the tool that installed it (neither uv nor pipx lists it)"
+    steps, refresh = _blocker_steps(plugin, blockers, entry["plugins"], config_path=config_path) if blockers else ([], [])
+    command = f"gardenia host setup --upgrade --clients {','.join(refresh)}" if refresh else "gardenia host setup"
+    if steps:
+        remediation = (
+            f"{'; '.join(steps)}; then run: {command}  # setup keeps the CLI while an installed {plugin} plugin "
+            f"still runs it, then {removal}"
+        )
+    elif blockers:
+        remediation = f"{command}  # refreshes the {plugin} plugin there, then {removal}"
+    elif entry["installers"]:
+        remediation = f"gardenia host setup  # {removal}"
+    else:
+        remediation = removal
+    return Finding(scope="host", severity="warning", component=retired.name, message=message, remediation=remediation)
+
+
+def _retired_cli_removal_actions(
+    retired: RetiredCliSpec,
+    leftover: Mapping[str, Any],
+    *,
+    target_clients: Sequence[str],
+    config_path: Path,
+) -> list[PlannedAction]:
+    """Plan the removal of a leftover retired CLI, or say why it stays.
+
+    The CLI goes only when no installed copy of its plugin may still run it: every copy is plugin-only, or is
+    refreshed earlier in this run (the plugin loop refreshes the copy that setup replaces on each target client
+    that the host config manages). Any other copy, including one in a scope setup never refreshes or one that
+    could not be read, keeps calling the CLI, so the CLI stays until a later run has dealt with it.
+    """
+
+    label = f"{retired.name} CLI{_version_label(leftover['version'])}"
+    plugin = retired.plugin
+    blockers = _retired_plugin_blockers(plugin, leftover["plugins"], target_clients=target_clients) if plugin else []
+    if blockers:
+        steps, refresh = _blocker_steps(plugin, blockers, leftover["plugins"], config_path=config_path)
+        command = f"gardenia host setup --upgrade --clients {','.join(refresh)}" if refresh else "gardenia host setup"
+        parts = [f"Keeping {label} at {leftover['path']}: {_blocker_clause(plugin, blockers)}."]
+        if steps:
+            parts.append(f"To remove it, {'; '.join(steps)}; then run '{command}'.")
+        else:
+            parts.append(f"This run does not refresh it there; run '{command}'.")
+        if leftover["installers"]:
+            parts.append(f"Setup removes the CLI once no installed {plugin} plugin runs it.")
+        else:
+            parts.append(
+                "Neither uv nor pipx lists it, so remove it with the tool that installed it once no installed "
+                f"{plugin} plugin runs it."
+            )
+        return [PlannedAction(kind="skip", component=retired.name, description=" ".join(parts), status="skipped")]
+    if not leftover["installers"]:
+        return [
+            PlannedAction(
+                kind="skip",
+                component=retired.name,
+                description=(
+                    f"Leaving {label} at {leftover['path']} in place: neither uv nor pipx lists it, so "
+                    f"remove it with the tool that installed it. {retired.reason}"
+                ),
+                status="skipped",
+            )
+        ]
+    return [
+        PlannedAction(
+            kind="command",
+            component=retired.name,
+            description=f"Uninstall leftover {label} via {installer_name}. {retired.reason}",
+            command=_uninstall_command(installer_name, retired.name),
+        )
+        for installer_name in leftover["installers"]
+    ]
 
 
 def _inspect_agroute_config(
@@ -1261,6 +1871,8 @@ def check_host(
             findings=findings,
         )
 
+    leftover_clis = _inspect_leftover_clis(config, env=effective_env)
+
     cli_versions = {pkg: info.get("version") for pkg, info in clis.items()}
     broker = _inspect_agcoord_broker(
         clis["agcoord"],
@@ -1274,6 +1886,8 @@ def check_host(
     target_clients = list(clients) if clients is not None else list(detected_clients)
 
     clients_report: dict[str, dict[str, Any]] = {}
+    # The leftover-CLI assessment below reads these same lists again, so each client answers once.
+    listings: _PluginListings = {}
     if not target_clients:
         findings.append(
             Finding(
@@ -1306,15 +1920,23 @@ def check_host(
             continue
 
         specs = config.plugins_for(client)
-        if client == "codex":
-            plugins, err = _inspect_codex_plugins(home, findings, specs)
-        elif client == "agy":
-            plugins, err = _inspect_agy_plugins(path, effective_env, findings, specs)
-        else:
-            plugins, err = _inspect_claude_plugins(path, effective_env, findings, specs)
+        plugins, err = _inspect_client_plugins(
+            client, path, home=home, env=effective_env, findings=findings, specs=specs, listings=listings
+        )
+        # A plugin whose hooks run a CLI that is platform-unsupported here is not expected, so it is neither
+        # required nor compared with the CLI.
+        unsupported = {
+            spec.name
+            for spec in specs
+            if _plugin_unsupported_here(spec, config, is_linux=is_linux, with_agcoord=with_agcoord)
+        }
+        for pkg in unsupported & plugins.keys():
+            plugins[pkg] = {**plugins[pkg], "status": "skipped", "reason": "platform-unsupported"}
 
         if err is None:
-            _evaluate_client_plugins(client, plugins, cli_versions, findings, specs)
+            _evaluate_client_plugins(
+                client, plugins, cli_versions, findings, tuple(spec for spec in specs if spec.name not in unsupported)
+            )
 
         clients_report[client] = {
             "installed": True,
@@ -1322,6 +1944,15 @@ def check_host(
             "plugins": plugins,
             "error": err,
         }
+
+    for retired in RETIRED_TOOLS:
+        entry = leftover_clis.get(retired.name)
+        if entry is None:
+            continue
+        entry["plugins"] = _retired_plugin_clients(
+            retired, config=config, home=home, env=effective_env, listings=listings
+        )
+        findings.append(_leftover_cli_finding(retired, entry, config_path=config.path))
 
     agroute_config = _inspect_agroute_config(effective_env, findings)
     ok = compute_ok(findings, strict=strict)
@@ -1331,6 +1962,7 @@ def check_host(
         "home": str(home),
         "detected_clients": detected_clients,
         "clis": clis,
+        "leftover_clis": leftover_clis,
         "broker": broker,
         "clients": clients_report,
         "agroute_config": agroute_config,
@@ -1751,10 +2383,30 @@ def setup_host(
 
     # 3. Native client plugins across target clients.
     cli_versions = {pkg: info.get("version") for pkg, info in state["clis"].items()}
+    # A leftover CLI is removed below, so the plugin whose installed copy may still call it is refreshed first.
+    leftover_clis = state["leftover_clis"]
+    retiring_plugins = {
+        retired.plugin: leftover_clis[retired.name]["plugins"]
+        for retired in RETIRED_TOOLS
+        if retired.plugin and retired.name in leftover_clis
+    }
     for client in target_clients:
         client_plugins = state["clients"].get(client, {}).get("plugins", {})
         for plugin in config.plugins_for(client):
             pkg = plugin.name
+            if _plugin_unsupported_here(plugin, config, is_linux=is_linux, with_agcoord=with_agcoord):
+                actions.append(
+                    PlannedAction(
+                        kind="skip",
+                        component=f"{client}:{pkg}",
+                        description=(
+                            f"Skipping {client} plugin '{pkg}' (platform-unsupported): its hooks run the "
+                            f"{plugin.cli} CLI, which is skipped on this host."
+                        ),
+                        status="skipped",
+                    )
+                )
+                continue
             pinfo = client_plugins.get(pkg, {})
             installed = bool(pinfo.get("installed"))
             enabled = bool(pinfo.get("enabled"))
@@ -1762,7 +2414,10 @@ def setup_host(
             cli_ver = cli_versions.get(plugin.cli) if plugin.cli is not None else None
             drifted = bool(cli_ver and plugin_ver and cli_ver != plugin_ver)
             # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
-            needs_refresh = upgrade or drifted or plugin.cli in changed_clis
+            # An installed copy that may still call a CLI removed below is refreshed first; a plugin-only one is not.
+            record = retiring_plugins.get(pkg, {}).get(client)
+            still_calls_cli = record is not None and _setup_refresh_needed(client, record, pkg)
+            needs_refresh = upgrade or drifted or plugin.cli in changed_clis or still_calls_cli
 
             if client == "agy":
                 url = _agy_source(plugin)
@@ -1868,14 +2523,30 @@ def setup_host(
                             command=["claude", "plugin", "update", plugin_id, "--scope", "user"],
                         )
                     )
-                # Updating a disabled plugin leaves it disabled, so enable it after any refresh.
-                if installed and not enabled:
+                # Updating a disabled plugin leaves it disabled, so enable it after any refresh. Setup touches only
+                # the user scope, so a copy that exists only in another scope, or in none that Claude Code reports,
+                # is left as it is.
+                if installed and not enabled and pinfo.get("scope") == "user":
                     actions.append(
                         PlannedAction(
                             kind="command",
                             component=f"claude:{pkg}",
                             description=f"Enable Claude Code plugin '{plugin_id}'.",
                             command=["claude", "plugin", "enable", plugin_id],
+                        )
+                    )
+                elif installed and not enabled:
+                    scope = pinfo.get("scope")
+                    where = f"{scope} scope" if scope else "a scope that Claude Code does not report"
+                    actions.append(
+                        PlannedAction(
+                            kind="skip",
+                            component=f"claude:{pkg}",
+                            description=(
+                                f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is disabled in "
+                                f"{where}; setup touches only the user scope, so it stays disabled."
+                            ),
+                            status="skipped",
                         )
                     )
                 elif installed and not needs_refresh:
@@ -1962,6 +2633,16 @@ def setup_host(
                 path=str(reserve_config_path),
             )
         )
+
+    # 5. Remove retired CLIs last, once every installed plugin that called them has been refreshed or is plugin-only.
+    for retired in RETIRED_TOOLS:
+        leftover = leftover_clis.get(retired.name)
+        if leftover is not None:
+            actions.extend(
+                _retired_cli_removal_actions(
+                    retired, leftover, target_clients=target_clients, config_path=config.path
+                )
+            )
 
     # Execute unless --dry-run.
     ok = True

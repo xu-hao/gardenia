@@ -22,5 +22,23 @@ and Sphinx reads the installed distribution version.
    upload. Permission to implement, test, commit, push, merge, tag, or create a GitHub
    release does not authorize a PyPI upload.
 
+## Release order for plugin-only agrein
+
+`gardenia` installs every plugin from the default branch of its repository, and an
+installed agrein 0.8.0 plugin registers hooks that run `agrein hook`. The release that makes
+`host setup` remove the leftover `agrein` CLI therefore ships only after agrein's plugin on
+its default branch no longer registers hooks that call `agrein`. In the other order, one
+`host setup` run would refresh the plugin to a version that still calls the CLI and then
+remove that CLI.
+
+1. agrein releases its plugin-only version (no CLI, no PyPI release), with no hook that calls
+   `agrein`.
+2. `gardenia` releases the version that installs `portula` and removes the leftover CLI.
+3. Each host runs `gardenia host setup`, after a `--dry-run` preview. The plan refreshes every
+   older agrein plugin and removes the CLI last, and keeps the CLI while a client left out of
+   `--clients` (or of a host config entry), or a copy that setup does not refresh (a
+   project-scoped, local-scoped, or unscoped one that only its project can update, or one
+   installed from another marketplace), still runs an older plugin.
+
 CI workflows contain no PyPI upload credentials. The Read the Docs site builds from
 `.readthedocs.yaml` with `fail_on_warning: true`.

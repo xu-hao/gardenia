@@ -13,6 +13,7 @@ from gardenia.host import (
     HostInventory,
     check_host,
     effective_agroute_config_path,
+    leftover_plugin_labels,
     parse_clients_arg,
     setup_host,
     verify_builtin_blocks,
@@ -187,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gardenia",
         description=(
-            "Bootstrap, initialize, and verify the coding-agent stack (agrein, agcoord, howhard, agroute) "
+            "Bootstrap, initialize, and verify the coding-agent stack (agrein, agcoord, howhard, agroute, portula) "
             "with explicit per-host vs. per-repository separation."
         ),
     )
@@ -403,6 +404,12 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
     for pkg, info in host["clis"].items():
         ver = info["version"] or "-"
         lines.append(f"  CLI {info['binary']} ({pkg}): {info['status']} ({ver})")
+    for pkg, info in host["leftover_clis"].items():
+        owner = f"managed by {' and '.join(info['installers'])}" if info["installers"] else "not managed by uv or pipx"
+        lines.append(f"  Leftover CLI {info['binary']} ({pkg}): {info['version'] or '-'} at {info['path']} ({owner})")
+        calling = leftover_plugin_labels(pkg, info["plugins"])
+        if calling:
+            lines.append(f"    {pkg} plugin still runs it on: {', '.join(calling)}")
     broker = host["broker"]
     broker_detail = broker.get("reason") or broker["mode"] or broker["status"]
     lines.append(f"  AGCoord broker: {broker['status']} ({broker_detail})")
@@ -413,7 +420,9 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
                 continue
             parts = []
             for pkg, pinfo in cinfo.get("plugins", {}).items():
-                if not pinfo.get("installed"):
+                if pinfo.get("status") == "skipped":
+                    parts.append(f"{pkg}=skipped")
+                elif not pinfo.get("installed"):
                     parts.append(f"{pkg}=missing")
                 elif not pinfo.get("enabled"):
                     parts.append(f"{pkg}=disabled")
@@ -473,9 +482,6 @@ def _format_repo_human(repo: dict[str, Any]) -> list[str]:
         lines.append(f"    AGENTS.md {name} block: {block_status}")
     lines.append(f"    CLAUDE.md: {tracked['claude_md']['status']}")
     lines.append(f"  Local per-clone .git/ state ({local['git_common_dir']}):")
-    ag = local["agrein_store"]
-    ag_note = "present" if ag["exists"] else "not initialized"
-    lines.append(f"    agrein store: {ag_note}")
     hh = local["howhard_store"]
     hh_note = "present" if hh["exists"] else "not initialized"
     if hh["has_legacy_loose_json"]:

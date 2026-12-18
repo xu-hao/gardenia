@@ -110,7 +110,7 @@ def _hotgate_host(
     }
     builtin_agy = [
         {"name": spec.name, "enabled": True, "version": version}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.7.0", "0.10.1", "6.0.0", "0.7.0"))
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.1.0"), strict=True)
     ]
     builtin_claude = [
         {"id": f"{item['name']}@{item['name']}", "version": item["version"], "scope": "user", "enabled": True}
@@ -189,8 +189,28 @@ def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> Non
 
     (home / "custom.toml").write_text(HOTGATE_CONFIG, encoding="utf-8")
     merged = load_host_config(override)
-    assert [spec.name for spec in merged.tools] == ["agrein", "howhard", "agroute", "agcoord", "hotgate"]
-    assert [spec.name for spec in merged.plugins] == ["agrein", "agcoord", "howhard", "agroute", "hotgate"]
+    assert [spec.name for spec in merged.tools] == ["howhard", "agroute", "agcoord", "portula", "hotgate"]
+    assert [spec.name for spec in merged.plugins] == ["agrein", "agcoord", "howhard", "agroute", "portula", "hotgate"]
+    # agrein is plugin-only: its plugin has no CLI to compare versions with, and portula's is linked to its CLI.
+    assert {spec.name: spec.cli for spec in merged.plugins if spec.name in ("agrein", "portula")} == {
+        "agrein": None,
+        "portula": "portula",
+    }
+    portula = merged.tool("portula")
+    assert portula is not None and (portula.binary, portula.min_version, portula.linux_only) == ("portula", "0.1.0", True)
+    assert merged.tool("agrein") is None
+    # Only portula's plugin runs its CLI from hooks, so only it is skipped where that CLI is.
+    assert {spec.name for spec in merged.plugins if spec.requires_cli} == {"portula"}
+
+
+def test_host_config_plugin_override_keeps_the_builtin_cli_requirement(tmp_path: Path) -> None:
+    env, _home, _ = make_isolated_env(tmp_path)
+    _write_config(env, '[[plugins]]\nname = "portula"\nclients = ["claude"]\n')
+
+    portula = load_host_config(env).plugin("portula")
+
+    assert portula is not None
+    assert (portula.clients, portula.cli, portula.requires_cli) == (("claude",), "portula", True)
 
 
 def test_host_config_source_forms_and_builtin_overrides(tmp_path: Path) -> None:
@@ -239,10 +259,10 @@ source = "git+ssh://git@example.com/fork/agrein.git"
     config = load_host_config(env)
     targets = {spec.name: spec.target for spec in config.tools}
     assert targets == {
-        "agrein": "agrein",
         "howhard": "howhard",
         "agroute": "agroute",
         "agcoord": "agcoord",
+        "portula": "portula",
         "from-index": "index-dist[extra]>=1.0",
         "from-https": "git+https://example.com/owner/from-https.git",
         "from-github": "git+https://github.com/example-owner/from-github.git",
@@ -743,7 +763,7 @@ def _builtin_snippet_host(tmp_path: Path) -> tuple[HotgateHost, Path]:
     (root / "AGENTS.snippet.md").write_text("<!-- agrein:begin -->\n- Installed agrein guidance.\n<!-- agrein:end -->\n")
     claude = [
         {"id": f"{spec.name}@{spec.name}", "version": version, "scope": "user", "enabled": True}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.7.0", "0.10.1", "6.0.0", "0.7.0"))
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.1.0"), strict=True)
     ]
     claude[0]["installPath"] = str(root)
     install_healthy_host_shims(host.bin_dir, host.home, claude_plugins=claude)

@@ -483,6 +483,36 @@ def test_repos_check_fleet_healthy_drifted_broken_and_empty(tmp_path: Path) -> N
     assert json.loads(explicit.stdout)["summary"]["total"] == 1
 
 
+def test_repos_check_reports_agrein_leftovers_as_warnings_and_deletes_nothing(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    clean = init_git_repo(tmp_path / "clean", env)
+    run_cli(["repo", "init", "--repo", str(clean), "--save-config"], cwd=tmp_path, env=env)
+    leftover = init_git_repo(tmp_path / "leftover", env)
+    run_cli(["repo", "init", "--repo", str(leftover), "--save-config"], cwd=tmp_path, env=env)
+    (leftover / "agrein.toml").write_text("[policy]\nrequire_routed_spawns = true\n", encoding="utf-8")
+    store_dir = leftover / ".git" / "agrein"
+    store_dir.mkdir()
+    (store_dir / "topology.sqlite3").write_bytes(b"SQLite format 3\x00")
+
+    proc = run_cli(["repos", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    by_name = {item["name"]: item for item in data["repos"]}
+    assert by_name["clean"]["counts"] == {"errors": 0, "warnings": 0, "info": 0}
+    assert [f["component"] for f in by_name["leftover"]["findings"]] == ["agrein-toml", "agrein-store"]
+    assert by_name["leftover"]["counts"] == {"errors": 0, "warnings": 2, "info": 0}
+    assert data["summary"]["warnings"] == 2
+    strict = run_cli(["repos", "check", "--strict", "--json"], cwd=tmp_path, env=env)
+    assert strict.returncode == 1
+    assert json.loads(strict.stdout)["summary"]["failed"] == 1
+    human = run_cli(["repos", "check"], cwd=tmp_path, env=env).stdout
+    assert "[warning] agrein-toml:" in human
+    assert "[warning] agrein-store:" in human
+    assert (leftover / "agrein.toml").is_file()
+    assert (store_dir / "topology.sqlite3").is_file()
+
+
 def test_repos_upgrade_validation_dry_run_and_up_to_date_keeps_primary_untouched(tmp_path: Path) -> None:
     env, _, bin_dir = make_isolated_env(tmp_path)
     _ensure_bash_in_bin(bin_dir)

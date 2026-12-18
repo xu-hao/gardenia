@@ -28,7 +28,7 @@ def make_isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
-    # Expose only git inside bin_dir so real agrein/howhard/agr/agc/agy/claude/codex/uv/pipx never leak.
+    # Expose only git inside bin_dir so real agrein/howhard/agr/agc/portula/agy/claude/codex/uv/pipx never leak.
     git_real = shutil.which("git")
     assert git_real is not None, "git must be installed on the test machine"
     git_link = bin_dir / "git"
@@ -64,10 +64,15 @@ def install_healthy_host_shims(
     bin_dir: Path,
     home: Path,
     *,
-    agrein_ver: str = "0.7.0",
+    agrein_ver: str = "0.9.0",
+    agrein_client_vers: dict[str, str | None] | None = None,
+    agrein_disabled: tuple[str, ...] = (),
+    agrein_claude_entries: list[dict[str, Any]] | None = None,
+    agrein_cli_ver: str | None = None,
     howhard_ver: str = "6.0.0",
     agr_ver: str = "0.7.0",
     agc_ver: str = "0.10.1",
+    portula_ver: str = "0.1.0",
     broker_mode: str = "cgroup-v2",
     agy_plugins: list[dict[str, Any]] | None = None,
     claude_plugins: list[dict[str, Any]] | None = None,
@@ -75,15 +80,41 @@ def install_healthy_host_shims(
     codex_enabled: dict[str, bool] | None = None,
     log_path: Path | None = None,
 ) -> None:
-    """Populate fake host CLI shims and Codex config/cache inside tmp_path."""
+    """Populate fake host CLI shims and Codex config/cache inside tmp_path.
+
+    ``agrein_ver`` is the version of the plugin-only agrein plugin; the agrein CLI is a leftover of
+    agrein 0.8.0 and earlier, so it exists only when ``agrein_cli_ver`` names its version.
+    ``agrein_client_vers`` overrides the plugin version per client (``codex``, ``claude``, ``agy``), with
+    ``None`` meaning not installed there, and ``agrein_disabled`` lists the clients where it is disabled.
+    ``agrein_claude_entries`` replaces the Claude Code agrein entry with these entries, which may differ in
+    ``id``, ``scope`` (``user``, ``project``, ``local``, ``managed``, or ``None`` to leave the key out),
+    ``version``, ``enabled``, and ``projectPath``.
+    """
+
+    def agrein_on(client: str) -> str | None:
+        return (agrein_client_vers or {}).get(client, agrein_ver)
+
+    if agrein_cli_ver is not None:
+        make_python_shim(
+            bin_dir,
+            "agrein",
+            f"""
+            import sys
+            if "--version" in sys.argv:
+                print("agrein {agrein_cli_ver}")
+                sys.exit(0)
+            sys.exit(0)
+            """,
+            log_path=log_path,
+        )
 
     make_python_shim(
         bin_dir,
-        "agrein",
+        "portula",
         f"""
         import sys
         if "--version" in sys.argv:
-            print("agrein {agrein_ver}")
+            print("portula {portula_ver}")
             sys.exit(0)
         sys.exit(0)
         """,
@@ -194,11 +225,17 @@ def install_healthy_host_shims(
 
     make_python_shim(bin_dir, "agc", agc_body, log_path=log_path)
 
+    agy_agrein = agrein_on("agy")
     default_agy = agy_plugins if agy_plugins is not None else [
-        {"name": "agrein", "enabled": True, "version": agrein_ver},
+        *(
+            [{"name": "agrein", "enabled": "agy" not in agrein_disabled, "version": agy_agrein}]
+            if agy_agrein is not None
+            else []
+        ),
         {"name": "agcoord", "enabled": True, "version": agc_ver},
         {"name": "howhard", "enabled": True, "version": howhard_ver},
         {"name": "agroute", "enabled": True, "version": agr_ver},
+        {"name": "portula", "enabled": True, "version": portula_ver},
     ]
     make_python_shim(
         bin_dir,
@@ -213,11 +250,28 @@ def install_healthy_host_shims(
         log_path=log_path,
     )
 
+    claude_agrein = agrein_on("claude")
+    if agrein_claude_entries is not None:
+        claude_agrein_entries = [
+            {
+                key: value
+                for key, value in {"id": "agrein@agrein", "scope": "user", "enabled": True, **entry}.items()
+                if not (key == "scope" and value is None)
+            }
+            for entry in agrein_claude_entries
+        ]
+    elif claude_agrein is not None:
+        claude_agrein_entries = [
+            {"id": "agrein@agrein", "version": claude_agrein, "scope": "user", "enabled": "claude" not in agrein_disabled}
+        ]
+    else:
+        claude_agrein_entries = []
     default_claude = claude_plugins if claude_plugins is not None else [
-        {"id": "agrein@agrein", "version": agrein_ver, "scope": "user", "enabled": True},
+        *claude_agrein_entries,
         {"id": "agcoord@agcoord", "version": agc_ver, "scope": "user", "enabled": True},
         {"id": "howhard@howhard", "version": howhard_ver, "scope": "user", "enabled": True},
         {"id": "agroute@agroute", "version": agr_ver, "scope": "user", "enabled": True},
+        {"id": "portula@portula", "version": portula_ver, "scope": "user", "enabled": True},
     ]
     make_python_shim(
         bin_dir,
@@ -246,13 +300,19 @@ def install_healthy_host_shims(
         log_path=log_path,
     )
 
+    codex_agrein = agrein_on("codex")
     c_versions = codex_versions if codex_versions is not None else {
-        "agrein": agrein_ver,
+        **({"agrein": codex_agrein} if codex_agrein is not None else {}),
         "agcoord": agc_ver,
         "howhard": howhard_ver,
         "agroute": agr_ver,
+        "portula": portula_ver,
     }
-    c_enabled = codex_enabled if codex_enabled is not None else {pkg: True for pkg in c_versions}
+    c_enabled = (
+        codex_enabled
+        if codex_enabled is not None
+        else {pkg: not (pkg == "agrein" and "codex" in agrein_disabled) for pkg in c_versions}
+    )
 
     codex_dir = home / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
@@ -280,6 +340,54 @@ def install_healthy_host_shims(
         manifest = codex_dir / "plugins" / "cache" / pkg / pkg / ver / "plugin.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps({"name": pkg, "version": ver}), encoding="utf-8")
+
+
+def add_codex_plugin(home: Path, plugin_id: str, *, version: str | None, enabled: bool = True) -> None:
+    """Add one ``[plugins."<name>@<marketplace>"]`` entry to the fake Codex config, after the healthy shims.
+
+    A ``version`` also writes the manifest that Codex caches for that marketplace and plugin.
+    """
+
+    name, _, marketplace = plugin_id.partition("@")
+    config_path = home / ".codex" / "config.toml"
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        f'{existing}\n[plugins."{plugin_id}"]\nenabled = {"true" if enabled else "false"}\n', encoding="utf-8"
+    )
+    if version is not None:
+        manifest = home / ".codex" / "plugins" / "cache" / marketplace / name / version / "plugin.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({"name": name, "version": version}), encoding="utf-8")
+
+
+def install_installer_shim(
+    bin_dir: Path,
+    name: str,
+    *,
+    tools: dict[str, str] | None = None,
+    log_path: Path | None = None,
+) -> Path:
+    """Install a fake ``uv`` or ``pipx``: every call succeeds, and its list command names ``tools``."""
+
+    assert name in ("uv", "pipx")
+    listed = dict(tools or {})
+    return make_python_shim(
+        bin_dir,
+        name,
+        f"""
+        import sys
+        args = sys.argv[1:]
+        for tool, version in {listed!r}.items():
+            if {name!r} == "uv" and args == ["tool", "list"]:
+                print(f"{{tool}} v{{version}}")
+                print(f"- {{tool}}")
+            elif {name!r} == "pipx" and args == ["list", "--short"]:
+                print(f"{{tool}} {{version}}")
+        sys.exit(0)
+        """,
+        log_path=log_path,
+    )
 
 
 def install_agcoord_pair(
@@ -406,12 +514,20 @@ def run_cli(
     *,
     cwd: Path,
     env: dict[str, str],
+    platform: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run the gardenia CLI in a child process; ``platform`` simulates another ``sys.platform`` (such as darwin)."""
+
     run_env = dict(env)
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     run_env["PYTHONPATH"] = src_dir
+    if platform is None:
+        command = [sys.executable, "-m", "gardenia", *args]
+    else:
+        code = f"import sys; from gardenia.cli import main; sys.platform = {platform!r}; sys.exit(main())"
+        command = [sys.executable, "-c", code, *args]
     return subprocess.run(
-        [sys.executable, "-m", "gardenia", *args],
+        command,
         cwd=cwd,
         env=run_env,
         capture_output=True,

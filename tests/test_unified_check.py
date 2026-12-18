@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 from conftest import (
     init_git_repo,
     install_healthy_host_shims,
+    install_installer_shim,
     make_isolated_env,
     run_cli,
 )
@@ -31,10 +35,11 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
         bin_dir,
         home,
         agy_plugins=[
-            {"name": "agrein", "enabled": True, "version": "0.7.0"},
+            {"name": "agrein", "enabled": True, "version": "0.9.0"},
             {"name": "agcoord", "enabled": True, "version": "0.9.1"},  # drift warning
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
+            {"name": "portula", "enabled": True, "version": "0.1.0"},
         ],
     )
     repo = init_git_repo(tmp_path / "repo", env)  # missing AGENTS.md -> repo error
@@ -45,10 +50,11 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
     assert data["format"] == "gardenia-check-v1"
     assert data["ok"] is False
     assert data["host"] is not None
-    assert data["host"]["clis"]["agrein"]["status"] == "ok"
+    assert data["host"]["clis"]["portula"]["status"] == "ok"
+    assert "agrein" not in data["host"]["clis"]
     assert data["repo"] is not None
-    assert data["repo"]["tracked"]["agrein_toml"]["exists"] is False
-    assert data["repo"]["local_state"]["agrein_store"]["exists"] is False
+    assert "agrein_toml" not in data["repo"]["tracked"]
+    assert "agrein_store" not in data["repo"]["local_state"]
 
     host_findings = [f for f in data["findings"] if f["scope"] == "host"]
     repo_findings = [f for f in data["findings"] if f["scope"] == "repo"]
@@ -56,6 +62,34 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
     assert any(f["component"] == "agents-md" and f["severity"] == "error" for f in repo_findings)
     for finding in data["findings"]:
         assert set(finding.keys()) == {"scope", "severity", "component", "message", "remediation"}
+
+
+def test_unified_check_reports_agrein_leftovers_of_both_scopes_without_removing_any(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_installer_shim(bin_dir, "uv", tools={"agrein": "0.8.0"})
+    install_healthy_host_shims(bin_dir, home, agrein_ver="0.8.0", agrein_cli_ver="0.8.0")
+    repo = init_git_repo(tmp_path / "repo", env)
+    init = run_cli(["repo", "init", "--repo", str(repo), "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    assert init.returncode == 0, init.stdout + init.stderr
+    (repo / "agrein.toml").write_text("[policy]\n", encoding="utf-8")
+    store_dir = repo / ".git" / "agrein"
+    store_dir.mkdir()
+    (store_dir / "topology.sqlite3").write_bytes(b"SQLite format 3\x00")
+
+    proc = run_cli(["check", "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
+
+    # Leftovers are warnings, so the check passes; --strict is the switch that fails on them.
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert sorted((f["scope"], f["severity"], f["component"]) for f in data["findings"]) == [
+        ("host", "warning", "agrein"),
+        ("repo", "warning", "agrein-store"),
+        ("repo", "warning", "agrein-toml"),
+    ]
+    assert run_cli(["check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env).returncode == 1
+    assert (bin_dir / "agrein").exists()
+    assert (repo / "agrein.toml").is_file()
+    assert (store_dir / "topology.sqlite3").is_file()
 
 
 def test_unified_check_outside_git_repo_skips_repo_cleanly(tmp_path: Path) -> None:
@@ -92,16 +126,49 @@ def test_gardenia_svg_monochrome_and_provenance_checksum() -> None:
     assert digest in readme_path.read_text(encoding="utf-8")
 
 
+def _copy_working_tree(source: Path, destination: Path, env: dict[str, str]) -> None:
+    """Copy what a fresh checkout of the working tree holds: tracked and untracked but not ignored files."""
+
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8")
+    for name in sorted(set(filter(None, listed.split("\0")))):
+        origin = source / name
+        if origin.is_dir() and not origin.is_symlink():
+            continue  # a submodule
+        if not (origin.is_symlink() or origin.exists()):
+            continue  # deleted in the working tree but still in the index
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+        if origin.is_symlink():
+            target.symlink_to(os.readlink(origin))
+        else:
+            shutil.copy2(origin, target)
+
+
 def test_repository_dogfoods_gardenia_cleanly(tmp_path: Path) -> None:
     env, _, _ = make_isolated_env(tmp_path)
-    repo_root = Path(__file__).resolve().parents[1]
+    source_root = Path(__file__).resolve().parents[1]
+    # Check a copy in a fresh repository. A linked worktree shares its git directory with the primary checkout, which
+    # can hold machine-local leftovers (such as the store of a retired agrein coordinator) that are not repository
+    # content, so checking the checkout itself would depend on the machine running the test.
+    repo_root = init_git_repo(tmp_path / "dogfood", env)
+    _copy_working_tree(source_root, repo_root, env)
+    subprocess.run(["git", "add", "--all"], cwd=repo_root, env=env, check=True)
+    subprocess.run(["git", "commit", "-m", "Copy of the working tree"], cwd=repo_root, env=env, check=True, capture_output=True)
+
     result = check_repo(repo_root, strict=True, env=env)
+
     assert result["ok"] is True, result["findings"]
     assert result["repo"]["tracked"]["config"]["source"] == "gardenia.toml"
     assert result["repo"]["tracked"]["agents_md"]["in_sync"] is True
     assert result["repo"]["tracked"]["claude_md"]["status"] == "symlink_to_agents"
-    non_info = [f for f in result["findings"] if f["severity"] != "info"]
-    assert non_info == []
+    assert [f for f in result["findings"] if f["severity"] != "info"] == []
     assert verify_builtin_blocks(
         result["repo"]["tracked"]["config"]["values"]["tools"],
         HostInventory(env),
