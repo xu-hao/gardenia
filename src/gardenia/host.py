@@ -887,12 +887,22 @@ def _optional_path(value: Any) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _inspect_agy_plugins(
+def _clean_version(raw: Any) -> str | None:
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+# ``plugin list --json`` of one client, keyed by client name and binary path: a client's own answer (``None`` and
+# an error when it failed) is reused instead of running the client again to read the same list.
+_PluginListings = dict[tuple[str, str], tuple[list[Any] | None, str | None]]
+
+
+def _agy_plugin_list(
     binary_path: str,
     env: Mapping[str, str],
     findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-) -> tuple[dict[str, dict[str, Any]], str | None]:
+) -> tuple[list[Any] | None, str | None]:
+    """Return the entries of ``agy plugin list --json``, or ``(None, error)`` after recording a finding."""
+
     result = run_cmd([binary_path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
     if not result.ok:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
@@ -905,7 +915,7 @@ def _inspect_agy_plugins(
                 remediation="agy plugin list --json",
             )
         )
-        return {}, detail
+        return None, detail
 
     try:
         payload = json.loads(result.stdout)
@@ -919,7 +929,7 @@ def _inspect_agy_plugins(
                 remediation="agy plugin list --json",
             )
         )
-        return {}, str(exc)
+        return None, str(exc)
 
     entries = payload.get("plugins") if isinstance(payload, dict) else payload
     if not isinstance(entries, list):
@@ -933,7 +943,20 @@ def _inspect_agy_plugins(
                 remediation="agy plugin list --json",
             )
         )
-        return {}, msg
+        return None, msg
+    return entries, None
+
+
+def _inspect_agy_plugins(
+    binary_path: str,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    specs: tuple[PluginSpec, ...],
+    listings: _PluginListings | None = None,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    entries, error = _plugin_listing("agy", binary_path, env, findings, listings)
+    if entries is None:
+        return {}, error
 
     by_name: dict[str, dict[str, Any]] = {}
     for item in entries:
@@ -962,12 +985,13 @@ def _inspect_agy_plugins(
     return results, None
 
 
-def _inspect_claude_plugins(
+def _claude_plugin_list(
     binary_path: str,
     env: Mapping[str, str],
     findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-) -> tuple[dict[str, dict[str, Any]], str | None]:
+) -> tuple[list[Any] | None, str | None]:
+    """Return the entries of ``claude plugin list --json``, or ``(None, error)`` after recording a finding."""
+
     result = run_cmd([binary_path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
     if not result.ok:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
@@ -980,7 +1004,7 @@ def _inspect_claude_plugins(
                 remediation="claude plugin list --json",
             )
         )
-        return {}, detail
+        return None, detail
 
     try:
         payload = json.loads(result.stdout)
@@ -994,7 +1018,7 @@ def _inspect_claude_plugins(
                 remediation="claude plugin list --json",
             )
         )
-        return {}, str(exc)
+        return None, str(exc)
 
     entries = payload.get("plugins") if isinstance(payload, dict) else payload
     if not isinstance(entries, list):
@@ -1008,17 +1032,56 @@ def _inspect_claude_plugins(
                 remediation="claude plugin list --json",
             )
         )
-        return {}, msg
+        return None, msg
+    return entries, None
+
+
+def _plugin_listing(
+    client: str,
+    binary_path: str,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    listings: _PluginListings | None,
+) -> tuple[list[Any] | None, str | None]:
+    """Run a client's ``plugin list --json`` once per binary when ``listings`` is given, as ``(entries, error)``."""
+
+    key = (client, binary_path)
+    if listings is not None and key in listings:
+        return listings[key]
+    read = _agy_plugin_list if client == "agy" else _claude_plugin_list
+    result = read(binary_path, env, findings)
+    if listings is not None:
+        listings[key] = result
+    return result
+
+
+def _claude_plugin_candidates(entries: list[Any], pkg: str) -> list[dict[str, Any]]:
+    """Every listed entry of plugin ``pkg``, from any marketplace and in any scope."""
+
+    exact_id = f"{pkg}@{pkg}"
+    return [
+        item
+        for item in entries
+        if isinstance(item, dict)
+        and (item.get("id") == exact_id or str(item.get("id", "")).startswith(f"{pkg}@"))
+    ]
+
+
+def _inspect_claude_plugins(
+    binary_path: str,
+    env: Mapping[str, str],
+    findings: list[Finding],
+    specs: tuple[PluginSpec, ...],
+    listings: _PluginListings | None = None,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    entries, error = _plugin_listing("claude", binary_path, env, findings, listings)
+    if entries is None:
+        return {}, error
 
     results: dict[str, dict[str, Any]] = {}
     for pkg in [spec.name for spec in specs]:
         exact_id = f"{pkg}@{pkg}"
-        candidates = [
-            item
-            for item in entries
-            if isinstance(item, dict)
-            and (item.get("id") == exact_id or str(item.get("id", "")).startswith(f"{pkg}@"))
-        ]
+        candidates = _claude_plugin_candidates(entries, pkg)
         # Prefer exact id + user scope when multiple entries exist.
         candidates.sort(
             key=lambda item: (
@@ -1174,14 +1237,15 @@ def _inspect_client_plugins(
     env: Mapping[str, str],
     findings: list[Finding],
     specs: tuple[PluginSpec, ...],
+    listings: _PluginListings | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Read ``specs`` from one client's user-scoped plugins (read-only), returning ``(plugins, error)``."""
+    """Read ``specs`` from one client's plugins (read-only), returning ``(plugins, error)``."""
 
     if client == "codex":
         return _inspect_codex_plugins(home, findings, specs)
     if client == "agy":
-        return _inspect_agy_plugins(path, env, findings, specs)
-    return _inspect_claude_plugins(path, env, findings, specs)
+        return _inspect_agy_plugins(path, env, findings, specs, listings)
+    return _inspect_claude_plugins(path, env, findings, specs, listings)
 
 
 def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux: bool, with_agcoord: bool) -> bool:
@@ -1193,94 +1257,290 @@ def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux
     return cli is not None and not _tool_applies(cli, is_linux=is_linux, with_agcoord=with_agcoord)
 
 
+def _plugin_copy(
+    identifier: str, scope: str, version: Any, enabled: Any, project_path: str | None
+) -> dict[str, Any]:
+    return {
+        "id": identifier,
+        "scope": scope,
+        "version": _clean_version(version),
+        "enabled": bool(enabled),
+        "project_path": project_path,
+    }
+
+
+def _copy_status(retired: RetiredCliSpec, version: str | None) -> str:
+    """``plugin-only`` from the first version that no longer calls the retired CLI, else ``legacy`` (incl. unreadable)."""
+
+    if retired.plugin_only_from is not None and version_lt(version, retired.plugin_only_from) is False:
+        return "plugin-only"
+    return "legacy"
+
+
+def _plugin_copies(
+    client: str,
+    path: str | None,
+    *,
+    home: Path,
+    env: Mapping[str, str],
+    spec: PluginSpec,
+    listings: _PluginListings | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Read every installed copy of plugin ``spec`` on one client, in every scope it reports, as ``(copies, error)``.
+
+    Unlike the stack-wide inspection, which keeps one entry per plugin, this lists them all: a project-scoped
+    copy still registers its hooks for sessions in that project when a user-scoped copy is newer.
+    """
+
+    pkg = spec.name
+    if client == "codex":
+        # Codex keeps its plugin state on disk, so reading it needs no binary.
+        results, error = _inspect_codex_plugins(home, [], (spec,))
+        info = results.get(pkg) or {}
+        if not info.get("installed"):
+            return [], error
+        return [_plugin_copy(f"{pkg}@{pkg}", "user", info.get("version"), info.get("enabled"), None)], error
+    if path is None:
+        return [], "not-on-path"
+    if client == "agy":
+        listed, error = _plugin_listing("agy", path, env, [], listings)
+        if listed is None:
+            return [], error
+        return [
+            _plugin_copy(pkg, "user", item.get("version"), item.get("enabled", True), None)
+            for item in listed
+            if isinstance(item, dict) and item.get("name") == pkg
+        ], None
+    listed, error = _plugin_listing("claude", path, env, [], listings)
+    if listed is None:
+        return [], error
+    return [
+        _plugin_copy(
+            str(item.get("id")),
+            str(item.get("scope") or "user"),
+            item.get("version"),
+            item.get("enabled", True),
+            _optional_path(item.get("projectPath")),
+        )
+        for item in _claude_plugin_candidates(listed, pkg)
+    ], None
+
+
 def _retired_plugin_clients(
     retired: RetiredCliSpec,
     *,
     config: HostConfig,
     home: Path,
     env: Mapping[str, str],
-    detected_clients: Sequence[str],
-    clients_report: Mapping[str, Mapping[str, Any]],
+    listings: _PluginListings | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Report, for every detected client, whether an installed copy of the retired CLI's plugin may still call it.
+    """Report, per client, every installed copy of the retired CLI's plugin and whether it may still call the CLI.
 
-    The CLI can go only once none does, so this also reads the clients outside the check's ``--clients`` and the
-    clients whose host config entry does not manage the plugin. The status is ``absent`` (not installed),
-    ``plugin-only`` (the first version that no longer calls the CLI, or later), ``legacy`` (older, or a version
-    that cannot be read), or ``unknown`` (the client's plugins could not be listed).
+    The CLI can go only once no copy does, so this reads every client found on ``PATH`` (not only the check's
+    ``--clients``), every scope a client reports, and the clients whose host config entry does not manage the
+    plugin. Codex keeps its state on disk, so it is read even when its binary is not on ``PATH``; a Claude Code
+    or Antigravity that is not on ``PATH`` cannot be listed and is not reported. A copy is ``plugin-only``
+    from the first version that no longer calls the CLI, and ``legacy`` when it is older or its version cannot
+    be read. A client is ``absent`` (no copy), ``plugin-only`` (every copy is), ``legacy`` (any copy is), or
+    ``unknown`` (its plugins could not be read).
     """
 
     spec = config.plugin(retired.plugin) if retired.plugin else None
     if spec is None:
         return {}
     report: dict[str, dict[str, Any]] = {}
-    for client in detected_clients:
-        inspected = clients_report.get(client)
-        if inspected is not None and (inspected["error"] is not None or spec.name in inspected["plugins"]):
-            plugins, error = inspected["plugins"], inspected["error"]
-        else:
-            plugins, error = _inspect_client_plugins(
-                client, _which(client, env) or client, home=home, env=env, findings=[], specs=(spec,)
-            )
-        info = plugins.get(spec.name) or {}
-        installed = bool(info.get("installed"))
-        version = info.get("version") if installed else None
+    for client in SUPPORTED_CLIENTS:
+        path = _which(client, env)
+        if path is None and client != "codex":
+            continue
+        copies, error = _plugin_copies(client, path, home=home, env=env, spec=spec, listings=listings)
+        entries = [{**copy, "status": _copy_status(retired, copy["version"])} for copy in copies]
         if error is not None:
             status = "unknown"
-        elif not installed:
+        elif not entries:
             status = "absent"
-        elif retired.plugin_only_from is not None and version_lt(version, retired.plugin_only_from) is False:
-            status = "plugin-only"
-        else:
+        elif any(entry["status"] == "legacy" for entry in entries):
             status = "legacy"
+        else:
+            status = "plugin-only"
+        if path is None and status == "absent":
+            continue
         report[client] = {
             "status": status,
-            "version": version,
-            "enabled": installed and bool(info.get("enabled")),
             # Whether ``host setup`` manages this plugin on the client at all (the host config can limit it).
             "managed": client in spec.clients,
+            "on_path": path is not None,
+            "entries": entries,
         }
         if error is not None:
             report[client]["error"] = error
     return report
 
 
-def _calling_clients(entry: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
-    """The clients whose installed copy of a retired CLI's plugin still runs that CLI, or may (it was unreadable)."""
+def _setup_refreshes(client: str, entry: Mapping[str, Any], plugin: str) -> bool:
+    """Whether refreshing ``plugin`` on ``client`` replaces this installed copy.
 
-    return {client: rec for client, rec in entry["plugins"].items() if rec["status"] in ("legacy", "unknown")}
+    Setup runs ``claude plugin update <plugin>@<plugin> --scope user``, so it never touches a project-scoped or
+    local-scoped copy of a Claude Code plugin, or one installed from another marketplace.
+    """
+
+    return client != "claude" or (entry["scope"] == "user" and entry["id"] == f"{plugin}@{plugin}")
+
+
+def _setup_refresh_needed(client: str, record: Mapping[str, Any], plugin: str) -> bool:
+    """Whether a refresh would replace a copy that may still run the retired CLI on this client."""
+
+    return record["status"] == "unknown" or any(
+        entry["status"] == "legacy" and _setup_refreshes(client, entry, plugin) for entry in record["entries"]
+    )
+
+
+@dataclass(frozen=True)
+class _Blocker:
+    """An installed copy of a retired CLI's plugin that may still run the CLI once the current run is over.
+
+    ``kind`` says what must happen to it: ``refresh`` (a ``host setup --clients`` run that includes the client),
+    ``config`` (the host config does not manage the plugin on that client), ``not-on-path`` (the client binary
+    that setup would refresh it with is missing), ``scope`` (a copy setup never refreshes, so the user must), or
+    ``unreadable`` (the client's plugins could not be read, so ``entry`` is ``None``).
+    """
+
+    client: str
+    kind: str
+    entry: Mapping[str, Any] | None = None
+
+
+def _retired_plugin_blockers(
+    plugin: str,
+    plugins: Mapping[str, Mapping[str, Any]],
+    *,
+    target_clients: Sequence[str] | None,
+) -> list[_Blocker]:
+    """List the installed copies that may still run the retired CLI after a run that refreshes ``target_clients``.
+
+    A copy is not a blocker when it is plugin-only, or when the run refreshes it: its client is a target, the host
+    config manages the plugin there, and setup replaces that copy. ``target_clients=None`` means no run is
+    planned, so every copy a ``--clients`` run could refresh is reported as one to refresh.
+    """
+
+    blockers = []
+    for client, record in plugins.items():
+        if record["status"] == "unknown":
+            blockers.append(_Blocker(client, "unreadable"))
+            continue
+        for entry in record["entries"]:
+            if entry["status"] != "legacy":
+                continue
+            if not record["on_path"]:
+                kind = "not-on-path"
+            elif not record["managed"]:
+                kind = "config"
+            elif not _setup_refreshes(client, entry, plugin):
+                kind = "scope"
+            elif target_clients is not None and client in target_clients:
+                continue
+            else:
+                kind = "refresh"
+            blockers.append(_Blocker(client, kind, entry))
+    return blockers
 
 
 def _and_join(items: Sequence[str]) -> str:
     return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
-def _calling_clause(plugin: str, calling: Mapping[str, Mapping[str, Any]]) -> str:
+def _copies_label(plugin: str, entries: Sequence[Mapping[str, Any]]) -> str:
+    """Describe installed copies by version, naming the scope, the project, or the id when it is not the plain one."""
+
+    plain_ids = (plugin, f"{plugin}@{plugin}")
+    if len(entries) == 1 and entries[0]["scope"] == "user" and entries[0]["id"] in plain_ids:
+        return entries[0]["version"] or "unknown version"
+    parts = []
+    for entry in entries:
+        part = f"{entry['scope']} {entry['version'] or 'unknown version'}"
+        if entry["id"] not in plain_ids:
+            part += f" as {entry['id']}"
+        if entry["project_path"]:
+            part += f" in {entry['project_path']}"
+        parts.append(part)
+    return ", ".join(parts)
+
+
+def leftover_plugin_labels(plugin: str, plugins: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Name each client whose installed copy of a leftover CLI's plugin still runs the CLI, or may."""
+
+    labels = []
+    for client, record in plugins.items():
+        if record["status"] == "unknown":
+            labels.append(f"{client} (unreadable)")
+        elif record["status"] == "legacy":
+            legacy = [entry for entry in record["entries"] if entry["status"] == "legacy"]
+            labels.append(f"{client} ({_copies_label(plugin, legacy)})")
+    return labels
+
+
+def _blocker_clause(plugin: str, blockers: Sequence[_Blocker]) -> str:
     """Say which clients' installed copy of ``plugin`` still runs the retired CLI (lower case, no final period)."""
 
+    running: dict[str, list[Mapping[str, Any]]] = {}
+    unreadable = []
+    for blocker in blockers:
+        if blocker.entry is None:
+            unreadable.append(blocker.client)
+        else:
+            running.setdefault(blocker.client, []).append(blocker.entry)
     clauses = []
-    running = [
-        f"{client} ({rec['version'] or 'unknown version'})" for client, rec in calling.items() if rec["status"] == "legacy"
-    ]
-    unreadable = [client for client, rec in calling.items() if rec["status"] == "unknown"]
     if running:
-        clauses.append(f"the installed {plugin} plugin on {', '.join(running)} still runs it")
+        copies = ", ".join(f"{client} ({_copies_label(plugin, entries)})" for client, entries in running.items())
+        clauses.append(f"the installed {plugin} plugin on {copies} still runs it")
     if unreadable:
         clauses.append(f"the {plugin} plugin on {', '.join(unreadable)} could not be read, so it may still run it")
     return "; ".join(clauses)
 
 
-def _manual_steps(plugin: str, calling: Mapping[str, Mapping[str, Any]], *, config_path: Path) -> list[str]:
-    """What the user must do before ``host setup`` can refresh the clients that still run a retired CLI."""
+def _scoped_copy_step(entry: Mapping[str, Any]) -> str:
+    """The commands that update or remove a copy of a Claude Code plugin that setup does not refresh."""
+
+    scope, identifier = entry["scope"], entry["id"]
+    if scope == "managed":
+        # An administrator installs a managed copy: it can be updated here but only they can remove it.
+        return f"run 'claude plugin update {identifier} --scope managed', or ask whoever manages it to remove it"
+    if scope not in ("user", "project", "local"):
+        return f"update or remove the {scope}-scoped copy of {identifier} yourself"
+    step = (
+        f"run 'claude plugin update {identifier} --scope {scope}' "
+        f"(or 'claude plugin uninstall {identifier} --scope {scope}')"
+    )
+    if scope != "user":
+        # Claude Code acts on the project it runs in, so the command belongs in the project that owns the copy.
+        step += f" in {entry['project_path'] or 'the project that uses it'}"
+    return step
+
+
+def _blocker_steps(
+    plugin: str,
+    blockers: Sequence[_Blocker],
+    plugins: Mapping[str, Mapping[str, Any]],
+    *,
+    config_path: Path,
+) -> tuple[list[str], list[str]]:
+    """Return the manual steps that come first, and the clients the ``host setup --upgrade --clients`` run after them names."""
+
+    def clients_of(kind: str) -> list[str]:
+        return list(dict.fromkeys(blocker.client for blocker in blockers if blocker.kind == kind))
 
     steps = []
-    unreadable = [client for client, rec in calling.items() if rec["status"] == "unknown"]
-    unmanaged = [client for client, rec in calling.items() if not rec["managed"]]
-    if unreadable:
+    unreadable = clients_of("unreadable")
+    readable_by_check = [client for client in unreadable if plugins[client]["on_path"]]
+    if readable_by_check:
         steps.append(
-            f"run 'gardenia host check --clients {','.join(unreadable)}' to see why the {plugin} plugin there "
-            "could not be read"
+            f"run 'gardenia host check --clients {','.join(readable_by_check)}' to see why the {plugin} plugin "
+            "there could not be read"
         )
+    unreadable_on_disk = [client for client in unreadable if not plugins[client]["on_path"]]
+    if unreadable_on_disk:
+        steps.append(f"check why the {plugin} plugin state of {_and_join(unreadable_on_disk)} could not be read from disk")
+    unmanaged = clients_of("config")
     if unmanaged:
         # Setup never touches a plugin the host config does not manage.
         pronoun = "it" if len(unmanaged) == 1 else "them"
@@ -1288,7 +1548,16 @@ def _manual_steps(plugin: str, calling: Mapping[str, Mapping[str, Any]], *, conf
             f"update or uninstall the {plugin} plugin on {_and_join(unmanaged)} yourself, or add {pronoun} to the "
             f"'clients' of its [[plugins]] entry in {config_path}"
         )
-    return steps
+    missing = clients_of("not-on-path")
+    if missing:
+        steps.append(
+            f"put {_and_join(missing)} on PATH so that setup can refresh the {plugin} plugin there, or update or "
+            "uninstall that plugin yourself"
+        )
+    steps.extend(_scoped_copy_step(blocker.entry) for blocker in blockers if blocker.kind == "scope" and blocker.entry)
+    # Whatever setup can refresh, once the steps above are done, is named so that the same run does it.
+    refresh = {*clients_of("refresh"), *clients_of("config"), *(c for c in readable_by_check if plugins[c]["managed"])}
+    return steps, [client for client in plugins if client in refresh]
 
 
 def _leftover_cli_finding(retired: RetiredCliSpec, entry: Mapping[str, Any], *, config_path: Path) -> Finding:
@@ -1296,27 +1565,25 @@ def _leftover_cli_finding(retired: RetiredCliSpec, entry: Mapping[str, Any], *, 
 
     path = entry["path"]
     plugin = retired.plugin
-    calling = _calling_clients(entry)
+    blockers = _retired_plugin_blockers(plugin, entry["plugins"], target_clients=None) if plugin else []
     message = f"Leftover host CLI '{retired.binary}'{_version_label(entry['version'])} found at {path}: {retired.reason}"
-    if calling:
-        clause = _calling_clause(plugin, calling)
+    if blockers:
+        clause = _blocker_clause(plugin, blockers)
         message += f" {clause[0].upper()}{clause[1:]}."
     if entry["installers"]:
         commands = " && ".join(shlex.join(_uninstall_command(name, retired.name)) for name in entry["installers"])
         removal = f"runs: {commands}"
     else:
         removal = f"remove {path} with the tool that installed it (neither uv nor pipx lists it)"
-    steps = _manual_steps(plugin, calling, config_path=config_path) if calling else []
+    steps, refresh = _blocker_steps(plugin, blockers, entry["plugins"], config_path=config_path) if blockers else ([], [])
+    command = f"gardenia host setup --upgrade --clients {','.join(refresh)}" if refresh else "gardenia host setup"
     if steps:
         remediation = (
-            f"{'; '.join(steps)}; then run: gardenia host setup --upgrade --clients {','.join(calling)}  "
-            f"# setup keeps the CLI while an installed {plugin} plugin still runs it, then {removal}"
+            f"{'; '.join(steps)}; then run: {command}  # setup keeps the CLI while an installed {plugin} plugin "
+            f"still runs it, then {removal}"
         )
-    elif calling:
-        remediation = (
-            f"gardenia host setup --upgrade --clients {','.join(calling)}  # refreshes the {plugin} plugin there, "
-            f"then {removal}"
-        )
+    elif blockers:
+        remediation = f"{command}  # refreshes the {plugin} plugin there, then {removal}"
     elif entry["installers"]:
         remediation = f"gardenia host setup  # {removal}"
     else:
@@ -1333,23 +1600,19 @@ def _retired_cli_removal_actions(
 ) -> list[PlannedAction]:
     """Plan the removal of a leftover retired CLI, or say why it stays.
 
-    The CLI goes only when every installed copy of its plugin either gets refreshed earlier in this run (the plugin
-    loop refreshes each target client that the host config manages and that still runs the CLI) or is already
-    plugin-only. Any other copy, including one that could not be read, keeps calling the CLI, so the CLI stays
-    until a later run has dealt with it.
+    The CLI goes only when no installed copy of its plugin may still run it: every copy is plugin-only, or is
+    refreshed earlier in this run (the plugin loop refreshes the copy that setup replaces on each target client
+    that the host config manages). Any other copy, including one in a scope setup never refreshes or one that
+    could not be read, keeps calling the CLI, so the CLI stays until a later run has dealt with it.
     """
 
     label = f"{retired.name} CLI{_version_label(leftover['version'])}"
-    pending = {
-        client: rec
-        for client, rec in _calling_clients(leftover).items()
-        if not (client in target_clients and rec["managed"] and rec["status"] == "legacy")
-    }
-    if pending:
-        plugin = retired.plugin
-        command = f"gardenia host setup --upgrade --clients {','.join(pending)}"
-        parts = [f"Keeping {label} at {leftover['path']}: {_calling_clause(plugin, pending)}."]
-        steps = _manual_steps(plugin, pending, config_path=config_path)
+    plugin = retired.plugin
+    blockers = _retired_plugin_blockers(plugin, leftover["plugins"], target_clients=target_clients) if plugin else []
+    if blockers:
+        steps, refresh = _blocker_steps(plugin, blockers, leftover["plugins"], config_path=config_path)
+        command = f"gardenia host setup --upgrade --clients {','.join(refresh)}" if refresh else "gardenia host setup"
+        parts = [f"Keeping {label} at {leftover['path']}: {_blocker_clause(plugin, blockers)}."]
         if steps:
             parts.append(f"To remove it, {'; '.join(steps)}; then run '{command}'.")
         else:
@@ -1552,6 +1815,8 @@ def check_host(
     target_clients = list(clients) if clients is not None else list(detected_clients)
 
     clients_report: dict[str, dict[str, Any]] = {}
+    # The leftover-CLI assessment below reads these same lists again, so each client answers once.
+    listings: _PluginListings = {}
     if not target_clients:
         findings.append(
             Finding(
@@ -1585,7 +1850,7 @@ def check_host(
 
         specs = config.plugins_for(client)
         plugins, err = _inspect_client_plugins(
-            client, path, home=home, env=effective_env, findings=findings, specs=specs
+            client, path, home=home, env=effective_env, findings=findings, specs=specs, listings=listings
         )
         # A plugin whose hooks run a CLI that is platform-unsupported here is not expected, so it is neither
         # required nor compared with the CLI.
@@ -1614,12 +1879,7 @@ def check_host(
         if entry is None:
             continue
         entry["plugins"] = _retired_plugin_clients(
-            retired,
-            config=config,
-            home=home,
-            env=effective_env,
-            detected_clients=detected_clients,
-            clients_report=clients_report,
+            retired, config=config, home=home, env=effective_env, listings=listings
         )
         findings.append(_leftover_cli_finding(retired, entry, config_path=config.path))
 
@@ -2084,7 +2344,8 @@ def setup_host(
             drifted = bool(cli_ver and plugin_ver and cli_ver != plugin_ver)
             # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
             # An installed copy that may still call a CLI removed below is refreshed first; a plugin-only one is not.
-            still_calls_cli = retiring_plugins.get(pkg, {}).get(client, {}).get("status") in ("legacy", "unknown")
+            record = retiring_plugins.get(pkg, {}).get(client)
+            still_calls_cli = record is not None and _setup_refresh_needed(client, record, pkg)
             needs_refresh = upgrade or drifted or plugin.cli in changed_clis or still_calls_cli
 
             if client == "agy":

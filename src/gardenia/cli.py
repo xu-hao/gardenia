@@ -13,6 +13,7 @@ from gardenia.host import (
     HostInventory,
     check_host,
     effective_agroute_config_path,
+    leftover_plugin_labels,
     parse_clients_arg,
     setup_host,
     verify_builtin_blocks,
@@ -406,11 +407,7 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
     for pkg, info in host["leftover_clis"].items():
         owner = f"managed by {' and '.join(info['installers'])}" if info["installers"] else "not managed by uv or pipx"
         lines.append(f"  Leftover CLI {info['binary']} ({pkg}): {info['version'] or '-'} at {info['path']} ({owner})")
-        calling = [
-            f"{client} ({'unreadable' if rec['status'] == 'unknown' else rec['version'] or 'unknown version'})"
-            for client, rec in info["plugins"].items()
-            if rec["status"] in ("legacy", "unknown")
-        ]
+        calling = leftover_plugin_labels(pkg, info["plugins"])
         if calling:
             lines.append(f"    {pkg} plugin still runs it on: {', '.join(calling)}")
     broker = host["broker"]

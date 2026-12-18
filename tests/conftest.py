@@ -67,6 +67,7 @@ def install_healthy_host_shims(
     agrein_ver: str = "0.9.0",
     agrein_client_vers: dict[str, str | None] | None = None,
     agrein_disabled: tuple[str, ...] = (),
+    agrein_claude_entries: list[dict[str, Any]] | None = None,
     agrein_cli_ver: str | None = None,
     howhard_ver: str = "6.0.0",
     agr_ver: str = "0.7.0",
@@ -85,6 +86,8 @@ def install_healthy_host_shims(
     agrein 0.8.0 and earlier, so it exists only when ``agrein_cli_ver`` names its version.
     ``agrein_client_vers`` overrides the plugin version per client (``codex``, ``claude``, ``agy``), with
     ``None`` meaning not installed there, and ``agrein_disabled`` lists the clients where it is disabled.
+    ``agrein_claude_entries`` replaces the Claude Code agrein entry with these entries, which may differ in
+    ``scope`` (``user``, ``project``, ``local`` or ``managed``), ``version``, ``enabled``, and ``projectPath``.
     """
 
     def agrein_on(client: str) -> str | None:
@@ -247,12 +250,18 @@ def install_healthy_host_shims(
     )
 
     claude_agrein = agrein_on("claude")
+    if agrein_claude_entries is not None:
+        claude_agrein_entries = [
+            {"id": "agrein@agrein", "scope": "user", "enabled": True, **entry} for entry in agrein_claude_entries
+        ]
+    elif claude_agrein is not None:
+        claude_agrein_entries = [
+            {"id": "agrein@agrein", "version": claude_agrein, "scope": "user", "enabled": "claude" not in agrein_disabled}
+        ]
+    else:
+        claude_agrein_entries = []
     default_claude = claude_plugins if claude_plugins is not None else [
-        *(
-            [{"id": "agrein@agrein", "version": claude_agrein, "scope": "user", "enabled": "claude" not in agrein_disabled}]
-            if claude_agrein is not None
-            else []
-        ),
+        *claude_agrein_entries,
         {"id": "agcoord@agcoord", "version": agc_ver, "scope": "user", "enabled": True},
         {"id": "howhard@howhard", "version": howhard_ver, "scope": "user", "enabled": True},
         {"id": "agroute@agroute", "version": agr_ver, "scope": "user", "enabled": True},

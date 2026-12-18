@@ -851,6 +851,234 @@ def test_host_setup_keeps_leftover_agrein_cli_when_a_left_out_agrein_plugin_is_o
     assert (bin_dir / "agrein").exists()
 
 
+@pytest.mark.parametrize("scope", ["project", "local"])
+def test_host_setup_keeps_leftover_agrein_cli_while_a_project_or_local_scoped_agrein_plugin_still_runs_it(
+    tmp_path: Path, scope: str
+) -> None:
+    # The user-scoped copy is plugin-only, but the project's own copy still runs ``agrein hook session-start``.
+    project = tmp_path / "app"
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"agy": "0.9.0", "codex": "0.9.0"},
+        agrein_claude_entries=[
+            {"version": "0.9.0", "scope": "user"},
+            {"version": "0.8.0", "scope": scope, "projectPath": str(project)},
+        ],
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    # Setup refreshes only the user scope, so there is nothing for it to do here and the CLI stays.
+    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == []
+    keep = actions[-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert keep["description"] == (
+        f"Keeping agrein CLI 0.8.0 at {bin_dir / 'agrein'}: the installed agrein plugin on claude "
+        f"({scope} 0.8.0 in {project}) still runs it. To remove it, run "
+        f"'claude plugin update agrein@agrein --scope {scope}' "
+        f"(or 'claude plugin uninstall agrein@agrein --scope {scope}') in {project}; then run "
+        "'gardenia host setup'. Setup removes the CLI once no installed agrein plugin runs it."
+    )
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _agrein_commands(_read_logged_commands(log_path)) == []
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_refreshes_the_user_scoped_agrein_plugin_but_keeps_the_cli_for_a_project_copy_it_cannot_refresh(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "app"
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"agy": "0.9.0", "codex": "0.9.0"},
+        agrein_claude_entries=[
+            {"version": "0.8.0", "scope": "user"},
+            {"version": "0.8.0", "scope": "project", "projectPath": str(project)},
+        ],
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    # The user-scoped copy is refreshed (the part setup can do); the project copy is named, and the CLI stays.
+    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == _AGREIN_REFRESH_COMMANDS[2:4]
+    keep = actions[-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert f"the installed agrein plugin on claude (project 0.8.0 in {project}) still runs it." in keep["description"]
+    assert "user 0.8.0" not in keep["description"]
+    assert f"in {project}; then run 'gardenia host setup'." in keep["description"]
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _agrein_commands(_read_logged_commands(log_path)) == _AGREIN_REFRESH_COMMANDS[2:4]
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_names_every_project_and_local_agrein_copy_it_cannot_refresh(tmp_path: Path) -> None:
+    app, other = tmp_path / "app", tmp_path / "other"
+    env, bin_dir, _log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"agy": "0.9.0", "codex": "0.9.0"},
+        agrein_claude_entries=[
+            {"version": "0.9.0", "scope": "user"},
+            {"version": "0.8.0", "scope": "local", "projectPath": str(app)},
+            {"version": None, "scope": "project", "projectPath": str(other)},
+            {"version": "0.9.0", "scope": "project", "projectPath": str(tmp_path / "spare")},
+        ],
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    keep = json.loads(planned.stdout)["actions"][-1]
+    assert keep["kind"] == "skip"
+    assert (
+        f"the installed agrein plugin on claude (local 0.8.0 in {app}, project unknown version in {other}) "
+        "still runs it."
+    ) in keep["description"]
+    assert (
+        f"run 'claude plugin update agrein@agrein --scope local' (or 'claude plugin uninstall agrein@agrein --scope local') in {app}; "
+        f"run 'claude plugin update agrein@agrein --scope project' (or 'claude plugin uninstall agrein@agrein --scope project') in {other}; "
+        "then run 'gardenia host setup'."
+    ) in keep["description"]
+    assert "spare" not in keep["description"]
+
+
+@pytest.mark.parametrize("scope", ["project", "local"])
+def test_host_setup_removes_leftover_agrein_cli_when_every_scope_of_the_agrein_plugin_is_plugin_only(
+    tmp_path: Path, scope: str
+) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"agy": "0.9.0", "codex": "0.9.0"},
+        agrein_claude_entries=[
+            {"version": "0.9.0", "scope": "user"},
+            {"version": "0.9.0", "scope": scope, "projectPath": str(tmp_path / "app")},
+        ],
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _agrein_commands(_planned_commands(planned.stdout)) == [_UNINSTALL_AGREIN]
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _agrein_commands(_read_logged_commands(log_path)) == [_UNINSTALL_AGREIN]
+
+
+def test_host_setup_refreshes_the_user_scoped_agrein_plugin_then_removes_the_cli_when_the_project_copy_is_plugin_only(
+    tmp_path: Path,
+) -> None:
+    env, _bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"agy": "0.9.0", "codex": "0.9.0"},
+        agrein_claude_entries=[
+            {"version": "0.8.0", "scope": "user"},
+            {"version": "0.9.0", "scope": "project", "projectPath": str(tmp_path / "app")},
+        ],
+    )
+    expected = [*_AGREIN_REFRESH_COMMANDS[2:4], _UNINSTALL_AGREIN]
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _agrein_commands(_planned_commands(planned.stdout)) == expected
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _agrein_commands(_read_logged_commands(log_path)) == expected
+
+
+def test_host_setup_keeps_leftover_agrein_cli_while_an_agrein_plugin_from_another_marketplace_still_runs_it(
+    tmp_path: Path,
+) -> None:
+    # Setup updates ``agrein@agrein``, so a user-scoped copy installed from a fork's marketplace stays as it is.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"agy": "0.9.0", "codex": "0.9.0"},
+        agrein_claude_entries=[{"version": "0.9.0"}, {"id": "agrein@fork", "version": "0.8.0"}],
+    )
+
+    proc = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    actions = json.loads(proc.stdout)["actions"]
+    keep = actions[-1]
+    assert keep["kind"] == "skip"
+    assert "the installed agrein plugin on claude (user 0.8.0 as agrein@fork) still runs it." in keep["description"]
+    assert (
+        "run 'claude plugin update agrein@fork --scope user' (or 'claude plugin uninstall agrein@fork --scope user'); "
+        "then run 'gardenia host setup'."
+    ) in keep["description"]
+    assert _agrein_commands(_read_logged_commands(log_path)) == []
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_keeps_leftover_agrein_cli_while_codex_off_path_has_an_old_agrein_plugin_on_disk(
+    tmp_path: Path,
+) -> None:
+    # Codex keeps its plugin state on disk, so its old agrein plugin is seen even though setup cannot reach codex.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    (bin_dir / "codex").unlink()
+    args = ["host", "setup", "--json"]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == []
+    keep = actions[-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert "the installed agrein plugin on codex (0.8.0) still runs it." in keep["description"]
+    assert (
+        "To remove it, put codex on PATH so that setup can refresh the agrein plugin there, or update or uninstall "
+        "that plugin yourself; then run 'gardenia host setup'."
+    ) in keep["description"]
+
+    live = run_cli(args, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()
+
+
+@pytest.mark.parametrize(
+    "codex_version",
+    [pytest.param("0.9.0", id="plugin-only"), pytest.param(None, id="not-installed")],
+)
+def test_host_setup_removes_leftover_agrein_cli_when_codex_off_path_has_no_old_agrein_plugin(
+    tmp_path: Path, codex_version: str | None
+) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": codex_version, "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    (bin_dir / "codex").unlink()
+    args = ["host", "setup", "--json"]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _agrein_commands(_planned_commands(planned.stdout)) == [_UNINSTALL_AGREIN]
+
+    live = run_cli(args, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _agrein_commands(_read_logged_commands(log_path)) == [_UNINSTALL_AGREIN]
+
+
 def test_host_setup_keeps_leftover_agrein_cli_while_the_host_config_leaves_an_old_agrein_plugin_unmanaged(
     tmp_path: Path,
 ) -> None:

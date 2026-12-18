@@ -304,9 +304,10 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
    (`>= 0.10.0`) and `portula` (`>= 0.1.0`). `portula` also needs `tmux`, which `gardenia`
    neither installs nor checks. An `agrein` CLI is not expected any more: one found on
    `PATH` is a [leftover](#plugin-only-agrein-and-leftover-clis), reported as a `warning`
-   (component `agrein`) that names the clients whose installed agrein plugin still runs it
-   and the `gardenia host setup` command that deals with them, unless a host config defines a
-   tool of that name.
+   (component `agrein`) that names the clients, and the scope and project of a project-scoped
+   copy, whose installed agrein plugin still runs it and the command that deals with them
+   (a `gardenia host setup` run, or a `claude plugin` command for a copy setup does not
+   refresh), unless a host config defines a tool of that name.
 2. Linux `agcoord` broker status via `agc --json list --limit 1` (`30s` timeout),
    classifying `resource_bindings` into `cgroup-v2` (enforced) vs. `admission-only`
    (user mode) and distinguishing probe timeouts (`reason: "timeout"`, non-destructive
@@ -399,21 +400,39 @@ beside `portula`, but only once no installed agrein plugin still runs it:
 - Setup looks for `agrein` on `PATH` and asks both `uv` and `pipx` (`uv tool list`,
   `pipx list --short`, regardless of `--installer`) whether they installed it.
 - An installed agrein 0.8.0 plugin runs `agrein hook` on every session start, and fails once
-  the CLI is gone. Setup therefore plans the removal only when **every client that has the
-  agrein plugin installed, enabled or disabled,** either gets it refreshed earlier in the same
-  run or already runs a plugin-only version (0.9.0 or later). A client without the plugin does
-  not matter. Setup reads every client found on `PATH`, not only the `--clients` selection, and
-  a plugin whose version or list cannot be read counts as still running the CLI.
-- A target client's older agrein plugin is refreshed first even without `--upgrade`, while a
-  plugin-only one is left alone unless `--upgrade` is given. The exception is a client that the
+  the CLI is gone. Setup therefore plans the removal only when **every installed copy of the
+  agrein plugin, on every client and in every scope (`user`, `project`, and `local`), enabled
+  or disabled,** either gets refreshed earlier in the same run or already runs a plugin-only
+  version (0.9.0 or later). A client without the plugin does not matter. A copy whose version is
+  older, missing, or not a recognizable version counts as still running the CLI, and so does a
+  client whose plugin list cannot be read.
+- Setup reads every client found on `PATH`, not only the `--clients` selection. Codex keeps its
+  plugin state on disk, so Codex is read even when `codex` is not on `PATH`. Claude Code and
+  Antigravity answer only through their own `plugin list --json`, so one that is not on `PATH`
+  cannot be read and is not considered. `claude plugin list --json` reports the user copy and the
+  `project` and `local` copies that apply where it runs, so a project's own copy shows up when
+  you run `gardenia host check` or `gardenia host setup` from that project, and a copy installed
+  only for another project is not reported.
+- Setup refreshes only the user scope: `claude plugin update agrein@agrein --scope user` on Claude
+  Code. A target client's older agrein plugin is refreshed first even without `--upgrade`, while
+  a plugin-only one is left alone unless `--upgrade` is given. The exception is a client that the
   agrein [`[[plugins]]` entry](#host-tool-and-plugin-configuration-configtoml) in the host config
   leaves out of its `clients`. A failed refresh stops the run, so the CLI stays.
-- Otherwise setup keeps the CLI and plans a `skip` action for it that names the clients and
-  their plugin versions. A client left out of `--clients` needs
-  `gardenia host setup --upgrade --clients <client>`. A client whose agrein plugin the host
-  config does not manage (a `[[plugins]]` entry for `agrein` whose `clients` leave it out)
-  cannot be refreshed by setup at all: update or uninstall the plugin there yourself, or add
-  the client to `clients`. Once no client runs the CLI, the next `gardenia host setup` removes it.
+- Setup never touches a `project`, `local`, or `managed` copy, or one installed from another
+  marketplace (`agrein@<marketplace>`). While one is older than 0.9.0 or unversioned, setup keeps
+  the CLI, and the `skip` action and the `host check` remediation name the scope, the version, and
+  the project path that Claude Code reports, with the command to run in that project, either
+  `claude plugin update agrein@agrein --scope project` or
+  `claude plugin uninstall agrein@agrein --scope project` (`--scope local` for a local copy).
+  Run it there, then run `gardenia host setup` again.
+- Otherwise setup keeps the CLI and plans a `skip` action for it that names each client with
+  the scope, version, and project of the copies that still run it. A client left out of
+  `--clients` needs `gardenia host setup --upgrade --clients <client>`. A client whose agrein
+  plugin the host config does not manage (a `[[plugins]]` entry for `agrein` whose `clients` leave
+  it out) cannot be refreshed by setup at all: update or uninstall the plugin there yourself, or
+  add the client to `clients`. The same holds for a Codex that is not on `PATH` but has an old
+  agrein plugin on disk: put `codex` on `PATH`, or update or uninstall the plugin yourself. Once no
+  installed copy runs the CLI, the next `gardenia host setup` removes it.
 - The removal runs `uv tool uninstall agrein`, `pipx uninstall agrein`, or both when both list
   the CLI, as the last step of the plan. `--dry-run` shows the refreshes and the removal, or the
   kept CLI, without running anything.
@@ -423,7 +442,8 @@ beside `portula`, but only once no installed agrein plugin still runs it:
   checked like any tool, and never removed.
 
 `gardenia host check` reports the same assessment in its `warning` (component `agrein`) and in
-`host.leftover_clis.agrein.plugins`, so it shows a left-out client even under `--clients`.
+`host.leftover_clis.agrein.plugins`, which lists every installed copy with its scope, so it shows a
+left-out client even under `--clients`.
 
 Without the CLI, a stale 0.8.0 plugin is no longer detected as drifted, so refresh it with
 `gardenia host setup --upgrade`.
@@ -907,12 +927,18 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
 `host.leftover_clis` is keyed by package name and is `{}` when no retired CLI is installed. An
 entry carries `package`, `binary`, `path`, `version` (`null` when it does not answer
 `--version`), `installers`, the subset of `["uv", "pipx"]` that lists the package, and
-`plugins`, which maps every client found on `PATH` to the state of its installed copy of the
-package's plugin: `status` (`absent` when it is not installed, `plugin-only` for 0.9.0 or
-later, `legacy` for an older or unversioned copy that still runs the CLI, or `unknown` with an
-`error` when the client's plugins could not be read), `version`, `enabled`, and `managed`
-(whether the host config lets setup manage the plugin on that client). For the `agrein` CLI left
-by 0.8.0 it is paired with a `warning` finding in the `host` scope whose component is `agrein`.
+`plugins`, which maps every client that could be read (each one found on `PATH`, and Codex from its
+on-disk state even when `codex` is not on `PATH`) to the state of its installed copies of the
+package's plugin: `status` (`absent` when none is installed, `plugin-only` when every copy is
+0.9.0 or later, `legacy` when any copy is older or unversioned and so still runs the CLI, or
+`unknown` with an `error` when the client's plugins could not be read), `managed` (whether the
+host config lets setup manage the plugin on that client), `on_path` (whether the client's binary is
+on `PATH`), and `entries`, one object for each installed copy in every scope the client reports: `id`
+(as the client lists it), `scope` (`user` for Codex and Antigravity; Claude Code also reports
+`project`, `local`, and `managed`), `version` (`null` when unreadable), `enabled`, `project_path` (the
+project of a `project` or `local` copy, `null` otherwise), and the copy's own `status` (`plugin-only` or
+`legacy`). For the `agrein` CLI left by 0.8.0 it is paired with a `warning` finding in the `host`
+scope whose component is `agrein`.
 `repo.tracked.agrein_toml` and `repo.local_state.agrein_store` are no longer reported: leftover
 agrein files appear only as `repo`-scope `warning` findings with the components `agrein-toml` and
 `agrein-store`.
