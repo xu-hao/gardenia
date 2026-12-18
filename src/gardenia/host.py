@@ -16,6 +16,8 @@ import tomllib
 from typing import Any, Mapping, Sequence
 
 from gardenia import __version__
+from gardenia.clients import ADAPTERS, PluginListings
+from gardenia.models import PACKAGE_TARGET_RE, SCP_SOURCE_RE, classify_source
 from gardenia.models import (
     BUILTIN_PLUGINS,
     BUILTIN_TOOLS,
@@ -53,15 +55,6 @@ _INSTALLERS = ("uv", "pipx")
 HOST_CONFIG_KEYS = frozenset({"tools", "plugins"})
 HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_version", "linux_only"})
 HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli"})
-
-_LOCAL_PREFIXES = ("/", "./", "../", "~/")
-_GIT_URL_PREFIXES = ("git+ssh://", "git+https://", "git+file://", "ssh://", "https://", "file://")
-_SCP_SOURCE_RE = re.compile(r"^(?P<user>[A-Za-z0-9._-]+)@(?P<host>[A-Za-z0-9.-]+):(?P<path>[^/].*)$")
-_GITHUB_SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
-_PACKAGE_TARGET_RE = re.compile(
-    r"^(?P<dist>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,-]+\])?(?:(?:[<>]=?|[=!~]=)[A-Za-z0-9.*+!,<>=~-]+)?$"
-)
-
 
 def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return dict(os.environ if env is None else env)
@@ -135,26 +128,6 @@ def effective_host_config_path(env: Mapping[str, str] | None = None) -> Path:
     return _effective_home(effective_env) / ".config" / "gardenia" / "config.toml"
 
 
-def _classify_source(value: str) -> str | None:
-    """Classify an install source as ``local``, ``git``, ``scp``, ``github``, or ``package``."""
-
-    if value.startswith("-") or any(ord(char) < 32 for char in value):
-        return None
-    if value in (".", "..", "~") or value.startswith(_LOCAL_PREFIXES):
-        return "local"
-    if any(char.isspace() for char in value):
-        return None
-    if value.startswith(_GIT_URL_PREFIXES):
-        return "git"
-    if _SCP_SOURCE_RE.match(value):
-        return "scp"
-    if _GITHUB_SOURCE_RE.match(value):
-        return "github"
-    if _PACKAGE_TARGET_RE.match(value):
-        return "package"
-    return None
-
-
 def _resolve_local_source(value: str, *, config_dir: Path, env: Mapping[str, str]) -> str:
     path = _expand_user(value, env)
     if not path.is_absolute():
@@ -170,7 +143,7 @@ def _tool_install_target(value: str, kind: str, *, config_dir: Path, env: Mappin
     if kind == "github":
         return f"git+https://github.com/{value.removesuffix('.git')}.git"
     if kind == "scp":
-        match = _SCP_SOURCE_RE.match(value)
+        match = SCP_SOURCE_RE.match(value)
         assert match is not None
         return f"git+ssh://{match['user']}@{match['host']}/{match['path']}"
     if kind == "git" and (value.startswith("ssh://") or (value.startswith("https://") and value.endswith(".git"))):
@@ -230,7 +203,7 @@ def _parse_tool_entry(
     for key in ("install_target", "package"):
         if key in item:
             value = _config_string(item, key, path)
-            kind = _classify_source(value)
+            kind = classify_source(value)
             if kind is None:
                 raise _config_error(
                     path,
@@ -269,7 +242,7 @@ def _parse_plugin_entry(
     changes: dict[str, Any] = {}
     if "source" in item:
         value = _config_string(item, "source", path)
-        kind = _classify_source(value)
+        kind = classify_source(value)
         if kind not in ("local", "git", "scp", "github"):
             raise _config_error(
                 path,
@@ -790,420 +763,6 @@ def _inspect_agcoord_broker(
     }
 
 
-def _read_json_version(manifest_path: Path) -> str | None:
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    raw = data.get("version")
-    return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
-
-
-def _read_codex_config(
-    home: Path, findings: list[Finding]
-) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-    """Read the ``marketplaces`` and ``plugins`` tables of Codex's ``config.toml``, with the error if it fails."""
-
-    config_path = home / ".codex" / "config.toml"
-    marketplaces: dict[str, Any] = {}
-    plugins_cfg: dict[str, Any] = {}
-    config_error: str | None = None
-
-    if config_path.is_file():
-        try:
-            parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            config_error = str(exc)
-            findings.append(
-                Finding(
-                    scope="host",
-                    severity="error",
-                    component="codex",
-                    message=f"Could not parse Codex configuration at {config_path}: {exc}",
-                    remediation=f"Fix TOML syntax in {config_path}",
-                )
-            )
-        else:
-            if isinstance(parsed.get("marketplaces"), dict):
-                marketplaces = parsed["marketplaces"]
-            if isinstance(parsed.get("plugins"), dict):
-                plugins_cfg = parsed["plugins"]
-    return marketplaces, plugins_cfg, config_error
-
-
-def _codex_cached_version(home: Path, marketplace: str, pkg: str) -> tuple[str, Path] | None:
-    """Return the highest readable version Codex cached for plugin ``pkg`` of ``marketplace``, with its manifest.
-
-    Codex caches ``plugins/cache/<marketplace>/<plugin>/<version>/plugin.json``; a version that does not parse is
-    ignored, and a marketplace name that is not one path component names no cache directory.
-    """
-
-    if marketplace in ("", ".", "..") or "/" in marketplace or "\\" in marketplace:
-        return None
-    cache_dir = home / ".codex" / "plugins" / "cache" / marketplace / pkg
-    cached_versions: list[tuple[tuple[int, int, int, int, str], str, Path]] = []
-    if cache_dir.is_dir():
-        for child in sorted(cache_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            manifest = child / "plugin.json"
-            if not manifest.is_file():
-                continue
-            ver = _read_json_version(manifest)
-            parsed_ver = parse_version(ver)
-            if ver and parsed_ver is not None:
-                cached_versions.append((parsed_ver, ver, manifest))
-    if not cached_versions:
-        return None
-    _, version, manifest = max(cached_versions, key=lambda item: item[0])
-    return version, manifest
-
-
-def _codex_plugin_state(
-    home: Path, pkg: str, marketplaces: Mapping[str, Any], plugins_cfg: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Describe plugin ``<pkg>@<pkg>`` from Codex's configuration, its cached manifests, and the marketplace clone."""
-
-    entry = plugins_cfg.get(f"{pkg}@{pkg}")
-    configured = isinstance(entry, dict)
-    enabled = bool(entry.get("enabled", True)) if configured else False
-
-    version: str | None = None
-    version_source: str | None = None
-    install_path: str | None = None
-    cached = _codex_cached_version(home, pkg, pkg)
-    if cached is not None:
-        version, manifest = cached
-        version_source = str(manifest)
-        install_path = str(manifest.parent)
-    else:
-        tmp_manifest = home / ".codex" / ".tmp" / "marketplaces" / pkg / "plugin.json"
-        if tmp_manifest.is_file():
-            ver = _read_json_version(tmp_manifest)
-            if ver:
-                version = ver
-                version_source = str(tmp_manifest)
-
-    return {
-        "installed": configured,
-        "enabled": enabled,
-        "version": version,
-        "scope": "user" if configured else None,
-        "marketplace_present": pkg in marketplaces,
-        "version_source": version_source,
-        "install_path": install_path,
-    }
-
-
-def _inspect_codex_plugins(
-    home: Path,
-    findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Read Codex plugin configuration and cached manifests without running interactive TUI."""
-
-    marketplaces, plugins_cfg, config_error = _read_codex_config(home, findings)
-    results = {spec.name: _codex_plugin_state(home, spec.name, marketplaces, plugins_cfg) for spec in specs}
-    return results, config_error
-
-
-def _optional_path(value: Any) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
-
-
-def _optional_text(value: Any) -> str | None:
-    return value.strip() if isinstance(value, str) and value.strip() else None
-
-
-# ``plugin list --json`` of one client, keyed by client name and binary path: a client's own answer (``None`` and
-# an error when it failed) is reused instead of running the client again to read the same list.
-_PluginListings = dict[tuple[str, str], tuple[list[Any] | None, str | None]]
-
-
-def _agy_plugin_list(
-    binary_path: str,
-    env: Mapping[str, str],
-    findings: list[Finding],
-) -> tuple[list[Any] | None, str | None]:
-    """Return the entries of ``agy plugin list --json``, or ``(None, error)`` after recording a finding."""
-
-    result = run_cmd([binary_path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
-    if not result.ok:
-        detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
-        findings.append(
-            Finding(
-                scope="host",
-                severity="error",
-                component="agy",
-                message=f"Could not list Antigravity plugins via 'agy plugin list --json': {detail}",
-                remediation="agy plugin list --json",
-            )
-        )
-        return None, detail
-
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        findings.append(
-            Finding(
-                scope="host",
-                severity="error",
-                component="agy",
-                message=f"Invalid JSON returned by 'agy plugin list --json': {exc}",
-                remediation="agy plugin list --json",
-            )
-        )
-        return None, str(exc)
-
-    entries = payload.get("plugins") if isinstance(payload, dict) else payload
-    if not isinstance(entries, list):
-        msg = "Unexpected JSON structure from 'agy plugin list --json' (expected list)."
-        findings.append(
-            Finding(
-                scope="host",
-                severity="error",
-                component="agy",
-                message=msg,
-                remediation="agy plugin list --json",
-            )
-        )
-        return None, msg
-    return entries, None
-
-
-def _inspect_agy_plugins(
-    binary_path: str,
-    env: Mapping[str, str],
-    findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-    listings: _PluginListings | None = None,
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    entries, error = _plugin_listing("agy", binary_path, env, findings, listings)
-    if entries is None:
-        return {}, error
-
-    by_name: dict[str, dict[str, Any]] = {}
-    for item in entries:
-        if isinstance(item, dict) and isinstance(item.get("name"), str):
-            by_name[item["name"]] = item
-
-    results: dict[str, dict[str, Any]] = {}
-    for pkg in [spec.name for spec in specs]:
-        entry = by_name.get(pkg)
-        if entry is None:
-            results[pkg] = {
-                "installed": False,
-                "enabled": False,
-                "version": None,
-                "scope": None,
-            }
-        else:
-            raw_version = entry.get("version")
-            results[pkg] = {
-                "installed": True,
-                "enabled": bool(entry.get("enabled", True)),
-                "version": str(raw_version).strip() if isinstance(raw_version, str) and raw_version.strip() else None,
-                "scope": "user",
-                "install_path": _optional_path(entry.get("path")),
-            }
-    return results, None
-
-
-def _claude_plugin_list(
-    binary_path: str,
-    env: Mapping[str, str],
-    findings: list[Finding],
-) -> tuple[list[Any] | None, str | None]:
-    """Return the entries of ``claude plugin list --json``, or ``(None, error)`` after recording a finding."""
-
-    result = run_cmd([binary_path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
-    if not result.ok:
-        detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
-        findings.append(
-            Finding(
-                scope="host",
-                severity="error",
-                component="claude",
-                message=f"Could not list Claude Code plugins via 'claude plugin list --json': {detail}",
-                remediation="claude plugin list --json",
-            )
-        )
-        return None, detail
-
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        findings.append(
-            Finding(
-                scope="host",
-                severity="error",
-                component="claude",
-                message=f"Invalid JSON returned by 'claude plugin list --json': {exc}",
-                remediation="claude plugin list --json",
-            )
-        )
-        return None, str(exc)
-
-    entries = payload.get("plugins") if isinstance(payload, dict) else payload
-    if not isinstance(entries, list):
-        msg = "Unexpected JSON structure from 'claude plugin list --json' (expected list)."
-        findings.append(
-            Finding(
-                scope="host",
-                severity="error",
-                component="claude",
-                message=msg,
-                remediation="claude plugin list --json",
-            )
-        )
-        return None, msg
-    return entries, None
-
-
-def _plugin_listing(
-    client: str,
-    binary_path: str,
-    env: Mapping[str, str],
-    findings: list[Finding],
-    listings: _PluginListings | None,
-) -> tuple[list[Any] | None, str | None]:
-    """Run a client's ``plugin list --json`` once per binary when ``listings`` is given, as ``(entries, error)``."""
-
-    key = (client, binary_path)
-    if listings is not None and key in listings:
-        return listings[key]
-    read = _agy_plugin_list if client == "agy" else _claude_plugin_list
-    result = read(binary_path, env, findings)
-    if listings is not None:
-        listings[key] = result
-    return result
-
-
-def _claude_plugin_candidates(entries: list[Any], pkg: str) -> list[dict[str, Any]]:
-    """Every listed entry of plugin ``pkg``, from any marketplace and in any scope."""
-
-    exact_id = f"{pkg}@{pkg}"
-    return [
-        item
-        for item in entries
-        if isinstance(item, dict)
-        and (item.get("id") == exact_id or str(item.get("id", "")).startswith(f"{pkg}@"))
-    ]
-
-
-def _inspect_claude_plugins(
-    binary_path: str,
-    env: Mapping[str, str],
-    findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-    listings: _PluginListings | None = None,
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    entries, error = _plugin_listing("claude", binary_path, env, findings, listings)
-    if entries is None:
-        return {}, error
-
-    results: dict[str, dict[str, Any]] = {}
-    for pkg in [spec.name for spec in specs]:
-        exact_id = f"{pkg}@{pkg}"
-        candidates = _claude_plugin_candidates(entries, pkg)
-        # Prefer exact id + user scope when multiple entries exist.
-        candidates.sort(
-            key=lambda item: (
-                item.get("id") == exact_id,
-                item.get("scope") == "user",
-                bool(item.get("enabled", False)),
-            ),
-            reverse=True,
-        )
-        entry = candidates[0] if candidates else None
-        if entry is None:
-            results[pkg] = {
-                "installed": False,
-                "enabled": False,
-                "version": None,
-                "scope": None,
-            }
-        else:
-            raw_version = entry.get("version")
-            results[pkg] = {
-                "installed": True,
-                "enabled": bool(entry.get("enabled", True)),
-                "version": str(raw_version).strip() if isinstance(raw_version, str) and raw_version.strip() else None,
-                "scope": str(entry.get("scope")) if entry.get("scope") is not None else None,
-                "install_path": _optional_path(entry.get("installPath")),
-            }
-    return results, None
-
-
-def _marketplace_source(plugin: PluginSpec) -> str:
-    """Return the ``claude`` / ``codex`` ``plugin marketplace add`` argument."""
-
-    return plugin.source.removeprefix("git+")
-
-
-def _agy_source(plugin: PluginSpec) -> str:
-    """Return the ``agy plugin install`` argument."""
-
-    if _classify_source(plugin.source) == "github":
-        return f"https://github.com/{plugin.source}"
-    return plugin.source.removeprefix("git+")
-
-
-def _agy_needs_git_staging(source: str) -> bool:
-    kind = _classify_source(source)
-    if kind in ("local", "github"):
-        return False
-    url = source.removeprefix("git+")
-    return not bool(re.fullmatch(r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", url) and not url.endswith(".git"))
-
-
-def _agy_git_clone_url(plugin: PluginSpec) -> str:
-    return plugin.source.removeprefix("git+")
-
-
-def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool) -> str:
-    source = shlex.quote(_agy_git_clone_url(plugin))
-    uninstall = f"agy plugin uninstall {shlex.quote(plugin.name)} && " if refresh else ""
-    return (
-        "(stage=$(mktemp -d) || exit; trap 'rm -rf \"$stage\"' EXIT; "
-        f'git clone --depth 1 {source} "$stage/repo" && '
-        f'{uninstall}agy plugin install "$stage/repo")'
-    )
-
-
-def _plugin_install_remediation(client: str, plugin: PluginSpec) -> str:
-    pkg = plugin.name
-    if client == "agy":
-        if _agy_needs_git_staging(plugin.source):
-            return _agy_staged_remediation(plugin, refresh=False)
-        return f"agy plugin install {_agy_source(plugin)}"
-    source = _marketplace_source(plugin)
-    if client == "claude":
-        return f"claude plugin marketplace add {source} && claude plugin install {pkg}@{pkg} --scope user"
-    return f"codex plugin marketplace add {source} && codex plugin add {pkg}@{pkg}"
-
-
-def _plugin_upgrade_remediation(client: str, plugin: PluginSpec) -> str:
-    pkg = plugin.name
-    if client == "agy":
-        if _agy_needs_git_staging(plugin.source):
-            return _agy_staged_remediation(plugin, refresh=True)
-        return f"agy plugin uninstall {pkg} && agy plugin install {_agy_source(plugin)}"
-    if client == "claude":
-        return f"claude plugin marketplace update {pkg} && claude plugin update {pkg}@{pkg} --scope user"
-    return f"codex plugin marketplace upgrade {pkg} && codex plugin add {pkg}@{pkg}"
-
-
-def _plugin_enable_remediation(client: str, pkg: str) -> str:
-    if client == "agy":
-        return f"agy plugin enable {pkg}"
-    if client == "claude":
-        return f"claude plugin enable {pkg}@{pkg}"
-    return f"Enable [plugins.\"{pkg}@{pkg}\"] in ~/.codex/config.toml or run: codex plugin add {pkg}@{pkg}"
-
-
 def _evaluate_client_plugins(
     client: str,
     plugins: dict[str, dict[str, Any]],
@@ -1223,7 +782,7 @@ def _evaluate_client_plugins(
                     severity="error",
                     component=f"{client}:{pkg}",
                     message=f"User-scoped plugin '{pkg}' is not installed for client '{client}'.",
-                    remediation=_plugin_install_remediation(client, spec),
+                    remediation=ADAPTERS[client].install_remediation(spec),
                 )
             )
             continue
@@ -1234,7 +793,7 @@ def _evaluate_client_plugins(
                     severity="warning",
                     component=f"{client}:{pkg}",
                     message=f"User-scoped plugin '{pkg}' is installed but disabled in client '{client}'.",
-                    remediation=_plugin_enable_remediation(client, pkg),
+                    remediation=ADAPTERS[client].enable_remediation(pkg),
                 )
             )
         if spec.cli is not None:
@@ -1250,7 +809,7 @@ def _evaluate_client_plugins(
                             f"Version drift in client '{client}' for '{pkg}': "
                             f"plugin is {plugin_ver} while host CLI is {cli_ver}."
                         ),
-                        remediation=_plugin_upgrade_remediation(client, spec),
+                        remediation=ADAPTERS[client].upgrade_remediation(spec),
                     )
                 )
 
@@ -1263,15 +822,12 @@ def _inspect_client_plugins(
     env: Mapping[str, str],
     findings: list[Finding],
     specs: tuple[PluginSpec, ...],
-    listings: _PluginListings | None = None,
+    listings: PluginListings | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Read ``specs`` from one client's plugins (read-only), returning ``(plugins, error)``."""
+    """Read specs from one client's plugins (read-only) through its adapter, returning (plugins, error)."""
 
-    if client == "codex":
-        return _inspect_codex_plugins(home, findings, specs)
-    if client == "agy":
-        return _inspect_agy_plugins(path, env, findings, specs, listings)
-    return _inspect_claude_plugins(path, env, findings, specs, listings)
+    return ADAPTERS[client].inspect_plugins(path, env=env, home=home, findings=findings, specs=specs, listings=listings)
+
 
 
 def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux: bool, with_agcoord: bool) -> bool:
@@ -1283,48 +839,12 @@ def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux
     return cli is not None and not _tool_applies(cli, is_linux=is_linux, with_agcoord=with_agcoord)
 
 
-def _plugin_copy(
-    identifier: str, scope: str | None, version: Any, enabled: Any, project_path: str | None
-) -> dict[str, Any]:
-    return {
-        "id": identifier,
-        "scope": scope,
-        "version": _optional_text(version),
-        "enabled": bool(enabled),
-        "project_path": project_path,
-    }
-
-
 def _copy_status(retired: RetiredCliSpec, version: str | None) -> str:
     """``plugin-only`` from the first version that no longer calls the retired CLI, else ``legacy`` (incl. unreadable)."""
 
     if retired.plugin_only_from is not None and version_lt(version, retired.plugin_only_from) is False:
         return "plugin-only"
     return "legacy"
-
-
-def _codex_plugin_copies(home: Path, spec: PluginSpec) -> tuple[list[dict[str, Any]], str | None]:
-    """Read every ``<plugin>@<marketplace>`` entry of the ``plugins`` table in Codex's ``config.toml``.
-
-    Setup installs and refreshes only ``<plugin>@<plugin>``, so an entry from another marketplace is a copy it
-    never refreshes. The version of an entry from another marketplace is the one cached in that marketplace's
-    own directory, and is unknown (so counts as legacy) when there is none.
-    """
-
-    pkg = spec.name
-    marketplaces, plugins_cfg, error = _read_codex_config(home, [])
-    copies = []
-    for plugin_id, entry in plugins_cfg.items():
-        if not plugin_id.startswith(f"{pkg}@") or not isinstance(entry, dict):
-            continue
-        marketplace = plugin_id[len(pkg) + 1 :]
-        if marketplace == pkg:
-            version = _codex_plugin_state(home, pkg, marketplaces, plugins_cfg)["version"]
-        else:
-            cached = _codex_cached_version(home, marketplace, pkg)
-            version = cached[0] if cached else None
-        copies.append(_plugin_copy(plugin_id, "user", version, entry.get("enabled", True), None))
-    return copies, error
 
 
 def _plugin_copies(
@@ -1334,44 +854,16 @@ def _plugin_copies(
     home: Path,
     env: Mapping[str, str],
     spec: PluginSpec,
-    listings: _PluginListings | None,
+    listings: PluginListings | None,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Read every installed copy of plugin ``spec`` on one client, in every scope it reports, as ``(copies, error)``.
+    """Read every installed copy of plugin spec on one client, in every scope it reports, as (copies, error).
 
-    Unlike the stack-wide inspection, which keeps one entry per plugin, this lists them all: a project-scoped
-    copy still registers its hooks for sessions in that project when a user-scoped copy is newer, and Codex
-    lists the copies installed from every marketplace, not only ``<plugin>@<plugin>``.
+    Unlike the stack-wide inspection, which keeps one entry per plugin, this lists them all. The adapter
+    decides which entries are copies of the plugin.
     """
 
-    pkg = spec.name
-    if client == "codex":
-        # Codex keeps its plugin state on disk, so reading it needs no binary.
-        return _codex_plugin_copies(home, spec)
-    if path is None:
-        return [], "not-on-path"
-    if client == "agy":
-        listed, error = _plugin_listing("agy", path, env, [], listings)
-        if listed is None:
-            return [], error
-        return [
-            _plugin_copy(pkg, "user", item.get("version"), item.get("enabled", True), None)
-            for item in listed
-            if isinstance(item, dict) and item.get("name") == pkg
-        ], None
-    listed, error = _plugin_listing("claude", path, env, [], listings)
-    if listed is None:
-        return [], error
-    return [
-        _plugin_copy(
-            str(item.get("id")),
-            # A copy that reports no scope is not known to be a user-scoped one: setup would not refresh it.
-            _optional_text(item.get("scope")),
-            item.get("version"),
-            item.get("enabled", True),
-            _optional_path(item.get("projectPath")),
-        )
-        for item in _claude_plugin_candidates(listed, pkg)
-    ], None
+    return ADAPTERS[client].copies_of(path, env=env, home=home, spec=spec, listings=listings)
+
 
 
 def _retired_plugin_clients(
@@ -1380,7 +872,7 @@ def _retired_plugin_clients(
     config: HostConfig,
     home: Path,
     env: Mapping[str, str],
-    listings: _PluginListings | None = None,
+    listings: PluginListings | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Report, per client, every installed copy of the retired CLI's plugin and whether it may still call the CLI.
 
@@ -1399,7 +891,7 @@ def _retired_plugin_clients(
     report: dict[str, dict[str, Any]] = {}
     for client in SUPPORTED_CLIENTS:
         path = _which(client, env)
-        if path is None and client != "codex":
+        if path is None and ADAPTERS[client].needs_binary:
             continue
         copies, error = _plugin_copies(client, path, home=home, env=env, spec=spec, listings=listings)
         entries = [{**copy, "status": _copy_status(retired, copy["version"])} for copy in copies]
@@ -1426,17 +918,10 @@ def _retired_plugin_clients(
 
 
 def _setup_refreshes(client: str, entry: Mapping[str, Any], plugin: str) -> bool:
-    """Whether refreshing ``plugin`` on ``client`` replaces this installed copy.
+    """Whether refreshing plugin on client replaces this installed copy. Each adapter decides."""
 
-    Setup refreshes ``<plugin>@<plugin>`` and nothing else. On Claude Code that is its user-scoped copy
-    (``claude plugin update <plugin>@<plugin> --scope user``), so a copy in any other scope, or in none, stays as
-    it is; on Codex it is the entry from the ``<plugin>`` marketplace. A copy installed from another marketplace
-    is never refreshed. Antigravity keeps one copy of each plugin, which setup reinstalls.
-    """
+    return ADAPTERS[client].refreshes(entry, plugin)
 
-    if client == "agy":
-        return True
-    return entry["id"] == f"{plugin}@{plugin}" and (client == "codex" or entry["scope"] == "user")
 
 
 def _setup_refresh_needed(client: str, record: Mapping[str, Any], plugin: str) -> bool:
@@ -1553,37 +1038,6 @@ def _blocker_clause(plugin: str, blockers: Sequence[_Blocker]) -> str:
     return "; ".join(clauses)
 
 
-def _unrefreshed_copy_step(client: str, entry: Mapping[str, Any]) -> str:
-    """The step that updates or removes an installed copy of a plugin on a client, which setup does not refresh."""
-
-    scope, identifier = entry["scope"], entry["id"]
-    if client == "codex":
-        # Codex has no per-plugin update: adding the plugin again after upgrading its marketplace refreshes it.
-        marketplace = identifier.partition("@")[2]
-        return (
-            f"run 'codex plugin marketplace upgrade {marketplace}' and 'codex plugin add {identifier}' "
-            f"(or 'codex plugin remove {identifier}')"
-        )
-    if scope is None:
-        return (
-            f"update or remove the copy of {identifier} that 'claude plugin list --json' reports without a scope "
-            "yourself"
-        )
-    if scope == "managed":
-        # An administrator installs a managed copy: it can be updated here but only they can remove it.
-        return f"run 'claude plugin update {identifier} --scope managed', or ask whoever manages it to remove it"
-    if scope not in ("user", "project", "local"):
-        return f"update or remove the {scope}-scoped copy of {identifier} yourself"
-    step = (
-        f"run 'claude plugin update {identifier} --scope {scope}' "
-        f"(or 'claude plugin uninstall {identifier} --scope {scope}')"
-    )
-    if scope != "user":
-        # Claude Code acts on the project it runs in, so the command belongs in the project that owns the copy.
-        step += f" in {entry['project_path'] or 'the project that uses it'}"
-    return step
-
-
 def _blocker_steps(
     plugin: str,
     blockers: Sequence[_Blocker],
@@ -1622,7 +1076,7 @@ def _blocker_steps(
             "uninstall that plugin yourself"
         )
     steps.extend(
-        _unrefreshed_copy_step(blocker.client, blocker.entry)
+        ADAPTERS[blocker.client].unrefreshed_copy_step(blocker.entry)
         for blocker in blockers
         if blocker.kind == "scope" and blocker.entry
     )
@@ -1887,7 +1341,7 @@ def check_host(
 
     clients_report: dict[str, dict[str, Any]] = {}
     # The leftover-CLI assessment below reads these same lists again, so each client answers once.
-    listings: _PluginListings = {}
+    listings: PluginListings = {}
     if not target_clients:
         findings.append(
             Finding(
@@ -2003,7 +1457,7 @@ def _select_installer(installer: str, env: Mapping[str, str]) -> str:
 
 def _uv_upgrade_command(spec: CliSpec) -> list[str]:
     command = ["uv", "tool", "install", "--upgrade"]
-    if _classify_source(spec.target) == "local":
+    if classify_source(spec.target) == "local":
         # A local checkout can change without a version bump, so force a rebuild.
         command.append("--reinstall")
     return [*command, spec.target]
@@ -2012,7 +1466,7 @@ def _uv_upgrade_command(spec: CliSpec) -> list[str]:
 def _distribution_name(spec: CliSpec) -> str:
     """Return the name ``pipx upgrade`` knows an installed tool by."""
 
-    match = _PACKAGE_TARGET_RE.match(spec.target)
+    match = PACKAGE_TARGET_RE.match(spec.target)
     return match["dist"] if match else spec.name
 
 
@@ -2193,7 +1647,7 @@ def setup_host(
                 f"broker; a client on a newer minor line cannot reach it. {pair_hint}",
                 exit_code=2,
             )
-        if agc_spec.target != _distribution_name(agc_spec) or _classify_source(agc_spec.target) != "package":
+        if agc_spec.target != _distribution_name(agc_spec) or classify_source(agc_spec.target) != "package":
             if agc_state["installed"] and agc_state["status"] == "ok" and not version_mismatch:
                 held_skip = True
             else:
@@ -2408,8 +1862,6 @@ def setup_host(
                 )
                 continue
             pinfo = client_plugins.get(pkg, {})
-            installed = bool(pinfo.get("installed"))
-            enabled = bool(pinfo.get("enabled"))
             plugin_ver = pinfo.get("version")
             cli_ver = cli_versions.get(plugin.cli) if plugin.cli is not None else None
             drifted = bool(cli_ver and plugin_ver and cli_ver != plugin_ver)
@@ -2418,204 +1870,9 @@ def setup_host(
             record = retiring_plugins.get(pkg, {}).get(client)
             still_calls_cli = record is not None and _setup_refresh_needed(client, record, pkg)
             needs_refresh = upgrade or drifted or plugin.cli in changed_clis or still_calls_cli
-
-            if client == "agy":
-                url = _agy_source(plugin)
-                if (not installed or needs_refresh) and _agy_needs_git_staging(plugin.source):
-                    stage = "<temporary checkout>/repo"
-                    clone = PlannedAction(
-                        kind="command", component=f"agy:{pkg}",
-                        description=f"Shallow-clone the source for Antigravity plugin '{pkg}' into a temporary checkout.",
-                        command=["git", "clone", "--depth", "1", _agy_git_clone_url(plugin), stage],
-                    )
-                    install = PlannedAction(
-                        kind="command", component=f"agy:{pkg}",
-                        description=f"Install Antigravity plugin '{pkg}' from the temporary checkout.",
-                        command=["agy", "plugin", "install", stage],
-                    )
-                    actions.append(clone)
-                    if installed:
-                        actions.append(PlannedAction(
-                            kind="command", component=f"agy:{pkg}",
-                            description=f"Remove previous Antigravity plugin '{pkg}' before reinstall.",
-                            command=["agy", "plugin", "uninstall", pkg],
-                        ))
-                    actions.append(install)
-                    staged_actions.append((clone, install, pkg))
-                elif not installed:
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"agy:{pkg}",
-                            description=f"Install Antigravity plugin '{pkg}'.",
-                            command=["agy", "plugin", "install", url],
-                        )
-                    )
-                elif needs_refresh:
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"agy:{pkg}",
-                            description=f"Remove previous Antigravity plugin '{pkg}' before reinstall.",
-                            command=["agy", "plugin", "uninstall", pkg],
-                        )
-                    )
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"agy:{pkg}",
-                            description=f"Reinstall Antigravity plugin '{pkg}' from {url}.",
-                            command=["agy", "plugin", "install", url],
-                        )
-                    )
-                elif not enabled:
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"agy:{pkg}",
-                            description=f"Enable Antigravity plugin '{pkg}'.",
-                            command=["agy", "plugin", "enable", pkg],
-                        )
-                    )
-                else:
-                    actions.append(
-                        PlannedAction(
-                            kind="skip",
-                            component=f"agy:{pkg}",
-                            description=f"Antigravity plugin '{pkg}' ({plugin_ver or 'installed'}) is up to date.",
-                            status="skipped",
-                        )
-                    )
-            elif client == "claude":
-                plugin_id = f"{pkg}@{pkg}"
-                source = _marketplace_source(plugin)
-                if not installed:
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"claude:{pkg}",
-                            description=f"Register Claude Code marketplace '{source}'.",
-                            command=["claude", "plugin", "marketplace", "add", source],
-                        )
-                    )
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"claude:{pkg}",
-                            description=f"Install Claude Code user plugin '{plugin_id}'.",
-                            command=["claude", "plugin", "install", plugin_id, "--scope", "user"],
-                        )
-                    )
-                elif needs_refresh:
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"claude:{pkg}",
-                            description=f"Refresh Claude Code marketplace '{pkg}'.",
-                            command=["claude", "plugin", "marketplace", "update", pkg],
-                        )
-                    )
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"claude:{pkg}",
-                            description=f"Update Claude Code user plugin '{plugin_id}'.",
-                            command=["claude", "plugin", "update", plugin_id, "--scope", "user"],
-                        )
-                    )
-                # Updating a disabled plugin leaves it disabled, so enable it after any refresh. Setup touches only
-                # the user scope, so a copy that exists only in another scope, or in none that Claude Code reports,
-                # is left as it is.
-                if installed and not enabled and pinfo.get("scope") == "user":
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"claude:{pkg}",
-                            description=f"Enable Claude Code plugin '{plugin_id}'.",
-                            command=["claude", "plugin", "enable", plugin_id],
-                        )
-                    )
-                elif installed and not enabled:
-                    scope = pinfo.get("scope")
-                    where = f"{scope} scope" if scope else "a scope that Claude Code does not report"
-                    actions.append(
-                        PlannedAction(
-                            kind="skip",
-                            component=f"claude:{pkg}",
-                            description=(
-                                f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is disabled in "
-                                f"{where}; setup touches only the user scope, so it stays disabled."
-                            ),
-                            status="skipped",
-                        )
-                    )
-                elif installed and not needs_refresh:
-                    actions.append(
-                        PlannedAction(
-                            kind="skip",
-                            component=f"claude:{pkg}",
-                            description=f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date.",
-                            status="skipped",
-                        )
-                    )
-            elif client == "codex":
-                plugin_id = f"{pkg}@{pkg}"
-                marketplace_present = bool(pinfo.get("marketplace_present"))
-                source = _marketplace_source(plugin)
-                if not installed:
-                    if not marketplace_present:
-                        actions.append(
-                            PlannedAction(
-                                kind="command",
-                                component=f"codex:{pkg}",
-                                description=f"Register Codex marketplace '{source}'.",
-                                command=["codex", "plugin", "marketplace", "add", source],
-                            )
-                        )
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"codex:{pkg}",
-                            description=f"Install Codex plugin '{plugin_id}'.",
-                            command=["codex", "plugin", "add", plugin_id],
-                        )
-                    )
-                elif needs_refresh:
-                    if marketplace_present:
-                        actions.append(
-                            PlannedAction(
-                                kind="command",
-                                component=f"codex:{pkg}",
-                                description=f"Upgrade Codex marketplace '{pkg}'.",
-                                command=["codex", "plugin", "marketplace", "upgrade", pkg],
-                            )
-                        )
-                    else:
-                        actions.append(
-                            PlannedAction(
-                                kind="command",
-                                component=f"codex:{pkg}",
-                                description=f"Register Codex marketplace '{source}'.",
-                                command=["codex", "plugin", "marketplace", "add", source],
-                            )
-                        )
-                    actions.append(
-                        PlannedAction(
-                            kind="command",
-                            component=f"codex:{pkg}",
-                            description=f"Refresh Codex plugin '{plugin_id}'.",
-                            command=["codex", "plugin", "add", plugin_id],
-                        )
-                    )
-                else:
-                    actions.append(
-                        PlannedAction(
-                            kind="skip",
-                            component=f"codex:{pkg}",
-                            description=f"Codex plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date.",
-                            status="skipped",
-                        )
-                    )
+            new_actions, new_staged = ADAPTERS[client].plan_plugin(plugin, pinfo, needs_refresh=needs_refresh)
+            actions.extend(new_actions)
+            staged_actions.extend(new_staged)
 
     # 4. Optional host agroute reserve configuration.
     rendered_reserve_toml: str | None = None
@@ -2715,20 +1972,19 @@ class HostInventory:
         self._clis: dict[tuple[str, bool], tuple[dict[str, Any], list[Finding]]] = {}
 
     def client_plugins(self, client: str) -> tuple[dict[str, dict[str, Any]], str | None, list[Finding]]:
-        """Return ``(plugins, error, findings)`` for one client without running tool binaries."""
+        """Return (plugins, error, findings) for one client, reading its plugin state through its adapter."""
 
         if client not in self._clients:
             findings: list[Finding] = []
             specs = self.config.plugins_for(client)
+            adapter = ADAPTERS[client]
             path = _which(client, self.env)
-            if client == "codex":
-                plugins, error = _inspect_codex_plugins(_effective_home(self.env), findings, specs)
-            elif path is None:
+            if path is None and adapter.needs_binary:
                 plugins, error = {}, "not-on-path"
-            elif client == "agy":
-                plugins, error = _inspect_agy_plugins(path, self.env, findings, specs)
             else:
-                plugins, error = _inspect_claude_plugins(path, self.env, findings, specs)
+                plugins, error = adapter.inspect_plugins(
+                    path, env=self.env, home=_effective_home(self.env), findings=findings, specs=specs
+                )
             self._clients[client] = (plugins, error, findings)
         return self._clients[client]
 
@@ -2781,7 +2037,7 @@ class HostInventory:
                 ranked.append((rank, -index, client, root))
 
         roots = [(origin, root) for _, _, origin, root in sorted(ranked, key=lambda item: item[:2], reverse=True)]
-        if _classify_source(plugin.source) == "local" and Path(plugin.source).is_dir():
+        if classify_source(plugin.source) == "local" and Path(plugin.source).is_dir():
             roots.append(("local-source", Path(plugin.source)))
 
         def _first_shipping(filename: str) -> tuple[str, Path] | None:

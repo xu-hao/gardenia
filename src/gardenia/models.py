@@ -275,3 +275,32 @@ def run_cmd(
         timed_out=False,
         missing=False,
     )
+
+
+LOCAL_PREFIXES = ("/", "./", "../", "~/")
+GIT_URL_PREFIXES = ("git+ssh://", "git+https://", "git+file://", "ssh://", "https://", "file://")
+SCP_SOURCE_RE = re.compile(r"^(?P<user>[A-Za-z0-9._-]+)@(?P<host>[A-Za-z0-9.-]+):(?P<path>[^/].*)$")
+GITHUB_SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
+PACKAGE_TARGET_RE = re.compile(
+    r"^(?P<dist>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,-]+\])?(?:(?:[<>]=?|[=!~]=)[A-Za-z0-9.*+!,<>=~-]+)?$"
+)
+
+
+def classify_source(value: str) -> str | None:
+    """Classify an install source as ``local``, ``git``, ``scp``, ``github``, or ``package``."""
+
+    if value.startswith("-") or any(ord(char) < 32 for char in value):
+        return None
+    if value in (".", "..", "~") or value.startswith(LOCAL_PREFIXES):
+        return "local"
+    if any(char.isspace() for char in value):
+        return None
+    if value.startswith(GIT_URL_PREFIXES):
+        return "git"
+    if SCP_SOURCE_RE.match(value):
+        return "scp"
+    if GITHUB_SOURCE_RE.match(value):
+        return "github"
+    if PACKAGE_TARGET_RE.match(value):
+        return "package"
+    return None
