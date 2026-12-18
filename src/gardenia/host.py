@@ -878,8 +878,7 @@ def _retired_plugin_clients(
 
     The CLI can go only once no copy does, so this reads every client found on ``PATH`` (not only the check's
     ``--clients``), every scope a client reports, and the clients whose host config entry does not manage the
-    plugin. Codex keeps its state on disk, so it is read even when its binary is not on ``PATH``; a Claude Code
-    or Antigravity that is not on ``PATH`` cannot be listed and is not reported. A copy is ``plugin-only``
+    plugin. A client whose binary is not on ``PATH`` cannot be listed, so it is not reported, Codex included. A copy is ``plugin-only``
     from the first version that no longer calls the CLI, and ``legacy`` when it is older or its version cannot
     be read. A client is ``absent`` (no copy), ``plugin-only`` (every copy is), ``legacy`` (any copy is), or
     ``unknown`` (its plugins could not be read).
@@ -1052,15 +1051,11 @@ def _blocker_steps(
 
     steps = []
     unreadable = clients_of("unreadable")
-    readable_by_check = [client for client in unreadable if plugins[client]["on_path"]]
-    if readable_by_check:
+    if unreadable:
         steps.append(
-            f"run 'gardenia host check --clients {','.join(readable_by_check)}' to see why the {plugin} plugin "
-            "there could not be read"
+            f"run 'gardenia host check --clients {','.join(unreadable)}' to see why the {plugin} plugin there "
+            "could not be read"
         )
-    unreadable_on_disk = [client for client in unreadable if not plugins[client]["on_path"]]
-    if unreadable_on_disk:
-        steps.append(f"check why the {plugin} plugin state of {_and_join(unreadable_on_disk)} could not be read from disk")
     unmanaged = clients_of("config")
     if unmanaged:
         # Setup never touches a plugin the host config does not manage.
@@ -1081,7 +1076,7 @@ def _blocker_steps(
         if blocker.kind == "scope" and blocker.entry
     )
     # Whatever setup can refresh, once the steps above are done, is named so that the same run does it.
-    refresh = {*clients_of("refresh"), *clients_of("config"), *(c for c in readable_by_check if plugins[c]["managed"])}
+    refresh = {*clients_of("refresh"), *clients_of("config"), *(c for c in unreadable if plugins[c]["managed"])}
     return steps, [client for client in plugins if client in refresh]
 
 
@@ -1368,6 +1363,7 @@ def check_host(
             clients_report[client] = {
                 "installed": False,
                 "path": None,
+                "version": None,
                 "plugins": {},
                 "error": "not-on-path",
             }
@@ -1395,6 +1391,7 @@ def check_host(
         clients_report[client] = {
             "installed": True,
             "path": path,
+            "version": ADAPTERS[client].version(path, effective_env),
             "plugins": plugins,
             "error": err,
         }

@@ -9,6 +9,8 @@ import subprocess
 import tomllib
 
 from conftest import (
+    add_codex_plugin,
+    codex_listing_path,
     init_git_repo,
     install_healthy_host_shims,
     make_isolated_env,
@@ -133,8 +135,7 @@ def _hotgate_host(
     install_healthy_host_shims(bin_dir, home, agy_plugins=builtin_agy, claude_plugins=builtin_claude)
 
     if "codex" in installed:
-        with (home / ".codex" / "config.toml").open("a", encoding="utf-8") as fh:
-            fh.write('\n[plugins."hotgate@hotgate"]\nenabled = true\n')
+        add_codex_plugin(home, "hotgate@hotgate", version=versions["codex"])
     for client, root in roots.items():
         root.mkdir(parents=True, exist_ok=True)
         (root / "plugin.json").write_text(
@@ -710,7 +711,7 @@ def test_combined_checks_report_missing_installation_once(tmp_path: Path) -> Non
     repo = _tool_repo(tmp_path, host.env)
     init_repo(repo_path=repo, register=False, env=host.env)
     (host.bin_dir / "hotgate").unlink()
-    (host.home / ".codex" / "config.toml").write_text("", encoding="utf-8")
+    codex_listing_path(host.home).write_text(json.dumps({"installed": [], "available": []}), encoding="utf-8")
 
     unified, fleet = _combined(host, tmp_path, repo, 1)
     for findings in (unified, fleet):

@@ -8,7 +8,14 @@ import tomllib
 
 import pytest
 
-from conftest import init_git_repo, install_healthy_host_shims, make_isolated_env, make_python_shim, run_cli
+from conftest import (
+    codex_listing_path,
+    init_git_repo,
+    install_healthy_host_shims,
+    make_isolated_env,
+    make_python_shim,
+    run_cli,
+)
 from gardenia import __version__
 
 
@@ -175,14 +182,23 @@ def test_host_install_supplies_custom_snippet_for_repo(tmp_path):
     config.write_text('[[plugins]]\nname="sample"\nsource="https://github.com/example/sample.git"\nclients=["codex"]\n')
     env["GARDENIA_HOST_CONFIG"] = str(config)
     root = home / ".codex/plugins/cache/sample/sample/1.0.0"
+    listing = codex_listing_path(home)
     make_python_shim(bin_dir, "codex", f"""
+        import json
         import sys
         from pathlib import Path
+        listing = Path({str(listing)!r})
+        if sys.argv[1:] == ["plugin", "list", "--json"]:
+            print(listing.read_text(encoding="utf-8"))
+            sys.exit(0)
         if sys.argv[1:] == ["plugin", "add", "sample@sample"]:
             root = Path({str(root)!r})
             root.mkdir(parents=True)
-            with Path({str(home / ".codex/config.toml")!r}).open("a") as config:
-                print('[plugins."sample@sample"]', 'enabled = true', sep=chr(10), file=config)
+            payload = json.loads(listing.read_text(encoding="utf-8"))
+            payload["installed"].append(
+                {{"pluginId": "sample@sample", "name": "sample", "marketplaceName": "sample", "version": "1.0.0", "installed": True, "enabled": True}}
+            )
+            listing.write_text(json.dumps(payload), encoding="utf-8")
             (root / "plugin.json").write_text('{{"name":"sample","version":"1.0.0"}}')
             (root / "AGENTS.snippet.md").write_text("Run the sample checker.")
     """)

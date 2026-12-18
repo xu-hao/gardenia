@@ -8,6 +8,7 @@ from typing import Any
 
 from conftest import (
     add_codex_plugin,
+    codex_listing_path,
     install_agcoord_pair,
     install_healthy_host_shims,
     install_installer_shim,
@@ -59,40 +60,27 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
     assert data["host"]["agroute_config"]["agents"]["agy"]["plan"] == "ultra-200"
 
 
-def test_host_check_never_invokes_codex_plugin_list_and_picks_highest_semver(tmp_path: Path) -> None:
+def test_host_check_takes_codex_versions_from_plugin_list_not_the_cache(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_file = tmp_path / "calls.jsonl"
     install_healthy_host_shims(bin_dir, home, agr_ver="0.10.0", log_path=log_file)
 
-    # Add multiple cached semvers for agroute (lexicographical '0.9.1' > '0.10.0' must lose to semver 0.10.0).
-    for ver in ("0.5.2", "0.9.1", "0.10.0"):
+    # Cached copies of agroute at other versions, including a higher one, do not change the version codex lists.
+    for ver in ("0.5.2", "0.9.1", "0.11.0"):
         manifest = home / ".codex" / "plugins" / "cache" / "agroute" / "agroute" / ver / "plugin.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps({"name": "agroute", "version": ver}), encoding="utf-8")
 
-    # Remove howhard cache to exercise fallback to ~/.codex/.tmp/marketplaces/howhard/plugin.json.
-    hh_cache = home / ".codex" / "plugins" / "cache" / "howhard"
-    for p in sorted(hh_cache.rglob("*"), reverse=True):
-        if p.is_file():
-            p.unlink()
-        else:
-            p.rmdir()
-    hh_cache.rmdir()
-    tmp_manifest = home / ".codex" / ".tmp" / "marketplaces" / "howhard" / "plugin.json"
-    tmp_manifest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_manifest.write_text(json.dumps({"name": "howhard", "version": "6.0.0"}), encoding="utf-8")
-
     proc = run_cli(["host", "check", "--clients", "codex", "--strict", "--json"], cwd=tmp_path, env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    data = json.loads(proc.stdout)
-    codex_plugins = data["host"]["clients"]["codex"]["plugins"]
+    codex_plugins = json.loads(proc.stdout)["host"]["clients"]["codex"]["plugins"]
     assert codex_plugins["agroute"]["version"] == "0.10.0"
     assert codex_plugins["howhard"]["version"] == "6.0.0"
 
-    # Verify codex binary was never invoked at all during host check.
-    if log_file.exists():
-        calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines()]
-        assert not any(Path(argv[0]).name == "codex" for argv in calls)
+    # Codex is asked for its plugin list and its version, and for nothing else.
+    calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines()]
+    codex_calls = {tuple(argv[1:]) for argv in calls if Path(argv[0]).name == "codex"}
+    assert codex_calls == {("plugin", "list", "--json"), ("--version",)}
 
 
 def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path: Path) -> None:
@@ -789,8 +777,8 @@ def test_host_check_keeps_the_leftover_cli_when_the_only_codex_agrein_plugin_is_
     ("version", "label"),
     [
         pytest.param("0.8.9", "0.8.9", id="older"),
-        pytest.param(None, "unknown version", id="no-cache-directory"),
-        pytest.param("0.9.0rc1", "unknown version", id="unreadable-version"),
+        pytest.param(None, "unknown version", id="no-version"),
+        pytest.param("0.9.0rc1", "0.9.0rc1", id="unparseable-version"),
     ],
 )
 def test_host_check_counts_a_codex_agrein_plugin_from_another_marketplace_that_is_older_or_unreadable(
@@ -807,17 +795,15 @@ def test_host_check_counts_a_codex_agrein_plugin_from_another_marketplace_that_i
     assert finding["remediation"].startswith(f"{_CODEX_FORK_STEP}; then run: gardenia host setup  # ")
 
 
-def test_host_check_reads_no_codex_agrein_version_from_outside_the_plugin_cache(tmp_path: Path) -> None:
+def test_host_check_reads_a_codex_agrein_copy_version_from_the_plugin_list(tmp_path: Path) -> None:
     env, _bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
-    # A marketplace name that climbs out of the cache directory names no cache directory, so the version is unknown
-    # even where a 0.9.0 manifest sits at the path it would reach.
-    add_codex_plugin(tmp_path / "home", "agrein@../../elsewhere", version="0.9.0")
+    # A marketplace name with path segments is only a name in the plugin list, and its version comes from the list.
+    add_codex_plugin(tmp_path / "home", "agrein@../../elsewhere", version="0.8.0")
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
-    assert (tmp_path / "home" / ".codex" / "elsewhere" / "agrein" / "0.9.0" / "plugin.json").is_file()
     (finding,) = data["findings"]
-    assert "(user unknown version as agrein@../../elsewhere) still runs it." in finding["message"]
+    assert "(user 0.8.0 as agrein@../../elsewhere) still runs it." in finding["message"]
 
 
 def test_host_check_allows_removing_the_leftover_cli_when_a_codex_agrein_plugin_from_another_marketplace_is_plugin_only(
@@ -838,20 +824,17 @@ def test_host_check_allows_removing_the_leftover_cli_when_a_codex_agrein_plugin_
     assert finding["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
 
 
-def test_host_check_names_the_codex_agrein_copy_from_another_marketplace_even_when_codex_is_not_on_path(
-    tmp_path: Path,
-) -> None:
+def test_host_check_does_not_count_codex_copies_when_codex_is_not_on_path(tmp_path: Path) -> None:
     env, bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
     add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0")
     (bin_dir / "codex").unlink()
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
-    codex = data["host"]["leftover_clis"]["agrein"]["plugins"]["codex"]
-    assert (codex["status"], codex["on_path"]) == ("legacy", False)
+    # Codex is not inspected without its binary, so its legacy copy does not keep the CLI from being removed.
+    assert "codex" not in data["host"]["leftover_clis"]["agrein"]["plugins"]
     (finding,) = data["findings"]
-    # Putting codex on PATH would not help: setup never refreshes this copy, so the step is the copy's own.
-    assert finding["remediation"].startswith(f"{_CODEX_FORK_STEP}; then run: gardenia host setup  # ")
+    assert finding["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
 
 
 def test_host_check_keeps_the_leftover_cli_while_a_claude_agrein_plugin_has_no_scope(tmp_path: Path) -> None:
@@ -974,7 +957,7 @@ def test_host_check_names_who_can_remove_a_managed_agrein_plugin_that_still_runs
     )
 
 
-def test_host_check_reads_codex_agrein_state_from_disk_when_codex_is_not_on_path(tmp_path: Path) -> None:
+def test_host_check_does_not_inspect_codex_when_codex_is_not_on_path(tmp_path: Path) -> None:
     env, bin_dir = _leftover_agrein_host(
         tmp_path,
         installers={"uv": {"agrein": "0.8.0"}},
@@ -985,28 +968,13 @@ def test_host_check_reads_codex_agrein_state_from_disk_when_codex_is_not_on_path
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
     assert data["host"]["detected_clients"] == ["claude", "agy"]
-    plugins = data["host"]["leftover_clis"]["agrein"]["plugins"]
-    assert list(plugins) == ["codex", "claude", "agy"]
-    assert plugins["codex"] == {**_agrein_plugin_state("codex", "legacy", "0.8.0"), "on_path": False}
+    assert list(data["host"]["leftover_clis"]["agrein"]["plugins"]) == ["claude", "agy"]
     (finding,) = data["findings"]
-    assert "The installed agrein plugin on codex (0.8.0) still runs it." in finding["message"]
-    assert finding["remediation"] == (
-        "put codex on PATH so that setup can refresh the agrein plugin there, or update or uninstall that plugin "
-        "yourself; then run: gardenia host setup  # setup keeps the CLI while an installed agrein plugin still runs "
-        "it, then runs: uv tool uninstall agrein"
-    )
+    assert finding["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
 
 
-@pytest.mark.parametrize(
-    ("codex_version", "reported"),
-    [
-        pytest.param("0.9.0", ["codex", "claude", "agy"], id="plugin-only"),
-        pytest.param(None, ["claude", "agy"], id="not-installed"),
-    ],
-)
-def test_host_check_allows_removing_the_leftover_cli_when_codex_off_path_has_no_old_agrein_plugin(
-    tmp_path: Path, codex_version: str | None, reported: list[str]
-) -> None:
+@pytest.mark.parametrize("codex_version", ["0.8.0", "0.9.0", None], ids=["legacy", "plugin-only", "not-installed"])
+def test_host_check_ignores_codex_copies_while_codex_is_off_path(tmp_path: Path, codex_version: str | None) -> None:
     env, bin_dir = _leftover_agrein_host(
         tmp_path,
         installers={"uv": {"agrein": "0.8.0"}},
@@ -1016,7 +984,7 @@ def test_host_check_allows_removing_the_leftover_cli_when_codex_off_path_has_no_
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
-    assert list(data["host"]["leftover_clis"]["agrein"]["plugins"]) == reported
+    assert list(data["host"]["leftover_clis"]["agrein"]["plugins"]) == ["claude", "agy"]
     (finding,) = data["findings"]
     assert finding["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
 
@@ -1034,7 +1002,7 @@ def test_host_check_lists_each_clients_plugins_once_for_the_plugin_check_and_the
     assert proc.returncode == 0, proc.stdout + proc.stderr
     logged = [json.loads(line)["argv"] for line in log_path.read_text(encoding="utf-8").splitlines()]
     listed = [Path(argv[0]).name for argv in logged if argv[1:] == ["plugin", "list", "--json"]]
-    assert sorted(listed) == ["agy", "claude"]
+    assert sorted(listed) == ["agy", "claude", "codex"]
 
 
 def test_host_check_cannot_assess_a_claude_or_agy_that_is_not_on_path(tmp_path: Path) -> None:
@@ -1054,22 +1022,20 @@ def test_host_check_cannot_assess_a_claude_or_agy_that_is_not_on_path(tmp_path: 
     assert finding["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
 
 
-def test_host_check_treats_unreadable_codex_state_as_possibly_running_the_leftover_cli_when_codex_is_not_on_path(
-    tmp_path: Path,
-) -> None:
-    env, bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
-    (bin_dir / "codex").unlink()
-    (tmp_path / "home" / ".codex" / "config.toml").write_text("this is [not valid toml", encoding="utf-8")
+def test_host_check_treats_an_unreadable_codex_listing_as_possibly_running_the_leftover_cli(tmp_path: Path) -> None:
+    env, _bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    codex_listing_path(tmp_path / "home").write_text("this is not json", encoding="utf-8")
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
     codex = data["host"]["leftover_clis"]["agrein"]["plugins"]["codex"]
-    assert (codex["status"], codex["on_path"]) == ("unknown", False)
+    assert (codex["status"], codex["on_path"]) == ("unknown", True)
     assert codex["error"]
     leftover = next(f for f in data["findings"] if "Leftover" in f["message"])
     assert "The agrein plugin on codex could not be read, so it may still run it." in leftover["message"]
     assert leftover["remediation"].startswith(
-        "check why the agrein plugin state of codex could not be read from disk; then run: gardenia host setup  # "
+        "run 'gardenia host check --clients codex' to see why the agrein plugin there could not be read; then run: "
+        "gardenia host setup --upgrade --clients codex  # "
     )
 
 

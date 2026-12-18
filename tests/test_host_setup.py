@@ -55,6 +55,9 @@ def test_host_setup_dry_run_plans_without_mutating(tmp_path: Path) -> None:
         if sys.argv[1:] == ["plugin", "list", "--json"]:
             print("[]")
             sys.exit(0)
+        if sys.argv[1:] == ["--version"]:
+            print("1.6.1")
+            sys.exit(0)
         with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:
             fh.write(json.dumps({{'argv': sys.argv}}) + '\\n')
         """,
@@ -1095,8 +1098,8 @@ def test_host_setup_refreshes_the_codex_agrein_plugin_but_keeps_the_cli_for_a_co
     ("version", "label"),
     [
         pytest.param("0.8.9", "0.8.9", id="older"),
-        pytest.param(None, "unknown version", id="no-cache-directory"),
-        pytest.param("0.9.0rc1", "unknown version", id="unreadable-version"),
+        pytest.param(None, "unknown version", id="no-version"),
+        pytest.param("0.9.0rc1", "0.9.0rc1", id="unparseable-version"),
     ],
 )
 def test_host_setup_keeps_leftover_agrein_cli_when_a_codex_agrein_plugin_from_another_marketplace_is_older_or_unreadable(
@@ -1288,10 +1291,8 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_a
     assert (bin_dir / "agrein").exists()
 
 
-def test_host_setup_keeps_leftover_agrein_cli_while_codex_off_path_has_an_old_agrein_plugin_on_disk(
-    tmp_path: Path,
-) -> None:
-    # Codex keeps its plugin state on disk, so its old agrein plugin is seen even though setup cannot reach codex.
+def test_host_setup_removes_leftover_agrein_cli_while_codex_is_off_path(tmp_path: Path) -> None:
+    # Codex is not inspected while its binary is off PATH, so its old agrein plugin does not keep the CLI.
     env, bin_dir, log_path = _leftover_agrein_host(
         tmp_path,
         installers={"uv": {"agrein": "0.8.0"}},
@@ -1304,19 +1305,11 @@ def test_host_setup_keeps_leftover_agrein_cli_while_codex_off_path_has_an_old_ag
 
     assert planned.returncode == 0, planned.stdout + planned.stderr
     actions = json.loads(planned.stdout)["actions"]
-    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == []
-    keep = actions[-1]
-    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
-    assert "the installed agrein plugin on codex (0.8.0) still runs it." in keep["description"]
-    assert (
-        "To remove it, put codex on PATH so that setup can refresh the agrein plugin there, or update or uninstall "
-        "that plugin yourself; then run 'gardenia host setup'."
-    ) in keep["description"]
+    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == [_UNINSTALL_AGREIN]
 
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
-    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert _UNINSTALL_AGREIN in _read_logged_commands(log_path)
 
 
 @pytest.mark.parametrize(

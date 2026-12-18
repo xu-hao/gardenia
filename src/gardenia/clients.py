@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 import re
 import shlex
-import tomllib
 from typing import Any, Mapping, Sequence
 
 from gardenia.models import (
@@ -21,7 +20,6 @@ from gardenia.models import (
     PluginSpec,
     classify_source,
     extract_version,
-    parse_version,
     run_cmd,
 )
 
@@ -89,149 +87,17 @@ def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool) -> str:
     )
 
 
+def _codex_cache_root(home: Path, marketplace: Any, pkg: str, version: str | None) -> str | None:
+    """Return the directory where Codex keeps an installed plugin, if that directory exists.
 
-def _read_json_version(manifest_path: Path) -> str | None:
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    raw = data.get("version")
-    return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
-
-
-def _read_codex_config(
-    home: Path, findings: list[Finding]
-) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-    """Read the ``marketplaces`` and ``plugins`` tables of Codex's ``config.toml``, with the error if it fails."""
-
-    config_path = home / ".codex" / "config.toml"
-    marketplaces: dict[str, Any] = {}
-    plugins_cfg: dict[str, Any] = {}
-    config_error: str | None = None
-
-    if config_path.is_file():
-        try:
-            parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            config_error = str(exc)
-            findings.append(
-                Finding(
-                    scope="host",
-                    severity="error",
-                    component="codex",
-                    message=f"Could not parse Codex configuration at {config_path}: {exc}",
-                    remediation=f"Fix TOML syntax in {config_path}",
-                )
-            )
-        else:
-            if isinstance(parsed.get("marketplaces"), dict):
-                marketplaces = parsed["marketplaces"]
-            if isinstance(parsed.get("plugins"), dict):
-                plugins_cfg = parsed["plugins"]
-    return marketplaces, plugins_cfg, config_error
-
-
-def _codex_cached_version(home: Path, marketplace: str, pkg: str) -> tuple[str, Path] | None:
-    """Return the highest readable version Codex cached for plugin ``pkg`` of ``marketplace``, with its manifest.
-
-    Codex caches ``plugins/cache/<marketplace>/<plugin>/<version>/plugin.json``; a version that does not parse is
-    ignored, and a marketplace name that is not one path component names no cache directory.
+    Codex documents no cache layout, so this read finds only the plugin's AGENTS.snippet.md and
+    gardenia.plugin.toml. It is an open item for the owner, not a supported interface.
     """
 
-    if marketplace in ("", ".", "..") or "/" in marketplace or "\\" in marketplace:
+    if version is None or not isinstance(marketplace, str):
         return None
-    cache_dir = home / ".codex" / "plugins" / "cache" / marketplace / pkg
-    cached_versions: list[tuple[tuple[int, int, int, int, str], str, Path]] = []
-    if cache_dir.is_dir():
-        for child in sorted(cache_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            manifest = child / "plugin.json"
-            if not manifest.is_file():
-                continue
-            ver = _read_json_version(manifest)
-            parsed_ver = parse_version(ver)
-            if ver and parsed_ver is not None:
-                cached_versions.append((parsed_ver, ver, manifest))
-    if not cached_versions:
-        return None
-    _, version, manifest = max(cached_versions, key=lambda item: item[0])
-    return version, manifest
-
-
-def _codex_plugin_state(
-    home: Path, pkg: str, marketplaces: Mapping[str, Any], plugins_cfg: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Describe plugin ``<pkg>@<pkg>`` from Codex's configuration, its cached manifests, and the marketplace clone."""
-
-    entry = plugins_cfg.get(f"{pkg}@{pkg}")
-    configured = isinstance(entry, dict)
-    enabled = bool(entry.get("enabled", True)) if configured else False
-
-    version: str | None = None
-    version_source: str | None = None
-    install_path: str | None = None
-    cached = _codex_cached_version(home, pkg, pkg)
-    if cached is not None:
-        version, manifest = cached
-        version_source = str(manifest)
-        install_path = str(manifest.parent)
-    else:
-        tmp_manifest = home / ".codex" / ".tmp" / "marketplaces" / pkg / "plugin.json"
-        if tmp_manifest.is_file():
-            ver = _read_json_version(tmp_manifest)
-            if ver:
-                version = ver
-                version_source = str(tmp_manifest)
-
-    return {
-        "installed": configured,
-        "enabled": enabled,
-        "version": version,
-        "scope": "user" if configured else None,
-        "marketplace_present": pkg in marketplaces,
-        "version_source": version_source,
-        "install_path": install_path,
-    }
-
-
-def _inspect_codex_plugins(
-    home: Path,
-    findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Read Codex plugin configuration and cached manifests without running interactive TUI."""
-
-    marketplaces, plugins_cfg, config_error = _read_codex_config(home, findings)
-    results = {spec.name: _codex_plugin_state(home, spec.name, marketplaces, plugins_cfg) for spec in specs}
-    return results, config_error
-
-
-def _codex_plugin_copies(home: Path, spec: PluginSpec) -> tuple[list[dict[str, Any]], str | None]:
-    """Read every ``<plugin>@<marketplace>`` entry of the ``plugins`` table in Codex's ``config.toml``.
-
-    Setup installs and refreshes only ``<plugin>@<plugin>``, so an entry from another marketplace is a copy it
-    never refreshes. The version of an entry from another marketplace is the one cached in that marketplace's
-    own directory, and is unknown (so counts as legacy) when there is none.
-    """
-
-    pkg = spec.name
-    marketplaces, plugins_cfg, error = _read_codex_config(home, [])
-    copies = []
-    for plugin_id, entry in plugins_cfg.items():
-        if not plugin_id.startswith(f"{pkg}@") or not isinstance(entry, dict):
-            continue
-        marketplace = plugin_id[len(pkg) + 1 :]
-        if marketplace == pkg:
-            version = _codex_plugin_state(home, pkg, marketplaces, plugins_cfg)["version"]
-        else:
-            cached = _codex_cached_version(home, marketplace, pkg)
-            version = cached[0] if cached else None
-        copies.append(plugin_copy(plugin_id, "user", version, entry.get("enabled", True), None))
-    return copies, error
-
+    root = home / ".codex" / "plugins" / "cache" / marketplace / pkg / version
+    return str(root) if root.is_dir() else None
 
 
 class ClientAdapter:
@@ -239,11 +105,15 @@ class ClientAdapter:
 
     name = ""
     label = ""
-    # Whether the plugin state needs the client's binary on PATH. Codex's does not, while it is read from disk.
+    expected_shape = "list"
+    # Whether the plugin state needs the client's binary on PATH.
     needs_binary = True
 
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
-        probe = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        try:
+            probe = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        except UnicodeDecodeError:
+            return None
         return extract_version(f"{probe.stdout}\n{probe.stderr}") if probe.ok else None
 
     def inspect_plugins(
@@ -283,11 +153,13 @@ class ClientAdapter:
 
     def plugin_listing(
         self,
-        path: str,
+        path: str | None,
         env: Mapping[str, str],
         findings: list[Finding],
         listings: PluginListings | None,
     ) -> tuple[list[Any] | None, str | None]:
+        if path is None:
+            return None, "not-on-path"
         key = (self.name, path)
         if listings is not None and key in listings:
             return listings[key]
@@ -305,7 +177,19 @@ class ClientAdapter:
         """Run the client's plugin list once, returning its entries, or (None, error) after recording a finding."""
 
         command = f"{self.name} plugin list --json"
-        result = run_cmd([path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        try:
+            result = run_cmd([path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        except UnicodeDecodeError as exc:
+            findings.append(
+                Finding(
+                    scope="host",
+                    severity="error",
+                    component=self.name,
+                    message=f"Could not decode the output of '{command}': {exc}",
+                    remediation=command,
+                )
+            )
+            return None, str(exc)
         if not result.ok:
             detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
             findings.append(
@@ -333,12 +217,16 @@ class ClientAdapter:
             )
             return None, str(exc)
 
-        entries = payload.get("plugins") if isinstance(payload, dict) else payload
-        if not isinstance(entries, list):
-            msg = f"Unexpected JSON structure from '{command}' (expected list)."
+        entries = self._entries_of(payload)
+        if entries is None:
+            msg = f"Unexpected JSON structure from '{command}' (expected {self.expected_shape})."
             findings.append(Finding(scope="host", severity="error", component=self.name, message=msg, remediation=command))
             return None, msg
         return entries, None
+
+    def _entries_of(self, payload: Any) -> Any | None:
+        entries = payload.get("plugins") if isinstance(payload, dict) else payload
+        return entries if isinstance(entries, list) else None
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
         raise NotImplementedError
@@ -608,11 +496,22 @@ class AgyAdapter(ClientAdapter):
 
 
 class CodexAdapter(ClientAdapter):
-    """Codex. Its plugin state is still read from its files; the next step reads it from codex plugin list --json."""
+    """Codex: plugin state from codex plugin list --json, whose installed and available arrays name marketplaces."""
 
     name = "codex"
     label = "Codex"
-    needs_binary = False
+    expected_shape = "installed and available lists"
+
+    def _entries_of(self, payload: Any) -> Any | None:
+        if not isinstance(payload, dict):
+            return None
+        installed, available = payload.get("installed"), payload.get("available", [])
+        if not isinstance(installed, list) or not isinstance(available, list):
+            return None
+        return {
+            "installed": [item for item in installed if isinstance(item, dict)],
+            "available": [item for item in available if isinstance(item, dict)],
+        }
 
     def inspect_plugins(
         self,
@@ -624,18 +523,58 @@ class CodexAdapter(ClientAdapter):
         specs: Sequence[PluginSpec],
         listings: PluginListings | None = None,
     ) -> tuple[dict[str, dict[str, Any]], str | None]:
-        return _inspect_codex_plugins(home, findings, specs)
+        entries, error = self.plugin_listing(path, env, findings, listings)
+        if entries is None:
+            return {}, error
+        states: dict[str, dict[str, Any]] = {}
+        for spec in specs:
+            state = self.plugin_state(entries, spec.name)
+            entry = self._stack_entry(entries, spec.name)
+            state["install_path"] = (
+                _codex_cache_root(home, entry.get("marketplaceName"), spec.name, state["version"])
+                if entry is not None
+                else None
+            )
+            states[spec.name] = state
+        return states, None
 
-    def copies_of(
-        self,
-        path: str | None,
-        *,
-        env: Mapping[str, str],
-        home: Path,
-        spec: PluginSpec,
-        listings: PluginListings | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None]:
-        return _codex_plugin_copies(home, spec)
+    def _stack_entry(self, entries: Any, pkg: str) -> dict[str, Any] | None:
+        """Return the installed entry for the stack's own name@name plugin, if Codex lists it."""
+
+        return next((item for item in entries["installed"] if item.get("pluginId") == f"{pkg}@{pkg}"), None)
+
+    def copies(self, entries: Any, pkg: str) -> list[dict[str, Any]]:
+        # Codex reports no scope, so every copy is user-scoped, as its plugins table always was.
+        return [
+            plugin_copy(str(item.get("pluginId")), "user", item.get("version"), item.get("enabled", True), None)
+            for item in entries["installed"]
+            if item.get("name") == pkg
+        ]
+
+    def plugin_state(self, entries: Any, pkg: str) -> dict[str, Any]:
+        marketplaces = {
+            str(item["marketplaceName"])
+            for item in entries["installed"] + entries["available"]
+            if item.get("marketplaceName")
+        }
+        entry = self._stack_entry(entries, pkg)
+        if entry is None:
+            return {
+                "installed": False,
+                "enabled": False,
+                "version": None,
+                "scope": None,
+                "marketplace_present": pkg in marketplaces,
+                "install_path": None,
+            }
+        return {
+            "installed": True,
+            "enabled": bool(entry.get("enabled", True)),
+            "version": optional_text(entry.get("version")),
+            "scope": "user",
+            "marketplace_present": pkg in marketplaces,
+            "install_path": None,
+        }
 
     def refreshes(self, copy: Mapping[str, Any], pkg: str) -> bool:
         # Setup refreshes the name@name entry, whatever its scope (Codex reports none).

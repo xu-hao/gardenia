@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import shutil
 import stat
@@ -242,6 +241,9 @@ def install_healthy_host_shims(
         "agy",
         f"""
         import sys
+        if "--version" in sys.argv:
+            print("1.6.1")
+            sys.exit(0)
         if sys.argv[1:] == ["plugin", "list", "--json"]:
             print({json.dumps(json.dumps(default_agy))})
             sys.exit(0)
@@ -281,25 +283,15 @@ def install_healthy_host_shims(
         if sys.argv[1:] == ["plugin", "list", "--json"]:
             print({json.dumps(json.dumps(default_claude))})
             sys.exit(0)
+        if "--version" in sys.argv:
+            print("2.1.353 (Claude Code)")
+            sys.exit(0)
         sys.exit(0)
         """,
         log_path=log_path,
     )
 
-    # Codex shim must NEVER be called with "plugin list" (which opens an interactive TUI).
-    make_python_shim(
-        bin_dir,
-        "codex",
-        """
-        import sys
-        if sys.argv[1:3] == ["plugin", "list"]:
-            print("ERROR: codex plugin list must never be invoked!", file=sys.stderr)
-            sys.exit(99)
-        sys.exit(0)
-        """,
-        log_path=log_path,
-    )
-
+    listing = codex_listing_path(home)
     codex_agrein = agrein_on("codex")
     c_versions = codex_versions if codex_versions is not None else {
         **({"agrein": codex_agrein} if codex_agrein is not None else {}),
@@ -313,48 +305,68 @@ def install_healthy_host_shims(
         if codex_enabled is not None
         else {pkg: not (pkg == "agrein" and "codex" in agrein_disabled) for pkg in c_versions}
     )
-
-    codex_dir = home / ".codex"
-    codex_dir.mkdir(parents=True, exist_ok=True)
-    toml_lines: list[str] = []
-    for pkg in c_versions:
-        toml_lines.extend(
-            [
-                f"[marketplaces.{pkg}]",
-                'source_type = "git"',
-                f'source = "https://github.com/xu-hao/{pkg}.git"',
-                "",
-            ]
-        )
-    for pkg, enabled in c_enabled.items():
-        toml_lines.extend(
-            [
-                f'[plugins."{pkg}@{pkg}"]',
-                f"enabled = {'true' if enabled else 'false'}",
-                "",
-            ]
-        )
-    (codex_dir / "config.toml").write_text("\n".join(toml_lines), encoding="utf-8")
-
+    entries = [
+        codex_plugin_entry(f"{pkg}@{pkg}", c_versions.get(pkg), c_enabled.get(pkg, True))
+        for pkg in dict.fromkeys([*c_versions, *c_enabled])
+    ]
+    listing.write_text(json.dumps({"installed": entries, "available": []}), encoding="utf-8")
     for pkg, ver in c_versions.items():
-        manifest = codex_dir / "plugins" / "cache" / pkg / pkg / ver / "plugin.json"
+        manifest = home / ".codex" / "plugins" / "cache" / pkg / pkg / ver / "plugin.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps({"name": pkg, "version": ver}), encoding="utf-8")
 
+    # The fake codex CLI answers plugin list --json from that file, and reports the version of Codex it mimics.
+    make_python_shim(
+        bin_dir,
+        "codex",
+        """
+        import sys
+        from pathlib import Path
+        if sys.argv[1:] == ["plugin", "list", "--json"]:
+            print(Path(__LISTING__).read_text(encoding="utf-8"))
+            sys.exit(0)
+        if "--version" in sys.argv:
+            print("codex-cli 0.177.4")
+            sys.exit(0)
+        sys.exit(0)
+        """.replace("__LISTING__", repr(str(listing))),
+        log_path=log_path,
+    )
+
+
+def codex_listing_path(home: Path) -> Path:
+    """Return the file that the fake codex CLI answers plugin list --json from."""
+
+    return home / "fake-codex-plugin-list.json"
+
+
+def codex_plugin_entry(plugin_id: str, version: str | None, enabled: bool) -> dict[str, Any]:
+    """Return one installed plugin as codex plugin list --json reports it, with the keys gardenia reads."""
+
+    name, _, marketplace = plugin_id.partition("@")
+    return {
+        "pluginId": plugin_id,
+        "name": name,
+        "marketplaceName": marketplace,
+        "version": version,
+        "installed": True,
+        "enabled": enabled,
+    }
+
 
 def add_codex_plugin(home: Path, plugin_id: str, *, version: str | None, enabled: bool = True) -> None:
-    """Add one ``[plugins."<name>@<marketplace>"]`` entry to the fake Codex config, after the healthy shims.
+    """Add one installed plugin to the fake codex plugin list, after the healthy shims.
 
-    A ``version`` also writes the manifest that Codex caches for that marketplace and plugin.
+    A ``version`` also writes the cache directory that Codex keeps the plugin in, which gardenia reads only to
+    find the plugin's AGENTS snippet.
     """
 
     name, _, marketplace = plugin_id.partition("@")
-    config_path = home / ".codex" / "config.toml"
-    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        f'{existing}\n[plugins."{plugin_id}"]\nenabled = {"true" if enabled else "false"}\n', encoding="utf-8"
-    )
+    listing = codex_listing_path(home)
+    payload = json.loads(listing.read_text(encoding="utf-8")) if listing.exists() else {"installed": [], "available": []}
+    others = [item for item in payload["installed"] if item["pluginId"] != plugin_id]
+    payload["installed"] = [*others, codex_plugin_entry(plugin_id, version, enabled)]
+    listing.write_text(json.dumps(payload), encoding="utf-8")
     if version is not None:
         manifest = home / ".codex" / "plugins" / "cache" / marketplace / name / version / "plugin.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
