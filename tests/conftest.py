@@ -87,7 +87,8 @@ def install_healthy_host_shims(
     ``agrein_client_vers`` overrides the plugin version per client (``codex``, ``claude``, ``agy``), with
     ``None`` meaning not installed there, and ``agrein_disabled`` lists the clients where it is disabled.
     ``agrein_claude_entries`` replaces the Claude Code agrein entry with these entries, which may differ in
-    ``scope`` (``user``, ``project``, ``local`` or ``managed``), ``version``, ``enabled``, and ``projectPath``.
+    ``id``, ``scope`` (``user``, ``project``, ``local``, ``managed``, or ``None`` to leave the key out),
+    ``version``, ``enabled``, and ``projectPath``.
     """
 
     def agrein_on(client: str) -> str | None:
@@ -252,7 +253,12 @@ def install_healthy_host_shims(
     claude_agrein = agrein_on("claude")
     if agrein_claude_entries is not None:
         claude_agrein_entries = [
-            {"id": "agrein@agrein", "scope": "user", "enabled": True, **entry} for entry in agrein_claude_entries
+            {
+                key: value
+                for key, value in {"id": "agrein@agrein", "scope": "user", "enabled": True, **entry}.items()
+                if not (key == "scope" and value is None)
+            }
+            for entry in agrein_claude_entries
         ]
     elif claude_agrein is not None:
         claude_agrein_entries = [
@@ -334,6 +340,25 @@ def install_healthy_host_shims(
         manifest = codex_dir / "plugins" / "cache" / pkg / pkg / ver / "plugin.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps({"name": pkg, "version": ver}), encoding="utf-8")
+
+
+def add_codex_plugin(home: Path, plugin_id: str, *, version: str | None, enabled: bool = True) -> None:
+    """Add one ``[plugins."<name>@<marketplace>"]`` entry to the fake Codex config, after the healthy shims.
+
+    A ``version`` also writes the manifest that Codex caches for that marketplace and plugin.
+    """
+
+    name, _, marketplace = plugin_id.partition("@")
+    config_path = home / ".codex" / "config.toml"
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        f'{existing}\n[plugins."{plugin_id}"]\nenabled = {"true" if enabled else "false"}\n', encoding="utf-8"
+    )
+    if version is not None:
+        manifest = home / ".codex" / "plugins" / "cache" / marketplace / name / version / "plugin.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({"name": name, "version": version}), encoding="utf-8")
 
 
 def install_installer_shim(

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from conftest import (
+    add_codex_plugin,
     install_agcoord_pair,
     install_healthy_host_shims,
     install_installer_shim,
@@ -467,7 +468,7 @@ def _agrein_copy(
     status: str,
     version: str | None,
     *,
-    scope: str = "user",
+    scope: str | None = "user",
     project_path: str | None = None,
     identifier: str | None = None,
 ) -> dict[str, Any]:
@@ -721,6 +722,237 @@ def test_host_check_keeps_the_leftover_cli_while_an_agrein_plugin_from_another_m
         "run 'claude plugin update agrein@fork --scope user' (or 'claude plugin uninstall agrein@fork --scope user'); "
         "then run: gardenia host setup  # "
     )
+
+
+_CODEX_FORK_STEP = (
+    "run 'codex plugin marketplace upgrade fork' and 'codex plugin add agrein@fork' "
+    "(or 'codex plugin remove agrein@fork')"
+)
+
+
+def test_host_check_keeps_the_leftover_cli_while_a_codex_agrein_plugin_from_another_marketplace_still_runs_it(
+    tmp_path: Path,
+) -> None:
+    # Setup refreshes agrein@agrein on Codex, so a copy from a fork's marketplace is never refreshed.
+    env, bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0")
+
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    plugins = data["host"]["leftover_clis"]["agrein"]["plugins"]
+    assert plugins["codex"] == _agrein_plugin_state(
+        "codex",
+        "legacy",
+        copies=[
+            _agrein_copy("codex", "plugin-only", "0.9.0"),
+            _agrein_copy("codex", "legacy", "0.8.0", identifier="agrein@fork"),
+        ],
+    )
+    assert plugins["claude"]["status"] == plugins["agy"]["status"] == "plugin-only"
+    (finding,) = data["findings"]
+    assert "The installed agrein plugin on codex (user 0.8.0 as agrein@fork) still runs it." in finding["message"]
+    assert finding["remediation"] == (
+        f"{_CODEX_FORK_STEP}; then run: gardenia host setup  # setup keeps the CLI while an installed agrein "
+        "plugin still runs it, then runs: uv tool uninstall agrein"
+    )
+    human = run_cli(["host", "check"], cwd=tmp_path, env=env).stdout
+    assert "    agrein plugin still runs it on: codex (user 0.8.0 as agrein@fork)" in human
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_check_keeps_the_leftover_cli_when_the_only_codex_agrein_plugin_is_from_another_marketplace(
+    tmp_path: Path,
+) -> None:
+    # Codex's only agrein plugin entry is a fork's: agrein@agrein is not installed there at all.
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": None, "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0")
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    codex = data["host"]["leftover_clis"]["agrein"]["plugins"]["codex"]
+    assert codex == _agrein_plugin_state(
+        "codex", "legacy", copies=[_agrein_copy("codex", "legacy", "0.8.0", identifier="agrein@fork")]
+    )
+    # The plugin missing from agrein@agrein is its own finding, apart from the leftover CLI.
+    (finding,) = [f for f in data["findings"] if f["component"] == "agrein"]
+    assert "The installed agrein plugin on codex (user 0.8.0 as agrein@fork) still runs it." in finding["message"]
+    assert finding["remediation"].startswith(f"{_CODEX_FORK_STEP}; then run: gardenia host setup  # ")
+
+
+@pytest.mark.parametrize(
+    ("version", "label"),
+    [
+        pytest.param("0.8.9", "0.8.9", id="older"),
+        pytest.param(None, "unknown version", id="no-cache-directory"),
+        pytest.param("0.9.0rc1", "unknown version", id="unreadable-version"),
+    ],
+)
+def test_host_check_counts_a_codex_agrein_plugin_from_another_marketplace_that_is_older_or_unreadable(
+    tmp_path: Path, version: str | None, label: str
+) -> None:
+    env, _bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    # A disabled copy still counts: it can be enabled again.
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version=version, enabled=False)
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    (finding,) = data["findings"]
+    assert f"The installed agrein plugin on codex (user {label} as agrein@fork) still runs it." in finding["message"]
+    assert finding["remediation"].startswith(f"{_CODEX_FORK_STEP}; then run: gardenia host setup  # ")
+
+
+def test_host_check_reads_no_codex_agrein_version_from_outside_the_plugin_cache(tmp_path: Path) -> None:
+    env, _bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    # A marketplace name that climbs out of the cache directory names no cache directory, so the version is unknown
+    # even where a 0.9.0 manifest sits at the path it would reach.
+    add_codex_plugin(tmp_path / "home", "agrein@../../elsewhere", version="0.9.0")
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    assert (tmp_path / "home" / ".codex" / "elsewhere" / "agrein" / "0.9.0" / "plugin.json").is_file()
+    (finding,) = data["findings"]
+    assert "(user unknown version as agrein@../../elsewhere) still runs it." in finding["message"]
+
+
+def test_host_check_allows_removing_the_leftover_cli_when_a_codex_agrein_plugin_from_another_marketplace_is_plugin_only(
+    tmp_path: Path,
+) -> None:
+    env, _bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.9.0")
+    # Another plugin from the same marketplace, and a plugin whose name only starts with agrein, are not copies.
+    add_codex_plugin(tmp_path / "home", "other@fork", version="0.1.0")
+    add_codex_plugin(tmp_path / "home", "agrein-extras@fork", version="0.1.0")
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    codex = data["host"]["leftover_clis"]["agrein"]["plugins"]["codex"]
+    assert codex["status"] == "plugin-only"
+    assert [(e["id"], e["version"]) for e in codex["entries"]] == [("agrein@agrein", "0.9.0"), ("agrein@fork", "0.9.0")]
+    (finding,) = data["findings"]
+    assert finding["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
+
+
+def test_host_check_names_the_codex_agrein_copy_from_another_marketplace_even_when_codex_is_not_on_path(
+    tmp_path: Path,
+) -> None:
+    env, bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0")
+    (bin_dir / "codex").unlink()
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    codex = data["host"]["leftover_clis"]["agrein"]["plugins"]["codex"]
+    assert (codex["status"], codex["on_path"]) == ("legacy", False)
+    (finding,) = data["findings"]
+    # Putting codex on PATH would not help: setup never refreshes this copy, so the step is the copy's own.
+    assert finding["remediation"].startswith(f"{_CODEX_FORK_STEP}; then run: gardenia host setup  # ")
+
+
+def test_host_check_keeps_the_leftover_cli_while_a_claude_agrein_plugin_has_no_scope(tmp_path: Path) -> None:
+    # Claude Code lists a copy without a scope: it is not known to be a user-scoped copy that setup refreshes.
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_claude_entries=[{"version": "0.9.0"}, {"version": "0.8.0", "scope": None}],
+    )
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    claude = data["host"]["leftover_clis"]["agrein"]["plugins"]["claude"]
+    assert claude == _agrein_plugin_state(
+        "claude",
+        "legacy",
+        copies=[
+            _agrein_copy("claude", "plugin-only", "0.9.0"),
+            _agrein_copy("claude", "legacy", "0.8.0", scope=None),
+        ],
+    )
+    (finding,) = data["findings"]
+    assert "The installed agrein plugin on claude (unscoped 0.8.0) still runs it." in finding["message"]
+    assert finding["remediation"].startswith(
+        "update or remove the copy of agrein@agrein that 'claude plugin list --json' reports without a scope "
+        "yourself; then run: gardenia host setup  # "
+    )
+
+
+def test_host_check_does_not_treat_the_only_unscoped_claude_agrein_plugin_as_refreshable(tmp_path: Path) -> None:
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_claude_entries=[{"version": "0.8.0", "scope": None}],
+    )
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    (finding,) = data["findings"]
+    # No gardenia host setup --upgrade --clients claude: setup would not refresh it.
+    assert finding["remediation"].startswith(
+        "update or remove the copy of agrein@agrein that 'claude plugin list --json' reports without a scope "
+        "yourself; then run: gardenia host setup  # "
+    )
+
+
+def test_host_check_allows_removing_the_leftover_cli_when_an_unscoped_claude_agrein_plugin_is_plugin_only(
+    tmp_path: Path,
+) -> None:
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_claude_entries=[{"version": "0.9.0"}, {"version": "0.9.0", "scope": None}],
+    )
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    assert data["host"]["leftover_clis"]["agrein"]["plugins"]["claude"]["status"] == "plugin-only"
+    (finding,) = data["findings"]
+    assert finding["remediation"] == "gardenia host setup  # runs: uv tool uninstall agrein"
+
+
+@pytest.mark.parametrize(
+    ("entry", "label", "step"),
+    [
+        # A plugin synced from a claude.ai account has the scope synced, and an id that ends in @synced.
+        pytest.param(
+            {"id": "agrein@synced", "version": "0.8.0", "scope": "synced"},
+            "synced 0.8.0 as agrein@synced",
+            "update or remove the synced-scoped copy of agrein@synced yourself",
+            id="synced",
+        ),
+        pytest.param(
+            {"version": "0.8.0", "scope": "session"},
+            "session 0.8.0",
+            "update or remove the session-scoped copy of agrein@agrein yourself",
+            id="session-with-the-plain-id",
+        ),
+        pytest.param(
+            {"version": "0.8.0", "scope": ""},
+            "unscoped 0.8.0",
+            "update or remove the copy of agrein@agrein that 'claude plugin list --json' reports without a scope "
+            "yourself",
+            id="empty",
+        ),
+    ],
+)
+def test_host_check_keeps_the_leftover_cli_while_a_claude_agrein_plugin_has_a_scope_it_does_not_know(
+    tmp_path: Path, entry: dict[str, Any], label: str, step: str
+) -> None:
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_claude_entries=[{"version": "0.9.0"}, entry],
+    )
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    (finding,) = data["findings"]
+    assert f"The installed agrein plugin on claude ({label}) still runs it." in finding["message"]
+    assert finding["remediation"].startswith(f"{step}; then run: gardenia host setup  # ")
 
 
 def test_host_check_names_who_can_remove_a_managed_agrein_plugin_that_still_runs_the_leftover_cli(
