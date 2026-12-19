@@ -215,7 +215,7 @@ still times out under heavy load, it reports `reason: "timeout"` with a non-dest
 
 ### 2. Codex inspection through its CLI
 
-`gardenia host check` and `gardenia host setup` read Codex's plugin state with `codex plugin list --json`, as they read Claude Code's and Antigravity's through their own `plugin list --json`. They never read `~/.codex/config.toml`. The plugin cache is read only to find a plugin's `AGENTS.snippet.md` and `gardenia.plugin.toml`, an open item in [files gardenia reads](reference.md#files-gardenia-reads). Codex is inspected only while `codex` is on `PATH`. The [client interface limitations](reference.md#client-interface-limitations) list what this relies on.
+`gardenia host check` and `gardenia host setup` read Codex's plugin state with `codex plugin list --json`, as they read Claude Code's and Antigravity's through their own `plugin list --json`. They never read `~/.codex/config.toml`. The plugin cache, whose layout Codex documents, is read only to find a plugin's `AGENTS.snippet.md` and `gardenia.plugin.toml`; [files gardenia reads](reference.md#files-gardenia-reads) lists it. Codex is inspected only while `codex` is on `PATH`. The [client interface limitations](reference.md#client-interface-limitations) list what this relies on.
 
 ### 3. Linked worktrees vs. primary checkouts
 
