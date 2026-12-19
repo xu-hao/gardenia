@@ -10,19 +10,36 @@ from typing import Any
 
 from conftest import (
     add_codex_plugin,
+    break_plugin_list,
+    codex_listing_path,
+    empty_plugin_list,
+    identifier_entry,
+    IDENTIFIER_ROWS,
     install_agcoord_pair,
     install_healthy_host_shims,
     install_installer_shim,
+    logged_calls,
     make_isolated_env,
     make_python_shim,
     run_cli,
+    UNREADABLE_PLUGIN_LISTS,
+    unreadable_plugin_list_command,
 )
 import pytest
 
+from gardenia import clients as clients_mod
 from gardenia.cli import main as cli_main
 import gardenia.host as host_mod
 from gardenia.host import setup_host
-from gardenia.models import GardeniaError
+from gardenia.models import SUPPORTED_CLIENTS, GardeniaError
+
+
+# A fake codex whose plugin list is readable and empty: a fresh host, with no plugin installed yet.
+_EMPTY_CODEX_LIST = """
+import sys
+if sys.argv[1:4] == ["plugin", "list", "--json"]:
+    print('{"installed": [], "available": []}')
+"""
 
 
 def _install_logging_installer(
@@ -52,8 +69,11 @@ def test_host_setup_dry_run_plans_without_mutating(tmp_path: Path) -> None:
         "agy",
         f"""
         import json, sys
-        if sys.argv[1:] == ["plugin", "list", "--json"]:
+        if sys.argv[1:4] == ["plugin", "list", "--json"]:
             print("[]")
+            sys.exit(0)
+        if sys.argv[1:] == ["--version"]:
+            print("1.6.1")
             sys.exit(0)
         with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:
             fh.write(json.dumps({{'argv': sys.argv}}) + '\\n')
@@ -306,12 +326,12 @@ def test_host_setup_dry_run_plans_portula_cli_and_plugins_on_a_fresh_host(tmp_pa
             client,
             """
             import sys
-            if sys.argv[1:] == ["plugin", "list", "--json"]:
+            if sys.argv[1:4] == ["plugin", "list", "--json"]:
                 print("[]")
             """,
             log_path=log_path,
         )
-    make_python_shim(bin_dir, "codex", "pass\n", log_path=log_path)
+    make_python_shim(bin_dir, "codex", _EMPTY_CODEX_LIST, log_path=log_path)
     args = ["host", "setup", "--clients", "agy,claude,codex", "--broker", "skip", "--json"]
 
     def portula_commands(commands: list[list[str]]) -> list[list[str]]:
@@ -364,12 +384,12 @@ def test_host_setup_skips_portula_plugins_where_the_portula_cli_is_skipped_as_pl
             client,
             """
             import sys
-            if sys.argv[1:] == ["plugin", "list", "--json"]:
+            if sys.argv[1:4] == ["plugin", "list", "--json"]:
                 print("[]")
             """,
             log_path=log_path,
         )
-    make_python_shim(bin_dir, "codex", "pass\n", log_path=log_path)
+    make_python_shim(bin_dir, "codex", _EMPTY_CODEX_LIST, log_path=log_path)
     args = ["host", "setup", "--clients", "agy,claude,codex", "--broker", "skip", "--json"]
     if with_agcoord:
         args.append("--with-agcoord")
@@ -530,14 +550,14 @@ def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_p
     assert plugin_cmds == [
         ["claude", "plugin", "marketplace", "update", "portula"],
         ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
-        ["claude", "plugin", "enable", "portula@portula"],
+        ["claude", "plugin", "enable", "portula@portula", "--scope", "user"],
     ]
 
 
 _DISABLED_PORTULA_REFRESH_AND_ENABLE = [
     ["claude", "plugin", "marketplace", "update", "portula"],
     ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
-    ["claude", "plugin", "enable", "portula@portula"],
+    ["claude", "plugin", "enable", "portula@portula", "--scope", "user"],
 ]
 
 
@@ -781,7 +801,7 @@ def test_host_setup_removes_leftover_agrein_cli_in_the_run_that_refreshes_the_le
         ["codex", "plugin", "add", "agrein@agrein"],
         ["claude", "plugin", "marketplace", "update", "agrein"],
         ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
-        ["claude", "plugin", "enable", "agrein@agrein"],
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
@@ -1092,15 +1112,24 @@ def test_host_setup_refreshes_the_codex_agrein_plugin_but_keeps_the_cli_for_a_co
 
 
 @pytest.mark.parametrize(
-    ("version", "label"),
+    ("version", "clause"),
     [
-        pytest.param("0.8.9", "0.8.9", id="older"),
-        pytest.param(None, "unknown version", id="no-cache-directory"),
-        pytest.param("0.9.0rc1", "unknown version", id="unreadable-version"),
+        pytest.param("0.8.9", "the installed agrein plugin on codex (user 0.8.9 as agrein@fork) still runs it", id="older"),
+        pytest.param(
+            None,
+            "the installed agrein plugin on codex (user unknown version as agrein@fork) still runs it",
+            id="no-version",
+        ),
+        pytest.param(
+            "0.9.0rc1",
+            "the installed agrein plugin on codex (user 0.9.0rc1 as agrein@fork) reports a version gardenia does not "
+            "recognize, so it may still run the CLI",
+            id="unparseable-version",
+        ),
     ],
 )
 def test_host_setup_keeps_leftover_agrein_cli_when_a_codex_agrein_plugin_from_another_marketplace_is_older_or_unreadable(
-    tmp_path: Path, version: str | None, label: str
+    tmp_path: Path, version: str | None, clause: str
 ) -> None:
     env, bin_dir, log_path = _leftover_agrein_host(
         tmp_path,
@@ -1115,7 +1144,31 @@ def test_host_setup_keeps_leftover_agrein_cli_when_a_codex_agrein_plugin_from_an
     assert proc.returncode == 0, proc.stdout + proc.stderr
     keep = json.loads(proc.stdout)["actions"][-1]
     assert keep["kind"] == "skip"
-    assert f"the installed agrein plugin on codex (user {label} as agrein@fork) still runs it." in keep["description"]
+    assert clause in keep["description"]
+    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_keeps_leftover_agrein_cli_when_a_refresh_exits_zero_but_a_legacy_copy_stays_listed(
+    tmp_path: Path,
+) -> None:
+    # The fake claude accepts the update and still lists agrein 0.8.0, so the refresh did not take.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"claude": "0.8.0", "codex": "0.9.0", "agy": "0.9.0"},
+        refresh_applies=False,
+    )
+
+    proc = run_cli(["host", "setup", "--upgrade", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    actions = json.loads(proc.stdout)["actions"]
+    update = next(a for a in actions if a["command"] == ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"])
+    assert update["status"] == "executed"
+    keep = actions[-1]
+    assert (keep["kind"], keep["status"]) == ("skip", "skipped")
+    assert "after this run's refreshes, the installed agrein plugin on claude (0.8.0) still runs it" in keep["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
     assert (bin_dir / "agrein").exists()
 
@@ -1149,7 +1202,7 @@ def test_host_setup_removes_leftover_agrein_cli_when_a_codex_agrein_plugin_from_
         pytest.param("project", "0.8.0", True, id="old-project-copy"),
     ],
 )
-def test_host_setup_plans_no_enable_for_a_disabled_claude_agrein_plugin_that_exists_only_in_project_or_local_scope(
+def test_host_setup_plans_no_claude_command_for_an_agrein_copy_outside_the_user_scope(
     tmp_path: Path, scope: str, version: str, cli_stays: bool
 ) -> None:
     env, bin_dir, log_path = _leftover_agrein_host(
@@ -1167,20 +1220,20 @@ def test_host_setup_plans_no_enable_for_a_disabled_claude_agrein_plugin_that_exi
     assert planned.returncode == 0, planned.stdout + planned.stderr
     actions = json.loads(planned.stdout)["actions"]
     commands = [a["command"] for a in actions if a["kind"] == "command"]
-    # Setup touches only the user scope, so it does not enable a copy that lives in another scope.
-    assert [c for c in commands if c[:3] == ["claude", "plugin", "enable"]] == []
+    # The only copy is outside the user scope: setup installs, updates and enables nothing for Claude Code.
+    assert _claude_plugin_changes(commands) == []
     plugin_actions = [a for a in actions if a["component"] == "claude:agrein"]
-    assert [(a["kind"], a["status"]) for a in plugin_actions] == [("skip", "skipped")]
-    assert plugin_actions[0]["description"] == (
-        f"Claude Code plugin 'agrein@agrein' ({version}) is disabled in {scope} scope; "
-        "setup touches only the user scope, so it stays disabled."
+    assert [a["kind"] for a in plugin_actions] == ["skip"]
+    assert plugin_actions[-1]["description"] == (
+        f"Claude Code copy 'agrein@agrein' (version {version}, disabled, {scope} scope) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
     )
     assert (_UNINSTALL_AGREIN in commands) is not cli_stays
 
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     logged = _read_logged_commands(log_path)
-    assert [c for c in logged if c[:3] == ["claude", "plugin", "enable"]] == []
+    assert _claude_plugin_changes(logged) == []
     assert (_UNINSTALL_AGREIN in logged) is not cli_stays
 
 
@@ -1202,20 +1255,20 @@ def test_host_setup_still_enables_a_disabled_user_scoped_claude_agrein_plugin_be
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
     assert planned.returncode == 0, planned.stdout + planned.stderr
     assert _agrein_commands(_planned_commands(planned.stdout)) == [
-        ["claude", "plugin", "enable", "agrein@agrein"],
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == [
-        ["claude", "plugin", "enable", "agrein@agrein"],
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
 
 def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_no_scope(tmp_path: Path) -> None:
-    # Claude Code lists a copy without a scope: it is not known to be a user-scoped copy that setup refreshes.
+    # Claude Code lists the only agrein copy without a scope. It is not the user-scoped copy that setup manages.
     env, bin_dir, log_path = _leftover_agrein_host(
         tmp_path,
         installers={"uv": {"agrein": "0.8.0"}},
@@ -1227,7 +1280,14 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_n
 
     assert planned.returncode == 0, planned.stdout + planned.stderr
     actions = json.loads(planned.stdout)["actions"]
-    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == []
+    commands = [a["command"] for a in actions if a["kind"] == "command"]
+    assert _claude_plugin_changes(commands) == []
+    assert _UNINSTALL_AGREIN not in commands
+    (note,) = [a["description"] for a in actions if a["component"] == "claude:agrein" and a["kind"] == "skip"]
+    assert note == (
+        "Claude Code copy 'agrein@agrein' (version 0.8.0, enabled, no scope reported) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    )
     keep = actions[-1]
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
     assert "the installed agrein plugin on claude (unscoped 0.8.0) still runs it." in keep["description"]
@@ -1238,7 +1298,10 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_n
 
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
-    assert _agrein_commands(_read_logged_commands(log_path)) == []
+    logged = _read_logged_commands(log_path)
+    # Setup installs, updates and enables nothing for the unscoped copy, and keeps the CLI.
+    assert _claude_plugin_changes(logged) == []
+    assert _UNINSTALL_AGREIN not in logged
     assert (bin_dir / "agrein").exists()
 
 
@@ -1288,10 +1351,8 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_a
     assert (bin_dir / "agrein").exists()
 
 
-def test_host_setup_keeps_leftover_agrein_cli_while_codex_off_path_has_an_old_agrein_plugin_on_disk(
-    tmp_path: Path,
-) -> None:
-    # Codex keeps its plugin state on disk, so its old agrein plugin is seen even though setup cannot reach codex.
+def test_host_setup_removes_leftover_agrein_cli_while_codex_is_off_path(tmp_path: Path) -> None:
+    # Codex is not inspected while its binary is off PATH, so its old agrein plugin does not keep the CLI.
     env, bin_dir, log_path = _leftover_agrein_host(
         tmp_path,
         installers={"uv": {"agrein": "0.8.0"}},
@@ -1304,19 +1365,11 @@ def test_host_setup_keeps_leftover_agrein_cli_while_codex_off_path_has_an_old_ag
 
     assert planned.returncode == 0, planned.stdout + planned.stderr
     actions = json.loads(planned.stdout)["actions"]
-    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == []
-    keep = actions[-1]
-    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
-    assert "the installed agrein plugin on codex (0.8.0) still runs it." in keep["description"]
-    assert (
-        "To remove it, put codex on PATH so that setup can refresh the agrein plugin there, or update or uninstall "
-        "that plugin yourself; then run 'gardenia host setup'."
-    ) in keep["description"]
+    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == [_UNINSTALL_AGREIN]
 
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
-    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert _UNINSTALL_AGREIN in _read_logged_commands(log_path)
 
 
 @pytest.mark.parametrize(
@@ -1767,3 +1820,514 @@ def test_host_setup_returns_skewed_agc_client_using_broker_version_from_client_r
     cmds = _read_logged_commands(log_path)
     assert _HELD_UV_UPGRADE in cmds
     assert not any(c[:2] == ["agc", "host"] for c in cmds)
+
+
+# A fake codex whose refresh exits 0 and leaves the plugin list that __AFTER_ADD__ holds (a JSON text).
+CODEX_LISTING_AFTER_ADD = """
+import json
+import sys
+from pathlib import Path
+
+LISTING = Path(__LISTING__)
+args = sys.argv[1:]
+if "--version" in sys.argv:
+    print("codex-cli 0.177.4")
+    sys.exit(0)
+if args[:3] == ["plugin", "list", "--json"]:
+    print(LISTING.read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[:2] == ["plugin", "add"]:
+    LISTING.write_text(__AFTER_ADD__, encoding="utf-8")
+sys.exit(0)
+"""
+
+
+def test_host_setup_keeps_leftover_agrein_cli_while_a_nameless_codex_agrein_fork_plugin_still_runs_it(
+    tmp_path: Path,
+) -> None:
+    # The fork's Codex entry has no name key. It is still a copy that runs the CLI, so setup keeps the CLI.
+    env, bin_dir, _log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": None, "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0", named=False)
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _UNINSTALL_AGREIN not in _planned_commands(planned.stdout)
+    keep = json.loads(planned.stdout)["actions"][-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert keep["description"] == (
+        f"Keeping agrein CLI 0.8.0 at {bin_dir / 'agrein'}: the installed agrein plugin on codex "
+        f"(user 0.8.0 as agrein@fork) still runs it. To remove it, {_CODEX_FORK_STEP}; then run "
+        "'gardenia host setup'. Setup removes the CLI once no installed agrein plugin runs it."
+    )
+
+
+def test_host_setup_refreshes_a_codex_agrein_plugin_that_has_no_name_before_removing_the_cli(tmp_path: Path) -> None:
+    # Codex lists the stack's own plugin with no name key. Setup must still see the 0.8.0 copy, refresh it, and only
+    # then remove the CLI, rather than report it as up to date.
+    env, _bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    add_codex_plugin(tmp_path / "home", "agrein@agrein", version="0.8.0", named=False)
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert ["codex", "plugin", "add", "agrein@agrein"] in _planned_commands(planned.stdout)
+    assert "Codex plugin 'agrein@agrein' (0.8.0) is up to date." not in planned.stdout
+
+    log_path.unlink()
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _UNINSTALL_AGREIN in _read_logged_commands(log_path)
+
+
+def test_host_setup_keeps_leftover_agrein_cli_when_codex_lists_a_malformed_entry_only_after_the_refresh(
+    tmp_path: Path,
+) -> None:
+    # Codex's list reads cleanly before the refresh, so setup refreshes the copy. Its re-list after the refresh has an
+    # installed entry that names no plugin, so the listing is unreadable and the CLI stays.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    listing = codex_listing_path(tmp_path / "home")
+    make_python_shim(
+        bin_dir,
+        "codex",
+        CODEX_LISTING_AFTER_ADD.replace("__LISTING__", repr(str(listing))).replace(
+            "__AFTER_ADD__", repr(json.dumps({"installed": [{"version": "0.9.0", "enabled": True}], "available": []}))
+        ),
+        log_path=log_path,
+    )
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+
+    assert live.returncode == 0, live.stdout + live.stderr
+    actions = json.loads(live.stdout)["actions"]
+    assert ["codex", "plugin", "add", "agrein@agrein"] in [a["command"] for a in actions if a["kind"] == "command"]
+    keep = actions[-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert "the agrein plugin on codex could not be read, so it may still run it" in keep["description"]
+    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()
+
+
+def _append_listed_entry(home: Path, client: str, entry: Any) -> None:
+    """Add one installed entry to the fake client's plugin list, after the healthy shims have written it."""
+
+    if client == "codex":
+        path, key = codex_listing_path(home), "installed"
+    else:
+        path = home / ("fake-claude-plugin-list.json" if client == "claude" else "fake-agy-plugin-list.json")
+        key = "plugins"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload[key].append(entry)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("client", "case", "value"),
+    [
+        pytest.param(client, case, value, id=f"{client}-{case}")
+        for client, case, value, readable in IDENTIFIER_ROWS
+        if not readable
+    ],
+)
+def test_host_setup_keeps_the_leftover_cli_while_a_listed_identifier_is_unusable(
+    tmp_path: Path, client: str, case: str, value: Any
+) -> None:
+    env, _bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    _append_listed_entry(tmp_path / "home", client, identifier_entry(client, value))
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _UNINSTALL_AGREIN not in _planned_commands(planned.stdout)
+    keep = json.loads(planned.stdout)["actions"][-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert f"the agrein plugin on {client} could not be read, so it may still run it" in keep["description"]
+
+
+_CODEX_UNREADABLE_ROWS = [
+    pytest.param(case, value, id=case)
+    for client, case, value, readable in IDENTIFIER_ROWS
+    if client == "codex" and not readable
+]
+
+
+@pytest.mark.parametrize(("case", "value"), _CODEX_UNREADABLE_ROWS)
+def test_host_setup_keeps_the_leftover_cli_when_codex_relists_an_unusable_identifier_after_the_refresh(
+    tmp_path: Path, case: str, value: Any
+) -> None:
+    # Codex's list reads cleanly before the refresh, so setup refreshes the copy. The re-list after the refresh has an
+    # entry without a usable identifier, so the listing is unreadable and the CLI stays.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    listing = codex_listing_path(tmp_path / "home")
+    after_add = json.dumps({"installed": [identifier_entry("codex", value)], "available": []})
+    make_python_shim(
+        bin_dir,
+        "codex",
+        CODEX_LISTING_AFTER_ADD.replace("__LISTING__", repr(str(listing))).replace("__AFTER_ADD__", repr(after_add)),
+        log_path=log_path,
+    )
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+
+    assert live.returncode == 0, live.stdout + live.stderr
+    actions = json.loads(live.stdout)["actions"]
+    assert ["codex", "plugin", "add", "agrein@agrein"] in [a["command"] for a in actions if a["kind"] == "command"]
+    keep = actions[-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert "the agrein plugin on codex could not be read, so it may still run it" in keep["description"]
+    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()
+
+
+@pytest.mark.parametrize("client", ["codex", "claude", "agy"])
+def test_host_setup_keeps_the_cli_for_a_case_variant_copy_and_plans_no_refresh_for_it(tmp_path: Path, client: str) -> None:
+    # A copy whose name differs only in case still runs the CLI, so the CLI stays. Refresh matches the plugin name
+    # exactly, so setup plans nothing for that copy.
+    env, _bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    variant = "Agrein" if client == "agy" else "Agrein@agrein"
+    _append_listed_entry(tmp_path / "home", client, identifier_entry(client, variant))
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    commands = _planned_commands(planned.stdout)
+    assert _UNINSTALL_AGREIN not in commands
+    assert not any(variant in " ".join(command) for command in commands)
+    keep = json.loads(planned.stdout)["actions"][-1]
+    assert f"as {variant}) still runs it" in keep["description"]
+
+
+_UNINSTALL_PIPX = ["pipx", "uninstall", "agrein"]
+
+PIPX_VENV_CASES = [
+    pytest.param("agrein", {"main_package": {"package": "agrein"}}, True, id="venv-and-package-agrein"),
+    pytest.param("Agrein", {"main_package": {"package": "agrein"}}, True, id="names-agrein-in-another-case"),
+    pytest.param("agrein", {"main_package": {"package": "howhard"}}, False, id="metadata-names-another-package"),
+    pytest.param("agrein", {}, False, id="no-main-package"),
+    pytest.param("agrein", {"main_package": None}, False, id="main-package-not-an-object"),
+    pytest.param("agrein", {"main_package": {}}, False, id="package-missing"),
+    pytest.param("agrein", {"main_package": {"package": 7}}, False, id="package-not-a-string"),
+    pytest.param("agrein", "agrein", False, id="metadata-not-an-object"),
+    pytest.param("agrein-old", {"main_package": {"package": "agrein"}}, False, id="venv-named-otherwise"),
+]
+
+
+@pytest.mark.parametrize(("venv_name", "metadata", "counted"), PIPX_VENV_CASES)
+def test_pipx_counts_a_copy_only_when_its_venv_and_recorded_package_both_name_agrein(
+    tmp_path: Path, venv_name: str, metadata: Any, counted: bool
+) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={})
+    snapshot = {"pipx_spec_version": "0.1", "venvs": {venv_name: {"metadata": metadata}}}
+    make_python_shim(
+        bin_dir,
+        "pipx",
+        f"import sys\nif sys.argv[1:] == ['list', '--json']:\n    print({json.dumps(snapshot)!r})\nsys.exit(0)\n",
+        log_path=log_path,
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert (_UNINSTALL_PIPX in _planned_commands(planned.stdout)) is counted
+
+
+def _write_list_shim(bin_dir: Path, installer: str, mode: str) -> None:
+    """Install a fake uv or pipx whose list prints bytes that are not UTF-8, or exits 1."""
+
+    argv = ["tool", "list"] if installer == "uv" else ["list", "--json"]
+    reply = "sys.stdout.buffer.write(b'agrein v0.8.0\\n\\xff\\n')" if mode == "undecodable" else "sys.exit(1)"
+    make_python_shim(bin_dir, installer, f"import sys\nif sys.argv[1:] == {argv!r}:\n    {reply}\nsys.exit(0)\n")
+
+
+@pytest.mark.parametrize("installer", ["uv", "pipx"])
+def test_a_list_whose_output_is_not_utf8_is_read_like_a_failed_list(tmp_path: Path, installer: str) -> None:
+    env, bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={})
+    _write_list_shim(bin_dir, installer, "undecodable")
+    undecodable = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+    _write_list_shim(bin_dir, installer, "failing")
+    failing = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert undecodable.returncode == failing.returncode == 0, undecodable.stdout + undecodable.stderr
+    assert "Traceback" not in undecodable.stderr
+    assert json.loads(undecodable.stdout)["actions"] == json.loads(failing.stdout)["actions"]
+    commands = _planned_commands(undecodable.stdout)
+    assert _UNINSTALL_AGREIN not in commands
+    assert _UNINSTALL_PIPX not in commands
+
+
+# A plugin list that cannot be read: setup plans a skip, and no plugin command, for each managed plugin of that client.
+
+
+@pytest.fixture
+def short_plugin_list_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clients_mod, "PLUGIN_LIST_TIMEOUT_SECONDS", 0.5)
+
+
+def _unreadable_host(tmp_path: Path, client: str, mode: str) -> tuple[dict[str, str], Path]:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    install_healthy_host_shims(bin_dir, home, log_path=log_path)
+    _install_logging_installer(bin_dir, "uv", log_path)
+    break_plugin_list(home, client, mode)
+    return env, log_path
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["plan", "upgrade"])
+@pytest.mark.parametrize("mode", UNREADABLE_PLUGIN_LISTS)
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_an_unreadable_plugin_list_plans_a_skip_and_no_plugin_command(
+    tmp_path: Path, short_plugin_list_timeout: None, client: str, mode: str, upgrade: bool
+) -> None:
+    env, _log_path = _unreadable_host(tmp_path, client, mode)
+
+    res = setup_host(clients=[client], broker="skip", upgrade=upgrade, dry_run=True, env=env, platform="linux")
+
+    assert res["ok"] is True
+    skips = [action for action in res["actions"] if action["component"].startswith(f"{client}:")]
+    assert skips
+    assert {(action["kind"], action["status"]) for action in skips} == {("skip", "skipped")}
+    command = unreadable_plugin_list_command(client, mode)
+    for action in skips:
+        assert "unknown" in action["description"]
+        assert f"Run '{command}' to see why." in action["description"]
+    client_commands = [a for a in res["actions"] if a["kind"] == "command" and a["command"][0] == client]
+    assert client_commands == []
+
+
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_a_readable_plugin_list_with_no_plugins_still_plans_the_installs(tmp_path: Path, client: str) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home)
+    empty_plugin_list(home, client)
+
+    res = setup_host(clients=[client], broker="skip", dry_run=True, env=env, platform="linux")
+
+    skips = [a for a in res["actions"] if a["kind"] == "skip" and a["component"].startswith(f"{client}:")]
+    assert skips == []
+    installs = [a["command"] for a in res["actions"] if a["kind"] == "command" and a["command"][0] == client]
+    assert any("agrein" in " ".join(command) for command in installs)
+
+
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_an_unreadable_plugin_list_leaves_the_plan_of_the_other_clients_alone(
+    tmp_path: Path, short_plugin_list_timeout: None, client: str
+) -> None:
+    env, _log_path = _unreadable_host(tmp_path, client, "garbage")
+    others = [name for name in SUPPORTED_CLIENTS if name != client]
+
+    untargeted = setup_host(clients=others, broker="skip", upgrade=True, dry_run=True, env=env, platform="linux")
+    assert [a for a in untargeted["actions"] if a["component"].startswith(f"{client}:")] == []
+
+    targeted = setup_host(
+        clients=list(SUPPORTED_CLIENTS), broker="skip", upgrade=True, dry_run=True, env=env, platform="linux"
+    )
+    for other in others:
+        commands = [a for a in targeted["actions"] if a["kind"] == "command" and a["command"][0] == other]
+        assert commands, f"{other} still gets its plan"
+    broken = [a for a in targeted["actions"] if a["component"].startswith(f"{client}:")]
+    assert broken and {a["kind"] for a in broken} == {"skip"}
+
+
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_an_unreadable_plugin_list_keeps_the_leftover_agrein_cli(
+    tmp_path: Path, short_plugin_list_timeout: None, client: str
+) -> None:
+    env, _bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    break_plugin_list(tmp_path / "home", client, "garbage")
+
+    res = setup_host(clients=list(SUPPORTED_CLIENTS), broker="skip", dry_run=True, env=env, platform="linux")
+
+    commands = [a["command"] for a in res["actions"] if a["kind"] == "command"]
+    assert _UNINSTALL_AGREIN not in commands
+    assert [a for a in res["actions"] if a["component"] == "agrein" and a["kind"] == "skip"]
+
+
+@pytest.mark.parametrize("mode", UNREADABLE_PLUGIN_LISTS)
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_host_check_exits_1_and_names_the_command_for_an_unreadable_plugin_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    short_plugin_list_timeout: None,
+    client: str,
+    mode: str,
+) -> None:
+    env, _log_path = _unreadable_host(tmp_path, client, mode)
+    monkeypatch.setattr("os.environ", dict(env))
+
+    rc = cli_main(["host", "check", "--json"])
+
+    data = json.loads(capsys.readouterr().out)
+    command = unreadable_plugin_list_command(client, mode)
+    assert rc == 1
+    assert data["ok"] is False
+    assert data["host"]["clients"][client]["error_command"] == command
+    errors = [f for f in data["findings"] if f["component"] == client and f["severity"] == "error"]
+    assert [finding["remediation"] for finding in errors] == [command]
+
+
+@pytest.mark.parametrize("mode", UNREADABLE_PLUGIN_LISTS)
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_host_setup_exits_0_and_runs_no_plugin_command_for_an_unreadable_plugin_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    short_plugin_list_timeout: None,
+    client: str,
+    mode: str,
+) -> None:
+    env, log_path = _unreadable_host(tmp_path, client, mode)
+    monkeypatch.setattr("os.environ", dict(env))
+
+    rc = cli_main(["host", "setup", "--broker", "skip", "--clients", client, "--json"])
+
+    data = json.loads(capsys.readouterr().out)
+    assert (rc, data["ok"]) == (0, True)
+    skips = [action for action in data["actions"] if action["component"].startswith(f"{client}:")]
+    assert skips and {action["kind"] for action in skips} == {"skip"}
+    changes = [args for args in logged_calls(log_path, client) if args[:1] == ["plugin"] and args[1:2] != ["list"]]
+    assert changes == []
+
+
+def test_an_unusable_claude_entry_makes_the_whole_list_unreadable_so_setup_plans_no_install(tmp_path: Path) -> None:
+    # The review's reproduction: a stack plugin is enabled at 0.15.0, and a second entry has no id. The listing is
+    # unreadable, so setup plans only skips for claude and no install, and host check reports the listing.
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(
+        bin_dir,
+        home,
+        claude_plugins=[
+            {"id": "howhard@howhard", "version": "0.15.0", "scope": "user", "enabled": True},
+            {"scope": "user", "version": "0.8.0", "enabled": True},
+        ],
+    )
+
+    planned = run_cli(["host", "setup", "--clients", "claude", "--json", "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    claude = [a for a in actions if a["component"].startswith("claude:")]
+    assert claude and {a["kind"] for a in claude} == {"skip"}
+    assert all("Run 'claude plugin list --json' to see why." in a["description"] for a in claude)
+
+    checked = run_cli(["host", "check", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
+    assert checked.returncode == 1, checked.stdout + checked.stderr
+    assert json.loads(checked.stdout)["host"]["clients"]["claude"]["error_command"] == "claude plugin list --json"
+
+
+def _claude_host(tmp_path: Path, agrein_claude_entries: list[dict[str, Any]]) -> tuple[dict[str, str], Path]:
+    # Claude Code lists the given agrein entries, and the other stack plugins healthy. No agrein CLI is left behind.
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    install_healthy_host_shims(bin_dir, home, agrein_claude_entries=agrein_claude_entries, log_path=log_path)
+    _install_logging_installer(bin_dir, "uv", log_path)
+    return env, log_path
+
+
+_CLAUDE_SCOPE_WORDS = {"user": "user scope", "project": "project scope", None: "no scope reported"}
+
+
+def _claude_plugin_changes(commands: list[list[str]]) -> list[list[str]]:
+    """The commands that change Claude Code plugins: every plugin command except a listing."""
+    return [c for c in commands if c[:2] == ["claude", "plugin"] and c[2:3] != ["list"]]
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["plan", "upgrade"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize("scope", ["user", "project", None], ids=["user", "project", "no-scope"])
+def test_host_setup_on_claude_leaves_a_fork_copy_alone_and_plans_nothing_for_claude(
+    tmp_path: Path, scope: str | None, enabled: bool, upgrade: bool
+) -> None:
+    entry: dict[str, Any] = {"id": "agrein@fork", "version": "0.8.0", "scope": scope, "enabled": enabled}
+    if scope == "project":
+        entry["projectPath"] = str(tmp_path / "app")
+    env, _log_path = _claude_host(tmp_path, [entry])
+    args = ["host", "setup", "--clients", "claude", "--json", *(["--upgrade"] if upgrade else [])]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    claude = [a for a in json.loads(planned.stdout)["actions"] if a["component"] == "claude:agrein"]
+    # The fork copy is the only copy: setup plans no install, no update and no enable, only the one skip.
+    assert [a["kind"] for a in claude] == ["skip"]
+    state = "enabled" if enabled else "disabled"
+    assert claude[0]["description"] == (
+        f"Claude Code copy 'agrein@fork' (version 0.8.0, {state}, {_CLAUDE_SCOPE_WORDS[scope]}) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    )
+
+    checked = run_cli(["host", "check", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
+    data = json.loads(checked.stdout)
+    plugin = data["host"]["clients"]["claude"]["plugins"]["agrein"]
+    assert {key: plugin[key] for key in ("installed", "id", "enabled", "version", "scope")} == {
+        "installed": True,
+        "id": "agrein@fork",
+        "enabled": enabled,
+        "version": "0.8.0",
+        "scope": scope,
+    }
+    assert [f for f in data["findings"] if f["component"] == "claude:agrein" and "is not installed" in f["message"]] == []
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["plan", "upgrade"])
+@pytest.mark.parametrize("fork_enabled", [True, False], ids=["fork-enabled", "fork-disabled"])
+@pytest.mark.parametrize("managed_enabled", [True, False], ids=["managed-enabled", "managed-disabled"])
+def test_host_setup_on_claude_with_both_copies_manages_the_user_copy_and_ignores_the_fork(
+    tmp_path: Path, managed_enabled: bool, fork_enabled: bool, upgrade: bool
+) -> None:
+    entries = [
+        {"id": "agrein@agrein", "version": "0.9.0", "scope": "user", "enabled": managed_enabled},
+        {"id": "agrein@fork", "version": "0.8.0", "scope": "user", "enabled": fork_enabled},
+    ]
+    env, _log_path = _claude_host(tmp_path, entries)
+    args = ["host", "setup", "--clients", "claude", "--json", *(["--upgrade"] if upgrade else [])]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    claude = [a for a in json.loads(planned.stdout)["actions"] if a["component"] == "claude:agrein"]
+    commands = [a["command"] for a in claude if a["kind"] == "command"]
+    expected: list[list[str]] = []
+    if upgrade:
+        expected += [
+            ["claude", "plugin", "marketplace", "update", "agrein"],
+            ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+        ]
+    if not managed_enabled:
+        expected.append(["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"])
+    assert commands == expected
+    # The managed copy is planned as usual. The fork gets neither an action nor a note beside it.
+    up_to_date = [] if upgrade or not managed_enabled else ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
+    assert [a["description"] for a in claude if a["kind"] == "skip"] == up_to_date
+
+
+def test_host_setup_on_claude_never_runs_a_command_on_the_fork_copy(tmp_path: Path) -> None:
+    entries = [
+        {"id": "agrein@agrein", "version": "0.9.0", "scope": "user", "enabled": False},
+        {"id": "agrein@fork", "version": "0.8.0", "scope": "user", "enabled": True},
+    ]
+    env, log_path = _claude_host(tmp_path, entries)
+
+    live = run_cli(["host", "setup", "--clients", "claude", "--json", "--upgrade"], cwd=tmp_path, env=env)
+
+    assert live.returncode == 0, live.stdout + live.stderr
+    logged = [c for c in _read_logged_commands(log_path) if c[:2] == ["claude", "plugin"]]
+    assert ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"] in logged
+    assert ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"] in logged
+    assert not any("agrein@fork" in c for c in logged)

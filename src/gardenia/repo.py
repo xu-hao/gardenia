@@ -868,7 +868,6 @@ def _report_agrein_leftovers(repo_root: Path, git_common_dir: Path, findings: li
 def _inspect_howhard_local_store(git_common_dir: Path, findings: list[Finding]) -> dict[str, Any]:
     store_dir = git_common_dir / "howhard"
     exists = store_dir.is_dir()
-    store_json = (store_dir / "store.json").is_file()
     payloads_sqlite = (store_dir / "payloads.sqlite3").is_file()
 
     requests_dir = store_dir / "requests"
@@ -895,7 +894,6 @@ def _inspect_howhard_local_store(git_common_dir: Path, findings: list[Finding]) 
     return {
         "path": str(store_dir),
         "exists": exists,
-        "store_json": store_json,
         "payloads_sqlite": payloads_sqlite,
         "legacy_requests_json_count": legacy_requests,
         "legacy_decisions_json_count": legacy_decisions,

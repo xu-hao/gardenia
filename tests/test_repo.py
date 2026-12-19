@@ -516,3 +516,30 @@ def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(
     assert agrein_toml.read_text(encoding="utf-8") == "[policy\nbroken = true\n"
     assert (wt / "agrein.toml").is_file()
     assert sorted(path.name for path in store_dir.iterdir()) == ["store.json", "topology.sqlite3"]
+
+
+def test_repo_check_reads_only_the_documented_howhard_store_files(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+    run_cli(["repo", "init", "--repo", str(repo), "--save-config"], cwd=tmp_path, env=env)
+
+    # store.json is not a documented howhard file, so gardenia does not read it and does not report it.
+    store_dir = repo / ".git" / "howhard"
+    store_dir.mkdir(parents=True)
+    (store_dir / "store.json").write_text("{}", encoding="utf-8")
+    (store_dir / "payloads.sqlite3").write_bytes(b"SQLite format 3\x00")
+
+    chk = run_cli(["repo", "check", "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
+    assert chk.returncode == 0
+    howhard = json.loads(chk.stdout)["repo"]["local_state"]["howhard_store"]
+    assert set(howhard) == {
+        "path",
+        "exists",
+        "payloads_sqlite",
+        "legacy_requests_json_count",
+        "legacy_decisions_json_count",
+        "has_legacy_loose_json",
+    }
+    assert howhard["exists"] is True
+    assert howhard["payloads_sqlite"] is True
+    assert howhard["has_legacy_loose_json"] is False

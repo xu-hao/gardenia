@@ -8,7 +8,7 @@ import tomllib
 
 import pytest
 
-from conftest import init_git_repo, make_isolated_env, run_cli
+from conftest import init_git_repo, make_isolated_env, make_python_shim, run_cli
 from test_custom_tools import _hotgate_host
 
 from gardenia.host import resolve_tool_snippets
@@ -499,10 +499,13 @@ def test_undecodable_host_plugin_state_never_crashes_check_or_render(tmp_path: P
     env, _ = _plugin_env(tmp_path)
     repo = _repo(tmp_path, env, f'tools = ["hotgate"]\n{VALID}')
     _init(tmp_path, env, repo)
-    codex_config = Path(env["HOME"]) / ".codex" / "config.toml"
-    codex_config.parent.mkdir(parents=True)
-    codex_config.write_bytes(b"\xff\xfe not utf-8")
+    # Codex's plugin list is not UTF-8 text, so its plugins are unreadable: that must not crash check or render.
+    make_python_shim(tmp_path / "bin", "codex", """
+        import sys
+        sys.stdout.buffer.write(bytes([255, 254]) + b" not utf-8")
+    """)
 
     check = _gardenia(tmp_path, env, "repo", "check", "--repo", str(repo), "--strict")
-    assert _param_findings(check) == [("repo", "info", "params:hotgate")]
+    # The plugin's local snippet and manifest still validate its params, so no params finding is reported.
+    assert _param_findings(check) == []
     _gardenia(tmp_path, env, "repo", "render", "--repo", str(repo))
