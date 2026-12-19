@@ -1,8 +1,8 @@
 """Agent client adapters: the one place that knows a client's name, its CLI, and its plugin commands.
 
 Callers reach a client only through ADAPTERS, which is keyed by the names in SUPPORTED_CLIENTS. Choosing an
-adapter by its name is allowed; comparing a client name anywhere else is not, and a test enforces that. An
-adapter reads a client's plugin state from what that client's own CLI reports.
+adapter by its name is allowed; spelling a client name as a string literal anywhere else is not, and a test enforces
+that. An adapter reads a client's plugin state from what that client's own CLI reports.
 """
 
 from __future__ import annotations
@@ -697,7 +697,7 @@ def marketplace_source(plugin: PluginSpec) -> str:
     return plugin.source.removeprefix("git+")
 
 
-# The one adapter per client. Callers choose an adapter by its name; nothing else compares a client name.
+# The one adapter per client. Callers choose an adapter by its name; nothing else spells a client name.
 ADAPTERS: dict[str, ClientAdapter] = {
     "codex": CodexAdapter(),
     "claude": ClaudeAdapter(),

@@ -30,22 +30,29 @@ sys.exit(0)
 """
 
 
-def _client_names_in(node: ast.AST) -> set[str]:
-    return {
-        child.value
-        for child in ast.walk(node)
-        if isinstance(child, ast.Constant) and isinstance(child.value, str) and child.value in SUPPORTED_CLIENTS
-    }
+DEFINITION_MODULE = "models.py"
 
 
-def client_name_comparisons(source: str) -> list[int]:
-    """Return the line numbers of comparisons in source that name a client."""
+def client_name_literals(source: str, module: str = "snippet.py") -> list[int]:
+    """Return the line numbers of string literals in source that spell a client name.
 
-    return [
+    The SUPPORTED_CLIENTS definition in models.py is the one allowed spelling, so its literals are left out there.
+    """
+
+    tree = ast.parse(source)
+    exempt: set[int] = set()
+    if module == DEFINITION_MODULE:
+        for statement in tree.body:
+            if isinstance(statement, ast.AnnAssign) and getattr(statement.target, "id", None) == "SUPPORTED_CLIENTS":
+                exempt.update(id(node) for node in ast.walk(statement))
+    return sorted(
         node.lineno
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Compare) and any(_client_names_in(operand) for operand in (node.left, *node.comparators))
-    ]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value in SUPPORTED_CLIENTS
+        and id(node) not in exempt
+    )
 
 
 def test_registry_has_one_adapter_per_supported_client() -> None:
@@ -53,30 +60,44 @@ def test_registry_has_one_adapter_per_supported_client() -> None:
     assert all(adapter.name == name for name, adapter in ADAPTERS.items())
 
 
-def test_nothing_outside_the_adapters_compares_a_client_name() -> None:
-    offenders = sorted(
-        f"{path.name}:{line}"
-        for path in SOURCE_DIR.glob("*.py")
-        if path.name not in ADAPTER_MODULES
-        for line in client_name_comparisons(path.read_text(encoding="utf-8"))
-    )
+def test_nothing_outside_the_adapters_spells_a_client_name() -> None:
+    offenders = []
+    for path in sorted(SOURCE_DIR.rglob("*.py")):
+        relative = path.relative_to(SOURCE_DIR).as_posix()
+        if relative in ADAPTER_MODULES:
+            continue
+        offenders.extend(f"{relative}:{line}" for line in client_name_literals(path.read_text(encoding="utf-8"), relative))
     assert offenders == []
 
 
 @pytest.mark.parametrize(
     "snippet",
-    ['if client == "claude":\n    pass', 'if name in ("codex", "agy"):\n    pass', 'ok = "agy" != value'],
+    [
+        'if client == "claude":\n    pass',
+        'match client:\n    case "agy":\n        pass',
+        'for name in ("codex", "agy"):\n    pass',
+        'plugins.get("claude")',
+        'ADAPTERS_BY_LABEL["agy"]',
+        'CLIENT = "codex"',
+        'ok = "agy" != value',
+    ],
 )
-def test_the_boundary_check_flags_client_name_comparisons(snippet: str) -> None:
-    assert client_name_comparisons(snippet)
+def test_the_boundary_check_flags_every_spelling_of_a_client_name(snippet: str) -> None:
+    assert client_name_literals(snippet)
 
 
 @pytest.mark.parametrize(
     "snippet",
-    ["client in SUPPORTED_CLIENTS", 'plugins = {"claude": 1}', 'label = "Claude Code"'],
+    ["client in SUPPORTED_CLIENTS", "ADAPTERS[client]", 'label = "Claude Code"', 'names = ["claudette", "codex-cli"]'],
 )
 def test_the_boundary_check_allows_registry_lookups_and_labels(snippet: str) -> None:
-    assert client_name_comparisons(snippet) == []
+    assert client_name_literals(snippet) == []
+
+
+def test_the_models_definition_of_supported_clients_is_the_only_allowed_spelling() -> None:
+    definition = 'SUPPORTED_CLIENTS: tuple[str, ...] = ("codex", "claude", "agy")'
+    assert client_name_literals(definition, DEFINITION_MODULE) == []
+    assert client_name_literals(definition, "host.py") == [1, 1, 1]
 
 
 def _builtin(name: str) -> PluginSpec:
