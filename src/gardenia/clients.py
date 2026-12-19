@@ -216,6 +216,14 @@ class ClientAdapter:
             listings[key] = result
         return result
 
+    def failed_listing_command(self, path: str | None, listings: PluginListings | None) -> str | None:
+        """The plugin list command whose output could not be read, or None when the list was read or never ran."""
+
+        if path is None or listings is None:
+            return None
+        found = listings.get((self.name, path))
+        return found[2] if found is not None and found[1] is not None else None
+
     def _list_plugins(
         self,
         path: str,

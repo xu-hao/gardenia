@@ -1436,6 +1436,7 @@ def check_host(
                 "version": None,
                 "plugins": {},
                 "error": "not-on-path",
+                "error_command": None,
             }
             continue
 
@@ -1464,6 +1465,7 @@ def check_host(
             "version": ADAPTERS[client].version(path, effective_env),
             "plugins": plugins,
             "error": err,
+            "error_command": ADAPTERS[client].failed_listing_command(path, listings),
         }
 
     for retired in RETIRED_TOOLS:
@@ -1912,7 +1914,8 @@ def setup_host(
         if retired.plugin and retired.name in leftover_clis
     }
     for client in target_clients:
-        client_plugins = state["clients"].get(client, {}).get("plugins", {})
+        client_state = state["clients"].get(client, {})
+        client_plugins = client_state.get("plugins", {})
         for plugin in config.plugins_for(client):
             pkg = plugin.name
             if _plugin_unsupported_here(plugin, config, is_linux=is_linux, with_agcoord=with_agcoord):
@@ -1923,6 +1926,22 @@ def setup_host(
                         description=(
                             f"Skipping {client} plugin '{pkg}' (platform-unsupported): its hooks run the "
                             f"{plugin.cli} CLI, which is skipped on this host."
+                        ),
+                        status="skipped",
+                    )
+                )
+                continue
+            if client_state.get("error") is not None:
+                # The plugin list could not be read, so this plugin's state is unknown and no plugin command is planned.
+                # The check reports why, and the command named here is the one that shows it.
+                command = client_state["error_command"]
+                actions.append(
+                    PlannedAction(
+                        kind="skip",
+                        component=f"{client}:{pkg}",
+                        description=(
+                            f"Skipping {client} plugin '{pkg}': its state is unknown because the {client} plugin list "
+                            f"could not be read. Run '{command}' to see why."
                         ),
                         status="skipped",
                     )

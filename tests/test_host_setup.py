@@ -10,22 +10,36 @@ from typing import Any
 
 from conftest import (
     add_codex_plugin,
+    break_plugin_list,
     codex_listing_path,
+    empty_plugin_list,
     identifier_entry,
     IDENTIFIER_ROWS,
     install_agcoord_pair,
     install_healthy_host_shims,
     install_installer_shim,
+    logged_calls,
     make_isolated_env,
     make_python_shim,
     run_cli,
+    UNREADABLE_PLUGIN_LISTS,
+    unreadable_plugin_list_command,
 )
 import pytest
 
+from gardenia import clients as clients_mod
 from gardenia.cli import main as cli_main
 import gardenia.host as host_mod
 from gardenia.host import setup_host
-from gardenia.models import GardeniaError
+from gardenia.models import SUPPORTED_CLIENTS, GardeniaError
+
+
+# A fake codex whose plugin list is readable and empty: a fresh host, with no plugin installed yet.
+_EMPTY_CODEX_LIST = """
+import sys
+if sys.argv[1:4] == ["plugin", "list", "--json"]:
+    print('{"installed": [], "available": []}')
+"""
 
 
 def _install_logging_installer(
@@ -55,7 +69,7 @@ def test_host_setup_dry_run_plans_without_mutating(tmp_path: Path) -> None:
         "agy",
         f"""
         import json, sys
-        if sys.argv[1:] == ["plugin", "list", "--json"]:
+        if sys.argv[1:4] == ["plugin", "list", "--json"]:
             print("[]")
             sys.exit(0)
         if sys.argv[1:] == ["--version"]:
@@ -312,12 +326,12 @@ def test_host_setup_dry_run_plans_portula_cli_and_plugins_on_a_fresh_host(tmp_pa
             client,
             """
             import sys
-            if sys.argv[1:] == ["plugin", "list", "--json"]:
+            if sys.argv[1:4] == ["plugin", "list", "--json"]:
                 print("[]")
             """,
             log_path=log_path,
         )
-    make_python_shim(bin_dir, "codex", "pass\n", log_path=log_path)
+    make_python_shim(bin_dir, "codex", _EMPTY_CODEX_LIST, log_path=log_path)
     args = ["host", "setup", "--clients", "agy,claude,codex", "--broker", "skip", "--json"]
 
     def portula_commands(commands: list[list[str]]) -> list[list[str]]:
@@ -370,12 +384,12 @@ def test_host_setup_skips_portula_plugins_where_the_portula_cli_is_skipped_as_pl
             client,
             """
             import sys
-            if sys.argv[1:] == ["plugin", "list", "--json"]:
+            if sys.argv[1:4] == ["plugin", "list", "--json"]:
                 print("[]")
             """,
             log_path=log_path,
         )
-    make_python_shim(bin_dir, "codex", "pass\n", log_path=log_path)
+    make_python_shim(bin_dir, "codex", _EMPTY_CODEX_LIST, log_path=log_path)
     args = ["host", "setup", "--clients", "agy,claude,codex", "--broker", "skip", "--json"]
     if with_agcoord:
         args.append("--with-agcoord")
@@ -1810,7 +1824,7 @@ args = sys.argv[1:]
 if "--version" in sys.argv:
     print("codex-cli 0.177.4")
     sys.exit(0)
-if args == ["plugin", "list", "--json"]:
+if args[:3] == ["plugin", "list", "--json"]:
     print(LISTING.read_text(encoding="utf-8"))
     sys.exit(0)
 if args[:2] == ["plugin", "add"]:
@@ -2046,3 +2060,159 @@ def test_a_list_whose_output_is_not_utf8_is_read_like_a_failed_list(tmp_path: Pa
     commands = _planned_commands(undecodable.stdout)
     assert _UNINSTALL_AGREIN not in commands
     assert _UNINSTALL_PIPX not in commands
+
+
+# A plugin list that cannot be read: setup plans a skip, and no plugin command, for each managed plugin of that client.
+
+
+@pytest.fixture
+def short_plugin_list_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clients_mod, "PLUGIN_LIST_TIMEOUT_SECONDS", 0.5)
+
+
+def _unreadable_host(tmp_path: Path, client: str, mode: str) -> tuple[dict[str, str], Path]:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    install_healthy_host_shims(bin_dir, home, log_path=log_path)
+    _install_logging_installer(bin_dir, "uv", log_path)
+    break_plugin_list(home, client, mode)
+    return env, log_path
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["plan", "upgrade"])
+@pytest.mark.parametrize("mode", UNREADABLE_PLUGIN_LISTS)
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_an_unreadable_plugin_list_plans_a_skip_and_no_plugin_command(
+    tmp_path: Path, short_plugin_list_timeout: None, client: str, mode: str, upgrade: bool
+) -> None:
+    env, _log_path = _unreadable_host(tmp_path, client, mode)
+
+    res = setup_host(clients=[client], broker="skip", upgrade=upgrade, dry_run=True, env=env, platform="linux")
+
+    assert res["ok"] is True
+    skips = [action for action in res["actions"] if action["component"].startswith(f"{client}:")]
+    assert skips
+    assert {(action["kind"], action["status"]) for action in skips} == {("skip", "skipped")}
+    command = unreadable_plugin_list_command(client, mode)
+    for action in skips:
+        assert "unknown" in action["description"]
+        assert f"Run '{command}' to see why." in action["description"]
+    client_commands = [a for a in res["actions"] if a["kind"] == "command" and a["command"][0] == client]
+    assert client_commands == []
+
+
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_a_readable_plugin_list_with_no_plugins_still_plans_the_installs(tmp_path: Path, client: str) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home)
+    empty_plugin_list(home, client)
+
+    res = setup_host(clients=[client], broker="skip", dry_run=True, env=env, platform="linux")
+
+    skips = [a for a in res["actions"] if a["kind"] == "skip" and a["component"].startswith(f"{client}:")]
+    assert skips == []
+    installs = [a["command"] for a in res["actions"] if a["kind"] == "command" and a["command"][0] == client]
+    assert any("agrein" in " ".join(command) for command in installs)
+
+
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_an_unreadable_plugin_list_leaves_the_plan_of_the_other_clients_alone(
+    tmp_path: Path, short_plugin_list_timeout: None, client: str
+) -> None:
+    env, _log_path = _unreadable_host(tmp_path, client, "garbage")
+    others = [name for name in SUPPORTED_CLIENTS if name != client]
+
+    untargeted = setup_host(clients=others, broker="skip", upgrade=True, dry_run=True, env=env, platform="linux")
+    assert [a for a in untargeted["actions"] if a["component"].startswith(f"{client}:")] == []
+
+    targeted = setup_host(
+        clients=list(SUPPORTED_CLIENTS), broker="skip", upgrade=True, dry_run=True, env=env, platform="linux"
+    )
+    for other in others:
+        commands = [a for a in targeted["actions"] if a["kind"] == "command" and a["command"][0] == other]
+        assert commands, f"{other} still gets its plan"
+    broken = [a for a in targeted["actions"] if a["component"].startswith(f"{client}:")]
+    assert broken and {a["kind"] for a in broken} == {"skip"}
+
+
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_an_unreadable_plugin_list_keeps_the_leftover_agrein_cli(
+    tmp_path: Path, short_plugin_list_timeout: None, client: str
+) -> None:
+    env, _bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    break_plugin_list(tmp_path / "home", client, "garbage")
+
+    res = setup_host(clients=list(SUPPORTED_CLIENTS), broker="skip", dry_run=True, env=env, platform="linux")
+
+    commands = [a["command"] for a in res["actions"] if a["kind"] == "command"]
+    assert _UNINSTALL_AGREIN not in commands
+    assert [a for a in res["actions"] if a["component"] == "agrein" and a["kind"] == "skip"]
+
+
+@pytest.mark.parametrize("mode", UNREADABLE_PLUGIN_LISTS)
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_host_check_exits_1_and_names_the_command_for_an_unreadable_plugin_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    short_plugin_list_timeout: None,
+    client: str,
+    mode: str,
+) -> None:
+    env, _log_path = _unreadable_host(tmp_path, client, mode)
+    monkeypatch.setattr("os.environ", dict(env))
+
+    rc = cli_main(["host", "check", "--json"])
+
+    data = json.loads(capsys.readouterr().out)
+    command = unreadable_plugin_list_command(client, mode)
+    assert rc == 1
+    assert data["ok"] is False
+    assert data["host"]["clients"][client]["error_command"] == command
+    errors = [f for f in data["findings"] if f["component"] == client and f["severity"] == "error"]
+    assert [finding["remediation"] for finding in errors] == [command]
+
+
+@pytest.mark.parametrize("mode", UNREADABLE_PLUGIN_LISTS)
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_host_setup_exits_0_and_runs_no_plugin_command_for_an_unreadable_plugin_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    short_plugin_list_timeout: None,
+    client: str,
+    mode: str,
+) -> None:
+    env, log_path = _unreadable_host(tmp_path, client, mode)
+    monkeypatch.setattr("os.environ", dict(env))
+
+    rc = cli_main(["host", "setup", "--broker", "skip", "--clients", client, "--json"])
+
+    data = json.loads(capsys.readouterr().out)
+    assert (rc, data["ok"]) == (0, True)
+    skips = [action for action in data["actions"] if action["component"].startswith(f"{client}:")]
+    assert skips and {action["kind"] for action in skips} == {"skip"}
+    changes = [args for args in logged_calls(log_path, client) if args[:1] == ["plugin"] and args[1:2] != ["list"]]
+    assert changes == []
+
+
+def test_an_unusable_claude_entry_makes_the_whole_list_unreadable_so_setup_plans_no_install(tmp_path: Path) -> None:
+    # The review's reproduction: a stack plugin is enabled at 0.15.0, and a second entry has no id. The listing is
+    # unreadable, so the stack plugin is not read as absent, and setup plans no install or refresh for the client.
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(
+        bin_dir,
+        home,
+        claude_plugins=[
+            {"id": "howhard@howhard", "version": "0.15.0", "scope": "user", "enabled": True},
+            {"scope": "user", "version": "0.8.0", "enabled": True},
+        ],
+    )
+
+    res = setup_host(clients=["claude"], broker="skip", dry_run=True, env=env, platform="linux")
+
+    claude = [action for action in res["actions"] if action["component"].startswith("claude:")]
+    assert claude and {action["kind"] for action in claude} == {"skip"}
+    assert all("claude plugin list --json" in action["description"] for action in claude)
+    commands = [a for a in res["actions"] if a["kind"] == "command" and a["command"][0] == "claude"]
+    assert commands == []
