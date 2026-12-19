@@ -334,7 +334,7 @@ class ClientAdapter:
     def upgrade_remediation(self, plugin: PluginSpec) -> str:
         raise NotImplementedError
 
-    def enable_remediation(self, pkg: str) -> str:
+    def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         raise NotImplementedError
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
@@ -346,9 +346,22 @@ class ClientAdapter:
         raise NotImplementedError
 
 
-def _is_managed_claude_copy(item: Mapping[str, Any], pkg: str) -> bool:
-    # The one Claude Code copy setup manages: name@name in the user scope, matched exactly.
-    return item.get("id") == f"{pkg}@{pkg}" and optional_text(item.get("scope")) == "user"
+def _preferred_claude_copy(entries: list[Any], pkg: str) -> Mapping[str, Any] | None:
+    # The copy the Claude Code state reports, as it was before the adapters: a copy whose name part is pkg, preferring
+    # the exact id, then the user scope, then an enabled copy. Setup decides from that copy whether it manages it.
+    exact_id = f"{pkg}@{pkg}"
+    named = [item for item in entries if _name_part(item["id"]) == pkg]
+    if not named:
+        return None
+    return max(
+        named,
+        key=lambda item: (
+            item["id"] == exact_id,
+            optional_text(item.get("scope")) == "user",
+            bool(item.get("enabled", False)),
+        ),
+    )
+
 
 
 def _claude_copy_note(copy: Mapping[str, Any], plugin_id: str) -> str:
@@ -389,20 +402,18 @@ class ClaudeAdapter(ClientAdapter):
         return [self._copy(item) for item in self._named(entries, pkg)]
 
     def plugin_state(self, entries: list[Any], pkg: str) -> dict[str, Any]:
-        # Setup manages one copy, name@name in the user scope. Every other copy of the plugin is listed under
-        # other_copies, and the plan leaves each one as it is.
-        managed = next((item for item in entries if _is_managed_claude_copy(item, pkg)), None)
-        other_copies = [self._copy(item) for item in self._named(entries, pkg) if item is not managed]
-        if managed is None:
-            return {"installed": False, "enabled": False, "version": None, "scope": None, "other_copies": other_copies}
+        # Reports the copy _preferred_claude_copy picks, whatever its marketplace or scope. plan_plugin decides from
+        # that copy whether setup manages it.
+        copy = _preferred_claude_copy(entries, pkg)
+        if copy is None:
+            return {"installed": False, "enabled": False, "version": None, "scope": None}
         return {
             "installed": True,
-            "id": managed["id"],
-            "enabled": bool(managed.get("enabled", True)),
-            "version": optional_text(managed.get("version")),
-            "scope": "user",
-            "install_path": optional_path(managed.get("installPath")),
-            "other_copies": other_copies,
+            "id": copy["id"],
+            "enabled": bool(copy.get("enabled", True)),
+            "version": optional_text(copy.get("version")),
+            "scope": optional_text(copy.get("scope")),
+            "install_path": optional_path(copy.get("installPath")),
         }
 
     def refreshes(self, copy: Mapping[str, Any], pkg: str) -> bool:
@@ -417,8 +428,11 @@ class ClaudeAdapter(ClientAdapter):
         pkg = plugin.name
         return f"claude plugin marketplace update {pkg} && claude plugin update {pkg}@{pkg} --scope user"
 
-    def enable_remediation(self, pkg: str) -> str:
-        return f"claude plugin enable {pkg}@{pkg} --scope user"
+    def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
+        if copy is None or self.refreshes(copy, pkg):
+            return f"claude plugin enable {pkg}@{pkg} --scope user"
+        # Another copy is enabled under the id Claude Code lists it with. Setup enables only the user-scoped copy.
+        return f"claude plugin enable {copy['id']}"
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
         scope, identifier = copy["scope"], copy["id"]
@@ -451,6 +465,10 @@ class ClaudeAdapter(ClientAdapter):
         installed = bool(pinfo.get("installed"))
         enabled = bool(pinfo.get("enabled"))
         plugin_ver = pinfo.get("version")
+        if installed and not self.refreshes(pinfo, pkg):
+            # The copy listed is not the one setup manages (name@name in the user scope): setup plans no install,
+            # update, or enable for it, and records one skip that names it.
+            return [_skip(component, _claude_copy_note(pinfo, plugin_id))], []
         actions: list[PlannedAction] = []
         if not installed:
             actions.append(
@@ -484,12 +502,7 @@ class ClaudeAdapter(ClientAdapter):
                 )
             )
         elif installed and not needs_refresh:
-            actions.append(
-                _skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date.")
-            )
-        # Every other copy is left as it is, and its skip names that copy.
-        for copy in pinfo.get("other_copies") or []:
-            actions.append(_skip(component, _claude_copy_note(copy, plugin_id)))
+            actions.append(_skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date."))
         return actions, []
 
 
@@ -538,7 +551,7 @@ class AgyAdapter(ClientAdapter):
             return _agy_staged_remediation(plugin, refresh=True)
         return f"agy plugin uninstall {plugin.name} && agy plugin install {agy_source(plugin)}"
 
-    def enable_remediation(self, pkg: str) -> str:
+    def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         return f"agy plugin enable {pkg}"
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
@@ -700,7 +713,7 @@ class CodexAdapter(ClientAdapter):
         pkg = plugin.name
         return f"codex plugin marketplace upgrade {pkg} && codex plugin add {pkg}@{pkg}"
 
-    def enable_remediation(self, pkg: str) -> str:
+    def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         return f'Enable [plugins."{pkg}@{pkg}"] in $CODEX_HOME/config.toml (~/.codex/config.toml by default) or run: codex plugin add {pkg}@{pkg}'
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:

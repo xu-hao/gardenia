@@ -828,7 +828,7 @@ def _evaluate_client_plugins(
                     severity="warning",
                     component=f"{client}:{pkg}",
                     message=f"User-scoped plugin '{pkg}' is installed but disabled in client '{client}'.",
-                    remediation=ADAPTERS[client].enable_remediation(pkg),
+                    remediation=ADAPTERS[client].enable_remediation(pkg, info),
                 )
             )
         if spec.cli is not None:

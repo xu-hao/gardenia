@@ -873,7 +873,7 @@ def test_host_check_keeps_the_leftover_cli_while_a_claude_agrein_plugin_has_no_s
     )
 
 
-def test_host_check_does_not_treat_the_only_unscoped_claude_agrein_plugin_as_refreshable(tmp_path: Path) -> None:
+def test_host_check_reports_the_only_unscoped_claude_agrein_plugin_as_installed(tmp_path: Path) -> None:
     env, _bin_dir = _leftover_agrein_host(
         tmp_path,
         installers={"uv": {"agrein": "0.8.0"}},
@@ -882,14 +882,50 @@ def test_host_check_does_not_treat_the_only_unscoped_claude_agrein_plugin_as_ref
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
-    # The user copy is not installed, so the check reports that on its own. The leftover CLI has its own finding.
-    (missing,) = [f for f in data["findings"] if f["severity"] == "error" and "is not installed" in f["message"]]
-    (finding,) = [f for f in data["findings"] if f is not missing]
-    # No gardenia host setup --upgrade --clients claude: setup would not refresh it.
+    # Claude Code reports the copy without a scope, and it is installed, as it is on main.
+    plugin = data["host"]["clients"]["claude"]["plugins"]["agrein"]
+    assert {key: plugin[key] for key in ("installed", "scope", "version")} == {
+        "installed": True,
+        "scope": None,
+        "version": "0.8.0",
+    }
+    assert [f for f in data["findings"] if f["component"] == "claude:agrein" and "is not installed" in f["message"]] == []
+    # The leftover CLI has its own finding. No gardenia host setup --upgrade --clients claude: setup would not refresh it.
+    (finding,) = [
+        f for f in data["findings"] if (f.get("remediation") or "").startswith("update or remove the copy of agrein@agrein")
+    ]
     assert finding["remediation"].startswith(
         "update or remove the copy of agrein@agrein that 'claude plugin list --json' reports without a scope "
         "yourself; then run: gardenia host setup  # "
     )
+
+
+@pytest.mark.parametrize(
+    ("entry", "plugin"),
+    [
+        pytest.param(
+            {"id": "agrein@agrein", "version": "0.9.0", "scope": "project", "enabled": True, "projectPath": "/app"},
+            {"installed": True, "enabled": True, "version": "0.9.0", "scope": "project"},
+            id="project-only",
+        ),
+        pytest.param(
+            {"id": "agrein@fork", "version": "0.8.0", "scope": "user", "enabled": True},
+            {"installed": True, "enabled": True, "version": "0.8.0", "scope": "user"},
+            id="fork-only",
+        ),
+    ],
+)
+def test_host_check_reports_the_only_claude_agrein_copy_as_main_does(
+    tmp_path: Path, entry: dict[str, Any], plugin: dict[str, Any]
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, agrein_claude_entries=[entry])
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    reported = data["host"]["clients"]["claude"]["plugins"]["agrein"]
+    assert {key: reported[key] for key in plugin} == plugin
+    assert [f for f in data["findings"] if f["component"] == "claude:agrein"] == []
 
 
 def test_host_check_allows_removing_the_leftover_cli_when_an_unscoped_claude_agrein_plugin_is_plugin_only(

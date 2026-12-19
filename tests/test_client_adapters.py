@@ -274,7 +274,7 @@ def test_claude_fresh_install_registers_the_marketplace_and_installs_the_user_co
 
 
 def test_claude_refresh_updates_then_enables_the_user_copy() -> None:
-    pinfo = {"installed": True, "enabled": False, "scope": "user", "version": "0.8.0"}
+    pinfo = {"installed": True, "id": "agrein@agrein", "enabled": False, "scope": "user", "version": "0.8.0"}
     assert _claude_commands(pinfo, needs_refresh=True) == [
         ["claude", "plugin", "marketplace", "update", "agrein"],
         ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
@@ -283,11 +283,16 @@ def test_claude_refresh_updates_then_enables_the_user_copy() -> None:
 
 
 def test_claude_enable_names_the_user_scope() -> None:
-    pinfo = {"installed": True, "enabled": False, "scope": "user", "version": "0.9.0"}
+    pinfo = {"installed": True, "id": "agrein@agrein", "enabled": False, "scope": "user", "version": "0.9.0"}
     assert _claude_commands(pinfo, needs_refresh=False) == [
         ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"]
     ]
     assert ADAPTERS["claude"].enable_remediation("agrein") == "claude plugin enable agrein@agrein --scope user"
+    # Any other copy is named by the id Claude Code lists it with, so the remediation names the copy it reports.
+    project = {"id": "agrein@agrein", "scope": "project", "version": "0.9.0", "enabled": False}
+    assert ADAPTERS["claude"].enable_remediation("agrein", project) == "claude plugin enable agrein@agrein"
+    fork = {"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": False}
+    assert ADAPTERS["claude"].enable_remediation("agrein", fork) == "claude plugin enable agrein@fork"
 
 
 def _claude_plan(listing: list[dict[str, Any]], *, needs_refresh: bool) -> tuple[list[list[str]], list[str]]:
@@ -309,18 +314,15 @@ def _claude_plan(listing: list[dict[str, Any]], *, needs_refresh: bool) -> tuple
         pytest.param(None, "no scope reported", id="unscoped"),
     ],
 )
-def test_claude_copy_outside_the_user_scope_is_left_alone_and_the_user_copy_is_installed(
+def test_claude_copy_outside_the_user_scope_is_the_only_copy_so_setup_only_skips_it(
     enabled: bool, needs_refresh: bool, scope: str | None, where: str
 ) -> None:
     listing = [{"id": "agrein@agrein", "scope": scope, "version": "0.8.0", "enabled": enabled, "projectPath": "/app"}]
 
     commands, notes = _claude_plan(listing, needs_refresh=needs_refresh)
 
-    source = _builtin("agrein").source.removeprefix("git+")
-    assert commands == [
-        ["claude", "plugin", "marketplace", "add", source],
-        ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"],
-    ]
+    # Setup installs nothing beside this copy, and enables and updates nothing: it names the copy and leaves it.
+    assert commands == []
     state = "enabled" if enabled else "disabled"
     assert notes == [
         f"Claude Code copy 'agrein@agrein' (version 0.8.0, {state}, {where}) is left as it is: "
@@ -345,11 +347,7 @@ def test_claude_fork_copy_alone_is_noted_by_its_own_id_and_gets_no_enable_or_upd
 
     commands, notes = _claude_plan(listing, needs_refresh=needs_refresh)
 
-    source = _builtin("agrein").source.removeprefix("git+")
-    assert commands == [
-        ["claude", "plugin", "marketplace", "add", source],
-        ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"],
-    ]
+    assert commands == []
     state = "enabled" if enabled else "disabled"
     assert notes == [
         f"Claude Code copy 'agrein@fork' (version 0.8.0, {state}, {where}) is left as it is: "
@@ -481,7 +479,7 @@ def test_a_case_variant_of_the_plugin_name_is_a_copy_that_no_refresh_replaces(tm
     assert ADAPTERS[client].refreshes(copies[0], "agrein") is False
 
 
-def test_claude_state_manages_the_user_copy_of_name_at_name_and_lists_every_other_copy() -> None:
+def test_claude_state_reports_the_exact_id_then_the_user_scope_then_an_enabled_copy() -> None:
     listing = [
         {"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True},
         {"id": "agrein@agrein", "scope": "project", "version": "0.7.0", "enabled": True, "projectPath": "/app"},
@@ -490,7 +488,8 @@ def test_claude_state_manages_the_user_copy_of_name_at_name_and_lists_every_othe
 
     state = ADAPTERS["claude"].plugin_state(listing, "agrein")
 
-    assert {key: state[key] for key in ("installed", "id", "enabled", "version", "scope", "install_path")} == {
+    # The exact id beats another marketplace, and among copies with the exact id the user scope wins.
+    assert state == {
         "installed": True,
         "id": "agrein@agrein",
         "enabled": False,
@@ -498,24 +497,45 @@ def test_claude_state_manages_the_user_copy_of_name_at_name_and_lists_every_othe
         "scope": "user",
         "install_path": "/cache/agrein",
     }
-    assert state["other_copies"] == [
-        {"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True, "project_path": None},
-        {"id": "agrein@agrein", "scope": "project", "version": "0.7.0", "enabled": True, "project_path": "/app"},
+
+
+def test_claude_fork_copy_alone_is_the_copy_the_state_reports_as_main_did() -> None:
+    listing = [{"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True, "installPath": "/cache/fork"}]
+
+    assert ADAPTERS["claude"].plugin_state(listing, "agrein") == {
+        "installed": True,
+        "id": "agrein@fork",
+        "enabled": True,
+        "version": "0.8.0",
+        "scope": "user",
+        "install_path": "/cache/fork",
+    }
+
+
+def test_claude_project_only_copy_is_the_copy_the_state_reports_as_main_did() -> None:
+    listing = [
+        {"id": "agrein@agrein", "scope": "project", "version": "0.9.0", "enabled": True, "installPath": "/cache/project"}
     ]
 
-
-def test_claude_fork_copy_alone_is_not_installed_and_is_listed_as_another_copy() -> None:
-    listing = [{"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True}]
-
-    state = ADAPTERS["claude"].plugin_state(listing, "agrein")
-
-    assert state["installed"] is False
-    assert [copy["id"] for copy in state["other_copies"]] == ["agrein@fork"]
+    assert ADAPTERS["claude"].plugin_state(listing, "agrein") == {
+        "installed": True,
+        "id": "agrein@agrein",
+        "enabled": True,
+        "version": "0.9.0",
+        "scope": "project",
+        "install_path": "/cache/project",
+    }
+    assert ADAPTERS["claude"].plugin_state([], "agrein") == {
+        "installed": False,
+        "enabled": False,
+        "version": None,
+        "scope": None,
+    }
 
 
 @pytest.mark.parametrize("managed_enabled", [True, False])
 @pytest.mark.parametrize("needs_refresh", [False, True])
-def test_claude_with_both_copies_listed_manages_the_user_copy_and_only_notes_the_fork(
+def test_claude_with_both_copies_listed_manages_the_user_copy_and_ignores_the_fork(
     managed_enabled: bool, needs_refresh: bool
 ) -> None:
     listing = [
@@ -534,14 +554,11 @@ def test_claude_with_both_copies_listed_manages_the_user_copy_and_only_notes_the
     if not managed_enabled:
         expected.append(["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"])
     assert commands == expected
-    fork_note = (
-        "Claude Code copy 'agrein@fork' (version 0.8.0, enabled, user scope) is left as it is: "
-        "setup manages only 'agrein@agrein' in the user scope."
-    )
+    # The managed copy is planned as usual, and the fork gets neither an action nor a note.
     up_to_date = (
         [] if needs_refresh or not managed_enabled else ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
     )
-    assert notes == [*up_to_date, fork_note]
+    assert notes == up_to_date
 
 
 def test_codex_cache_under_a_relative_codex_home_is_reported_as_an_absolute_path(
@@ -599,7 +616,7 @@ def test_codex_cache_is_not_read_through_a_marketplace_or_version_that_is_not_on
 
 
 def test_claude_up_to_date_skip_for_the_user_copy_keeps_its_text() -> None:
-    pinfo = {"installed": True, "enabled": True, "scope": "user", "version": "0.9.0"}
+    pinfo = {"installed": True, "id": "agrein@agrein", "enabled": True, "scope": "user", "version": "0.9.0"}
 
     actions, _staged = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=False)
 

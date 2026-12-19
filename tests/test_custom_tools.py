@@ -514,6 +514,32 @@ def test_snippet_resolution_ignores_stale_codex_cache_and_uses_local_source_fall
 
 
 @pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param({"id": "agrein@agrein", "scope": "project", "version": "0.9.0", "enabled": True}, id="project-only"),
+        pytest.param({"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True}, id="fork-only"),
+    ],
+)
+def test_snippet_resolution_reads_the_only_claude_agrein_copy_as_main_does(
+    tmp_path: Path, entry: dict[str, object]
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "AGENTS.snippet.md").write_text(f"- {entry['id']} snippet\n", encoding="utf-8")
+    install_healthy_host_shims(bin_dir, home, agrein_claude_entries=[{**entry, "installPath": str(copy)}])
+
+    resolution = resolve_tool_snippets(("agrein",), env=env)["agrein"]
+
+    assert (resolution.origin, resolution.installed, resolution.body, resolution.error) == (
+        "claude",
+        True,
+        f"- {entry['id']} snippet",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
     "text",
     ["", f"{BEGIN}\n{END}\n", f"a\n{BEGIN}\nb\n", f"{MANAGED_BEGIN}\nx\n{MANAGED_END}\n", "<!-- other:end -->"],
 )
