@@ -304,7 +304,7 @@ def test_host_check_broker_probe_timeout_emits_non_destructive_remediation(
     log_file = tmp_path / "timeout_calls.jsonl"
     install_healthy_host_shims(bin_dir, home, broker_mode="timeout", log_path=log_file)
 
-    monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 3.0)
     monkeypatch.setattr("os.environ", dict(env))
 
     rc = cli_main(["host", "check", "--json"])

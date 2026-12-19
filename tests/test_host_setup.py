@@ -227,7 +227,7 @@ def test_host_setup_refuses_broker_mutation_on_probe_timeout_unless_skip_or_forc
     _install_logging_installer(bin_dir, "uv", log_path)
     install_healthy_host_shims(bin_dir, home, broker_mode="timeout", log_path=log_path)
 
-    monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 3.0)
     monkeypatch.setattr("os.environ", dict(env))
 
     for mode in ("auto", "user", "enforced"):

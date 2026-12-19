@@ -337,7 +337,7 @@ def install_healthy_host_shims(
             print("agc {agc_ver}")
             sys.exit(0)
         if sys.argv[1:3] == ["--json", "list"]:
-            time.sleep(0.5)
+            time.sleep(60)  # Far past the probe's timeout, which kills this process.
             sys.exit(0)
         sys.exit(0)
         """
