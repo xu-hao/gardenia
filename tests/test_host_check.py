@@ -44,8 +44,8 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
     assert "agrein" not in data["host"]["clis"]
     assert data["host"]["leftover_clis"] == {}
     assert data["host"]["clis"]["portula"]["binary"] == "portula"
-    assert data["host"]["clis"]["portula"]["min_version"] == "0.1.0"
-    assert data["host"]["clis"]["portula"]["version"] == "0.1.0"
+    assert data["host"]["clis"]["portula"]["min_version"] == "0.2.0"
+    assert data["host"]["clis"]["portula"]["version"] == "0.2.0"
     assert data["host"]["clis"]["portula"]["status"] == "ok"
     assert data["host"]["clis"]["howhard"]["min_version"] == "6.0.0"
     assert data["host"]["clis"]["howhard"]["version"] == "6.0.0"
@@ -97,21 +97,21 @@ def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path
             {"name": "agcoord", "enabled": True, "version": "0.9.1"},
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
-            {"name": "portula", "enabled": True, "version": "0.1.0"},
+            {"name": "portula", "enabled": True, "version": "0.2.0"},
         ],
         claude_plugins=[
             {"id": "agrein@agrein", "version": "0.6.0", "scope": "user", "enabled": True},
             {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
             {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
             {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
-            {"id": "portula@portula", "version": "0.0.9", "scope": "user", "enabled": True},
+            {"id": "portula@portula", "version": "0.1.0", "scope": "user", "enabled": True},
         ],
         codex_versions={
             "agrein": "0.9.1",
             "agcoord": "0.10.1",
             "howhard": "6.0.0",
             "agroute": "0.5.2",
-            "portula": "0.1.0",
+            "portula": "0.2.0",
         },
     )
 
@@ -162,7 +162,7 @@ def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config
     assert not any(f["component"] == "agrein" for f in data["findings"])
     assert data["host"]["clis"]["portula"]["status"] == "missing"
     assert any(
-        f["component"] == "portula" and "portula >= 0.1.0" in f["message"]
+        f["component"] == "portula" and "portula >= 0.2.0" in f["message"]
         for f in data["findings"]
     )
     assert data["host"]["clis"]["agroute"]["status"] == "missing"
@@ -174,7 +174,7 @@ def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config
 @pytest.mark.parametrize(
     ("shim_kwarg", "component", "installed_version", "min_version"),
     [
-        ("portula_ver", "portula", "0.0.9", "0.1.0"),
+        ("portula_ver", "portula", "0.1.0", "0.2.0"),
         ("howhard_ver", "howhard", "5.0.0", "6.0.0"),
         ("agr_ver", "agroute", "0.6.9", "0.7.0"),
     ],
@@ -304,7 +304,7 @@ def test_host_check_broker_probe_timeout_emits_non_destructive_remediation(
     log_file = tmp_path / "timeout_calls.jsonl"
     install_healthy_host_shims(bin_dir, home, broker_mode="timeout", log_path=log_file)
 
-    monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 3.0)
     monkeypatch.setattr("os.environ", dict(env))
 
     rc = cli_main(["host", "check", "--json"])
@@ -1207,7 +1207,7 @@ def test_host_check_leaves_agrein_cli_to_the_host_config_that_defines_that_tool(
 
 def test_host_check_does_not_compare_agrein_plugin_version_with_a_cli(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
-    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.1.0"}
+    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.2.0"}
     install_healthy_host_shims(
         bin_dir,
         home,

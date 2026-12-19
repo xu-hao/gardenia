@@ -17,7 +17,7 @@
 gardenia --version
 ```
 
-Prints `gardenia 0.5.0` and exits `0`.
+Prints `gardenia 0.6.0` and exits `0`.
 
 Running bare `gardenia` prints an onboarding overview and command cheat sheet and exits 0.
 
@@ -328,7 +328,7 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
 `clients`):
 
 1. Host CLIs on `PATH`: `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`), and on Linux `agc`
-   (`>= 0.10.0`) and `portula` (`>= 0.1.0`). `portula` also needs `tmux`, which `gardenia`
+   (`>= 0.10.0`) and `portula` (`>= 0.2.0`). `portula` also needs `tmux`, which `gardenia`
    neither installs nor checks. An `agrein` CLI is not expected any more: one found on
    `PATH` is a [leftover](#plugin-only-agrein-and-leftover-clis), reported as a `warning`
    (component `agrein`) that names the clients, and the scope and project of a project-scoped
@@ -977,7 +977,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
 ```json
 {
   "format": "gardenia-check-v1",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "ok": true,
   "strict": false,
   "host": {
@@ -986,7 +986,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     "detected_clients": ["codex", "claude", "agy"],
     "clis": {
       "howhard": {"package": "howhard", "install_target": "howhard", "binary": "howhard", "min_version": "6.0.0", "installed": true, "path": "/home/user/.local/bin/howhard", "version": "6.0.0", "status": "ok", "reason": null},
-      "portula": {"package": "portula", "install_target": "portula", "binary": "portula", "min_version": "0.1.0", "installed": true, "path": "/home/user/.local/bin/portula", "version": "0.1.0", "status": "ok", "reason": null}
+      "portula": {"package": "portula", "install_target": "portula", "binary": "portula", "min_version": "0.2.0", "installed": true, "path": "/home/user/.local/bin/portula", "version": "0.2.0", "status": "ok", "reason": null}
     },
     "leftover_clis": {},
     "broker": {
