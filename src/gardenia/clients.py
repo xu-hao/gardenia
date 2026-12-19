@@ -363,7 +363,6 @@ def _preferred_claude_copy(entries: list[Any], pkg: str) -> Mapping[str, Any] | 
     )
 
 
-
 def _claude_copy_note(copy: Mapping[str, Any], plugin_id: str) -> str:
     # Names the copy by its own id, scope, and version, and says which copy setup manages.
     scope = f"{copy['scope']} scope" if copy.get("scope") else "no scope reported"
@@ -610,7 +609,7 @@ class AgyAdapter(ClientAdapter):
 
 class CodexAdapter(ClientAdapter):
     """Codex: plugin state from codex plugin list --json --disable remote_plugin, whose installed and available arrays
-    name marketplaces. The plain list is read only when the flag is rejected."""
+    name marketplaces. The plain list is read only when that command exits non-zero."""
 
     name = "codex"
     label = "Codex"
