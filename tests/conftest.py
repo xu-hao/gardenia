@@ -11,6 +11,15 @@ import sys
 import textwrap
 from typing import Any
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_codex_home_from_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop CODEX_HOME from every test process, so a developer's shell cannot point Codex's cache elsewhere."""
+
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
 
 def write_executable(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)

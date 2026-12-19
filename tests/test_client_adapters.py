@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +144,44 @@ def test_codex_plugin_state_ignores_its_config_and_cache(tmp_path: Path) -> None
     assert error is None
     assert plugins["agrein"]["installed"] is False
     assert plugins["agrein"]["marketplace_present"] is False
+
+
+def _codex_cache_dir(root: Path) -> Path:
+    return root / "plugins" / "cache" / "agrein" / "agrein" / "0.9.0"
+
+
+def _codex_agrein_listing() -> str:
+    return json.dumps({"installed": [codex_plugin_entry("agrein@agrein", "0.9.0", True)], "available": []})
+
+
+def test_codex_cache_is_read_under_codex_home(tmp_path: Path) -> None:
+    path, env, home = _codex(tmp_path, _codex_agrein_listing())
+    codex_home = tmp_path / "custom-codex"
+    _codex_cache_dir(codex_home).mkdir(parents=True)
+    _codex_cache_dir(home / ".codex").mkdir(parents=True)
+    env["CODEX_HOME"] = str(codex_home)
+
+    plugins, error = ADAPTERS["codex"].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
+
+    assert error is None
+    assert plugins["agrein"]["install_path"] == str(_codex_cache_dir(codex_home))
+
+
+@pytest.mark.parametrize("codex_home", [None, ""])
+def test_codex_cache_is_read_under_dot_codex_without_codex_home(tmp_path: Path, codex_home: str | None) -> None:
+    path, env, home = _codex(tmp_path, _codex_agrein_listing())
+    _codex_cache_dir(home / ".codex").mkdir(parents=True)
+    if codex_home is not None:
+        env["CODEX_HOME"] = codex_home
+
+    plugins, error = ADAPTERS["codex"].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
+
+    assert error is None
+    assert plugins["agrein"]["install_path"] == str(_codex_cache_dir(home / ".codex"))
+
+
+def test_codex_home_from_the_shell_never_reaches_a_test() -> None:
+    assert "CODEX_HOME" not in os.environ
 
 
 def test_codex_unreadable_plugin_list_is_an_error_with_a_finding(tmp_path: Path) -> None:

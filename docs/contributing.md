@@ -26,7 +26,7 @@ agc run --label "Gardenia validation" -- bash scripts/check
 `scripts/check` runs:
 
 1. `python -m pytest -q` (hermetic behavioral tests using temporary `HOME`, `PATH`, fake
-   CLI shims, and temporary Git repositories — never touching real `~/.codex`,
+   CLI shims, and temporary Git repositories — never touching real `~/.codex` or `CODEX_HOME`,
    `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`).
 2. `python -m build` (sdist and wheel).
 3. `python scripts/verify-wheel.py` (inspecting metadata, entry point, clean wheel

@@ -139,7 +139,7 @@ runs the tool's own binary.
 
 | Client | Installed plugin root |
 | --- | --- |
-| `codex` | The directory `~/.codex/plugins/cache/<marketplace>/<name>/<version>/` for the `<name>@<name>` entry that `codex plugin list --json` reports, when it exists. Codex documents no cache layout, so this read is an [open item](#client-interface-limitations). |
+| `codex` | The directory `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`) for the `<name>@<name>` entry that `codex plugin list --json` reports, when it exists. |
 | `claude` | `installPath` from `claude plugin list --json`. |
 | `agy` | `path` from `agy plugin list --json`. |
 
@@ -549,7 +549,7 @@ Gardenia reads no client's own files for its state. The table lists every other 
 | `<git-common-dir>/agroute/` (presence), and `agr prices pending --json` | `repo check` local state | [agroute reference](https://github.com/xu-hao/agroute/blob/main/docs/reference.md) | Kept |
 | `~/.codex/config.toml` | Was Codex's plugin state | Not documented by Codex | Removed (#76) |
 | `~/.codex/.tmp/marketplaces/<name>/plugin.json` | Was a Codex version fallback | Not documented by Codex | Removed (#76) |
-| `~/.codex/plugins/cache/<marketplace>/<name>/<version>/` | Finds `AGENTS.snippet.md` and `gardenia.plugin.toml` for a plugin installed in Codex | Not documented by Codex | Kept as an open item for the owner (see the limitations below) |
+| `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`) | Finds `AGENTS.snippet.md` and `gardenia.plugin.toml` for a plugin installed in Codex | [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) (cache layout); [Codex environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables.md) (`CODEX_HOME`) | Kept |
 | `codex plugin list --json` | Codex's plugin state | Not in Codex's documentation (see the limitations below) | Kept: the only Codex state read |
 | `claude plugin list --json`, `agy plugin list --json`, and the `installPath` or `path` they report | Plugin state, and the installed plugin directory for snippets | [Claude Code plugin CLI reference](https://code.claude.com/docs/en/plugins/cli-reference); [Antigravity plugins](https://antigravity.google/docs/plugins/) | Kept |
 | `agc --json host config`, `<broker> identity --json`, and `agc --json list --limit 1` | AGCoord broker state | [agcoord host configuration](https://github.com/xu-hao/agcoord/blob/main/docs/native_host.md); [agcoord broker](https://github.com/xu-hao/agcoord/blob/main/docs/native_broker.md) | Kept |
@@ -572,7 +572,7 @@ Gardenia reads no client's own files for its state. The table lists every other 
 ### JSON changes (#76)
 
 - `host check --json` gains `host.clients.<client>.version`: the client's `--version` answer, or `null` when the client is not on `PATH` or the answer cannot be read.
-- `host.clients.codex.plugins.<plugin>`: `installed`, `version`, `marketplace_present`, and `install_path` come from `codex plugin list --json`, and `version_source` is removed. `installed` now means that Codex lists the plugin, not that `config.toml` configures it; `marketplace_present` means that Codex lists a marketplace of that name; `install_path` is `~/.codex/plugins/cache/<marketplace>/<plugin>/<version>/` when that directory exists.
+- `host.clients.codex.plugins.<plugin>`: `installed`, `version`, and `marketplace_present` come from `codex plugin list --json`, `install_path` comes from the cache below, and `version_source` is removed. `installed` now means that Codex lists the plugin, not that `config.toml` configures it; `marketplace_present` means that Codex lists a marketplace of that name; `install_path` is `$CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<version>/` (`~/.codex` when `CODEX_HOME` is unset or empty) when that directory exists.
 - `host.clients.codex.error` reports a failed `codex plugin list --json`: `Invalid JSON returned by 'codex plugin list --json'`, `Unexpected JSON structure from 'codex plugin list --json'`, or `Could not decode the output of 'codex plugin list --json'`. It used to report an unparseable `config.toml`.
 - `host.leftover_clis.agrein.plugins` has no `codex` entry while `codex` is not on `PATH`. The Codex entries that gardenia does report come from `codex plugin list --json`: `id` (`agrein@<marketplace>`), `version`, `enabled`, `scope` (`"user"`), and `project_path` (`null`).
 - `repo check --json` loses `repo.local_state.howhard_store.store_json`.

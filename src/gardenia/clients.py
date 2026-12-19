@@ -87,16 +87,26 @@ def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool) -> str:
     )
 
 
-def _codex_cache_root(home: Path, marketplace: Any, pkg: str, version: str | None) -> str | None:
+def _codex_home(env: Mapping[str, str], home: Path) -> Path:
+    """Return Codex's state root: CODEX_HOME when it is set and non-empty, else ~/.codex."""
+
+    value = env.get("CODEX_HOME", "")
+    return Path(value) if value else home / ".codex"
+
+
+def _codex_cache_root(codex_home: Path, marketplace: Any, pkg: str, version: str | None) -> str | None:
     """Return the directory where Codex keeps an installed plugin, if that directory exists.
 
-    Codex documents no cache layout, so this read finds only the plugin's AGENTS.snippet.md and
-    gardenia.plugin.toml. It is an open item for the owner, not a supported interface.
+    The plugins page documents the cache as ~/.codex/plugins/cache/$MARKETPLACE_NAME/$PLUGIN_NAME/$VERSION/
+    (https://developers.openai.com/plugins/build/plugins.md). The environment-variables page makes CODEX_HOME
+    the root of Codex state (https://learn.chatgpt.com/docs/config-file/environment-variables.md), so codex_home
+    is that root; the plugins page shows only its default, ~/.codex. The read finds the plugin's
+    AGENTS.snippet.md and gardenia.plugin.toml, nothing else.
     """
 
     if version is None or not isinstance(marketplace, str):
         return None
-    root = home / ".codex" / "plugins" / "cache" / marketplace / pkg / version
+    root = codex_home / "plugins" / "cache" / marketplace / pkg / version
     return str(root) if root.is_dir() else None
 
 
@@ -549,7 +559,7 @@ class CodexAdapter(ClientAdapter):
             state = self.plugin_state(entries, spec.name)
             entry = self._stack_entry(entries, spec.name)
             state["install_path"] = (
-                _codex_cache_root(home, entry.get("marketplaceName"), spec.name, state["version"])
+                _codex_cache_root(_codex_home(env, home), entry.get("marketplaceName"), spec.name, state["version"])
                 if entry is not None
                 else None
             )
@@ -606,7 +616,7 @@ class CodexAdapter(ClientAdapter):
         return f"codex plugin marketplace upgrade {pkg} && codex plugin add {pkg}@{pkg}"
 
     def enable_remediation(self, pkg: str) -> str:
-        return f'Enable [plugins."{pkg}@{pkg}"] in ~/.codex/config.toml or run: codex plugin add {pkg}@{pkg}'
+        return f'Enable [plugins."{pkg}@{pkg}"] in $CODEX_HOME/config.toml (~/.codex/config.toml by default) or run: codex plugin add {pkg}@{pkg}'
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
         # Codex has no per-plugin update: adding the plugin again after upgrading its marketplace refreshes it.
