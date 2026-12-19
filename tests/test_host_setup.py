@@ -10,6 +10,7 @@ from typing import Any
 
 from conftest import (
     add_codex_plugin,
+    codex_listing_path,
     install_agcoord_pair,
     install_healthy_host_shims,
     install_installer_shim,
@@ -1793,3 +1794,95 @@ def test_host_setup_returns_skewed_agc_client_using_broker_version_from_client_r
     cmds = _read_logged_commands(log_path)
     assert _HELD_UV_UPGRADE in cmds
     assert not any(c[:2] == ["agc", "host"] for c in cmds)
+
+
+
+# A fake codex whose refresh exits 0 and leaves a plugin list with an installed entry that names no plugin.
+CODEX_BAD_AFTER_ADD = """
+import json
+import sys
+from pathlib import Path
+
+LISTING = Path(__LISTING__)
+args = sys.argv[1:]
+if "--version" in sys.argv:
+    print("codex-cli 0.177.4")
+    sys.exit(0)
+if args == ["plugin", "list", "--json"]:
+    print(LISTING.read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[:2] == ["plugin", "add"]:
+    LISTING.write_text(json.dumps({"installed": [{"version": "0.9.0", "enabled": True}], "available": []}), encoding="utf-8")
+sys.exit(0)
+"""
+
+
+def test_host_setup_keeps_leftover_agrein_cli_while_a_nameless_codex_agrein_fork_plugin_still_runs_it(
+    tmp_path: Path,
+) -> None:
+    # The fork's Codex entry has no name key. It is still a copy that runs the CLI, so setup keeps the CLI.
+    env, bin_dir, _log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": None, "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0", named=False)
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _UNINSTALL_AGREIN not in _planned_commands(planned.stdout)
+    keep = json.loads(planned.stdout)["actions"][-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert keep["description"] == (
+        f"Keeping agrein CLI 0.8.0 at {bin_dir / 'agrein'}: the installed agrein plugin on codex "
+        f"(user 0.8.0 as agrein@fork) still runs it. To remove it, {_CODEX_FORK_STEP}; then run "
+        "'gardenia host setup'. Setup removes the CLI once no installed agrein plugin runs it."
+    )
+
+
+def test_host_setup_refreshes_a_codex_agrein_plugin_that_has_no_name_before_removing_the_cli(tmp_path: Path) -> None:
+    # Codex lists the stack's own plugin with no name key. Setup must still see the 0.8.0 copy, refresh it, and only
+    # then remove the CLI, rather than report it as up to date.
+    env, _bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    add_codex_plugin(tmp_path / "home", "agrein@agrein", version="0.8.0", named=False)
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert ["codex", "plugin", "add", "agrein@agrein"] in _planned_commands(planned.stdout)
+    assert "Codex plugin 'agrein@agrein' (0.8.0) is up to date." not in planned.stdout
+
+    log_path.unlink()
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _UNINSTALL_AGREIN in _read_logged_commands(log_path)
+
+
+def test_host_setup_keeps_leftover_agrein_cli_when_codex_lists_a_malformed_entry_only_after_the_refresh(
+    tmp_path: Path,
+) -> None:
+    # Codex's list reads cleanly before the refresh, so setup refreshes the copy. Its re-list after the refresh has an
+    # installed entry that names no plugin, so the listing is unreadable and the CLI stays.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    listing = codex_listing_path(tmp_path / "home")
+    make_python_shim(bin_dir, "codex", CODEX_BAD_AFTER_ADD.replace("__LISTING__", repr(str(listing))), log_path=log_path)
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+
+    assert live.returncode == 0, live.stdout + live.stderr
+    actions = json.loads(live.stdout)["actions"]
+    assert ["codex", "plugin", "add", "agrein@agrein"] in [a["command"] for a in actions if a["kind"] == "command"]
+    keep = actions[-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert "the agrein plugin on codex could not be read, so it may still run it" in keep["description"]
+    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()

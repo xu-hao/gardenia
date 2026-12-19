@@ -416,11 +416,14 @@ def codex_listing_path(home: Path) -> Path:
     return home / "fake-codex-plugin-list.json"
 
 
-def codex_plugin_entry(plugin_id: str, version: str | None, enabled: bool) -> dict[str, Any]:
-    """Return one installed plugin as codex plugin list --json reports it, with the keys gardenia reads."""
+def codex_plugin_entry(plugin_id: str, version: str | None, enabled: bool, *, named: bool = True) -> dict[str, Any]:
+    """Return one installed plugin as codex plugin list --json reports it, with the keys gardenia reads.
+
+    `named=False` leaves out the name key, so a test can check that a copy is found by its plugin id alone.
+    """
 
     name, _, marketplace = plugin_id.partition("@")
-    return {
+    entry = {
         "pluginId": plugin_id,
         "name": name,
         "marketplaceName": marketplace,
@@ -428,9 +431,12 @@ def codex_plugin_entry(plugin_id: str, version: str | None, enabled: bool) -> di
         "installed": True,
         "enabled": enabled,
     }
+    if not named:
+        del entry["name"]
+    return entry
 
 
-def add_codex_plugin(home: Path, plugin_id: str, *, version: str | None, enabled: bool = True) -> None:
+def add_codex_plugin(home: Path, plugin_id: str, *, version: str | None, enabled: bool = True, named: bool = True) -> None:
     """Add one installed plugin to the fake codex plugin list, after the healthy shims.
 
     A ``version`` also writes the cache directory that Codex keeps the plugin in, which gardenia reads only to
@@ -441,7 +447,7 @@ def add_codex_plugin(home: Path, plugin_id: str, *, version: str | None, enabled
     listing = codex_listing_path(home)
     payload = json.loads(listing.read_text(encoding="utf-8")) if listing.exists() else {"installed": [], "available": []}
     others = [item for item in payload["installed"] if item["pluginId"] != plugin_id]
-    payload["installed"] = [*others, codex_plugin_entry(plugin_id, version, enabled)]
+    payload["installed"] = [*others, codex_plugin_entry(plugin_id, version, enabled, named=named)]
     listing.write_text(json.dumps(payload), encoding="utf-8")
     if version is not None:
         manifest = home / ".codex" / "plugins" / "cache" / marketplace / name / version / "plugin.json"

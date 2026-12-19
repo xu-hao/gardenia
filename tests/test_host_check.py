@@ -1189,3 +1189,22 @@ def test_host_check_does_not_compare_agrein_plugin_version_with_a_cli(tmp_path: 
     assert data["findings"] == []
     versions = {client: info["plugins"]["agrein"]["version"] for client, info in data["host"]["clients"].items()}
     assert versions == {"codex": "0.9.1", "claude": "0.9.0", "agy": "0.8.0"}
+
+
+
+def test_host_check_keeps_the_leftover_cli_while_a_nameless_codex_agrein_fork_plugin_still_runs_it(tmp_path: Path) -> None:
+    env, _bin_dir = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": None, "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0", named=False)
+
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+
+    codex = data["host"]["leftover_clis"]["agrein"]["plugins"]["codex"]
+    assert codex == _agrein_plugin_state(
+        "codex", "legacy", copies=[_agrein_copy("codex", "legacy", "0.8.0", identifier="agrein@fork")]
+    )
+    (finding,) = [f for f in data["findings"] if f["component"] == "agrein"]
+    assert "The installed agrein plugin on codex (user 0.8.0 as agrein@fork) still runs it." in finding["message"]

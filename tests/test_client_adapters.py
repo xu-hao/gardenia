@@ -266,3 +266,161 @@ def test_claude_upgrade_leaves_a_copy_outside_the_user_scope_alone(scope: str | 
 def test_claude_leaves_a_disabled_copy_outside_the_user_scope_disabled(scope: str) -> None:
     pinfo = {"installed": True, "enabled": False, "scope": scope, "version": "0.9.0"}
     assert _claude_commands(pinfo, needs_refresh=False) == []
+
+
+
+PLUGIN_LIST_SHIM = """
+import sys
+from pathlib import Path
+if sys.argv[1:] == ["plugin", "list", "--json"]:
+    print(Path(__LISTING__).read_text(encoding="utf-8"), end="")
+sys.exit(0)
+"""
+
+
+def _listing_cli(tmp_path: Path, client: str, listing: str) -> tuple[str, dict[str, str], Path]:
+    """Install a fake client CLI whose plugin list --json prints listing; return its path, env and home."""
+
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    listing_file = tmp_path / f"{client}-plugin-list.json"
+    listing_file.write_text(listing, encoding="utf-8")
+    make_python_shim(bin_dir, client, PLUGIN_LIST_SHIM.replace("__LISTING__", repr(str(listing_file))))
+    return str(bin_dir / client), env, home
+
+
+def _listing(client: str, entries: list[Any]) -> Any:
+    """A plugin list as the client prints it: Codex's installed and available arrays, or one flat list."""
+
+    return {"installed": entries, "available": []} if client == "codex" else entries
+
+
+_GOOD_ENTRY: dict[str, Any] = {
+    "codex": codex_plugin_entry("agrein@agrein", "0.9.0", True),
+    "claude": {"id": "agrein@agrein", "scope": "user", "version": "0.9.0", "enabled": True},
+    "agy": {"name": "agrein", "version": "0.9.0", "enabled": True},
+}
+
+
+@pytest.mark.parametrize("client", ["codex", "claude", "agy"])
+def test_a_listing_whose_installed_entries_all_name_their_plugin_is_read(tmp_path: Path, client: str) -> None:
+    path, env, home = _listing_cli(tmp_path, client, json.dumps(_listing(client, [_GOOD_ENTRY[client]])))
+
+    copies, error = ADAPTERS[client].copies_of(path, env=env, home=home, spec=_builtin("agrein"))
+
+    assert error is None
+    assert [copy["version"] for copy in copies] == ["0.9.0"]
+
+
+def test_codex_copies_are_matched_by_plugin_id_so_a_fork_copy_without_a_name_is_still_a_copy(tmp_path: Path) -> None:
+    listing = {
+        "installed": [
+            {"pluginId": "agrein@fork", "marketplaceName": "fork", "version": "0.8.0", "installed": True, "enabled": True},
+            {"pluginId": "agrein@agrein", "marketplaceName": "agrein", "version": "0.9.0", "installed": True, "enabled": True},
+            codex_plugin_entry("agreinx@agrein", "0.9.0", True),
+        ],
+        "available": [],
+    }
+    path, env, home = _listing_cli(tmp_path, "codex", json.dumps(listing))
+
+    copies, error = ADAPTERS["codex"].copies_of(path, env=env, home=home, spec=_builtin("agrein"))
+
+    assert error is None
+    assert [(copy["id"], copy["version"]) for copy in copies] == [("agrein@fork", "0.8.0"), ("agrein@agrein", "0.9.0")]
+
+
+def test_codex_available_entry_that_is_not_an_object_makes_the_listing_unreadable(tmp_path: Path) -> None:
+    # Marketplace presence is read from the available entries, so one that is not an object cannot be skipped.
+    listing = {"installed": [codex_plugin_entry("agrein@agrein", "0.9.0", True)], "available": ["howhard@howhard"]}
+    path, env, home = _listing_cli(tmp_path, "codex", json.dumps(listing))
+    findings: list[Finding] = []
+
+    plugins, error = ADAPTERS["codex"].inspect_plugins(
+        path, env=env, home=home, findings=findings, specs=[_builtin("agrein")]
+    )
+
+    message = "Unexpected JSON structure from 'codex plugin list --json' (expected installed and available lists of objects)."
+    assert (plugins, error) == ({}, message)
+    assert [finding.message for finding in findings] == [message]
+
+
+_UNREADABLE_ENTRIES = [
+    pytest.param(
+        "codex",
+        {"marketplaceName": "agrein", "name": "agrein", "version": "0.8.0", "installed": True, "enabled": True},
+        "installed entry 2 has no non-empty 'pluginId' string",
+        id="codex-missing-key",
+    ),
+    pytest.param(
+        "codex",
+        {"pluginId": "", "marketplaceName": "agrein", "version": "0.8.0", "installed": True, "enabled": True},
+        "installed entry 2 has no non-empty 'pluginId' string",
+        id="codex-empty-key",
+    ),
+    pytest.param(
+        "codex",
+        {"pluginId": ["agrein@agrein"], "version": "0.8.0", "installed": True, "enabled": True},
+        "installed entry 2 has no non-empty 'pluginId' string",
+        id="codex-non-string-key",
+    ),
+    pytest.param("codex", "agrein@agrein", "installed entry 2 is not an object", id="codex-not-an-object"),
+    pytest.param(
+        "claude",
+        {"scope": "user", "version": "0.8.0", "enabled": True},
+        "installed entry 2 has no non-empty 'id' string",
+        id="claude-missing-key",
+    ),
+    pytest.param(
+        "claude",
+        {"id": "", "scope": "user", "version": "0.8.0", "enabled": True},
+        "installed entry 2 has no non-empty 'id' string",
+        id="claude-empty-key",
+    ),
+    pytest.param(
+        "claude",
+        {"id": 7, "scope": "user", "version": "0.8.0", "enabled": True},
+        "installed entry 2 has no non-empty 'id' string",
+        id="claude-non-string-key",
+    ),
+    pytest.param("claude", "agrein@agrein", "installed entry 2 is not an object", id="claude-not-an-object"),
+    pytest.param(
+        "agy",
+        {"version": "0.8.0", "enabled": True},
+        "installed entry 2 has no non-empty 'name' string",
+        id="agy-missing-key",
+    ),
+    pytest.param(
+        "agy",
+        {"name": "  ", "version": "0.8.0", "enabled": True},
+        "installed entry 2 has no non-empty 'name' string",
+        id="agy-empty-key",
+    ),
+    pytest.param(
+        "agy",
+        {"name": None, "version": "0.8.0", "enabled": True},
+        "installed entry 2 has no non-empty 'name' string",
+        id="agy-non-string-key",
+    ),
+    pytest.param("agy", ["agrein"], "installed entry 2 is not an object", id="agy-not-an-object"),
+]
+
+
+@pytest.mark.parametrize(("client", "bad_entry", "problem"), _UNREADABLE_ENTRIES)
+def test_an_installed_entry_that_cannot_name_its_plugin_makes_the_whole_listing_unreadable(
+    tmp_path: Path, client: str, bad_entry: Any, problem: str
+) -> None:
+    # The readable copy is not enough: the entry that cannot name its plugin could be a copy too, so the listing is
+    # unreadable, its state and copies are unknown, and the error names the client and its list command.
+    path, env, home = _listing_cli(tmp_path, client, json.dumps(_listing(client, [_GOOD_ENTRY[client], bad_entry])))
+    findings: list[Finding] = []
+
+    plugins, error = ADAPTERS[client].inspect_plugins(
+        path, env=env, home=home, findings=findings, specs=[_builtin("agrein")]
+    )
+    copies, copies_error = ADAPTERS[client].copies_of(path, env=env, home=home, spec=_builtin("agrein"))
+
+    message = f"Could not read {ADAPTERS[client].label} plugins via '{client} plugin list --json': {problem}."
+    assert (plugins, error) == ({}, message)
+    assert (copies, copies_error) == ([], message)
+    assert [(f.severity, f.component, f.message, f.remediation) for f in findings] == [
+        ("error", client, message, f"{client} plugin list --json")
+    ]

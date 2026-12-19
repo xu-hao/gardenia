@@ -116,6 +116,8 @@ class ClientAdapter:
     name = ""
     label = ""
     expected_shape = "list"
+    # The key that names the plugin of each installed entry. Every installed entry must carry a non-empty string there.
+    entry_key = ""
     # Whether the plugin state needs the client's binary on PATH.
     needs_binary = True
 
@@ -232,11 +234,36 @@ class ClientAdapter:
             msg = f"Unexpected JSON structure from '{command}' (expected {self.expected_shape})."
             findings.append(Finding(scope="host", severity="error", component=self.name, message=msg, remediation=command))
             return None, msg
+        problem = self._unreadable_entry(entries)
+        if problem is not None:
+            msg = f"Could not read {self.label} plugins via '{command}': {problem}."
+            findings.append(Finding(scope="host", severity="error", component=self.name, message=msg, remediation=command))
+            return None, msg
         return entries, None
 
     def _entries_of(self, payload: Any) -> Any | None:
         entries = payload.get("plugins") if isinstance(payload, dict) else payload
         return entries if isinstance(entries, list) else None
+
+    def _installed_of(self, entries: Any) -> list[Any]:
+        """The installed entries, each of which must name its plugin under entry_key."""
+
+        return entries
+
+    def _unreadable_entry(self, entries: Any) -> str | None:
+        """Return why an installed entry cannot name its plugin, or None when every installed entry can.
+
+        An installed entry that is not an object, or that has no non-empty string under entry_key, could be a copy of
+        a plugin that is still installed. Leaving it out would read as no copy, so the whole listing is unreadable.
+        """
+
+        for number, item in enumerate(self._installed_of(entries), start=1):
+            if not isinstance(item, dict):
+                return f"installed entry {number} is not an object"
+            value = item.get(self.entry_key)
+            if not isinstance(value, str) or not value.strip():
+                return f"installed entry {number} has no non-empty '{self.entry_key}' string"
+        return None
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
         raise NotImplementedError
@@ -275,19 +302,16 @@ class ClaudeAdapter(ClientAdapter):
 
     name = "claude"
     label = "Claude Code"
+    entry_key = "id"
 
     def _candidates(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
-        exact_id = f"{pkg}@{pkg}"
-        return [
-            item
-            for item in entries
-            if isinstance(item, dict) and (item.get("id") == exact_id or str(item.get("id", "")).startswith(f"{pkg}@"))
-        ]
+        # pkg@pkg, and any other copy of the plugin from a marketplace: pkg@<marketplace>.
+        return [item for item in entries if item["id"].startswith(f"{pkg}@")]
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
         return [
             plugin_copy(
-                str(item.get("id")),
+                item["id"],
                 # A copy that reports no scope is not known to be a user-scoped one: setup would not refresh it.
                 optional_text(item.get("scope")),
                 item.get("version"),
@@ -430,16 +454,17 @@ class AgyAdapter(ClientAdapter):
 
     name = "agy"
     label = "Antigravity"
+    entry_key = "name"
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
         return [
             plugin_copy(pkg, "user", item.get("version"), item.get("enabled", True), None)
             for item in entries
-            if isinstance(item, dict) and item.get("name") == pkg
+            if item["name"] == pkg
         ]
 
     def plugin_state(self, entries: list[Any], pkg: str) -> dict[str, Any]:
-        matches = [item for item in entries if isinstance(item, dict) and item.get("name") == pkg]
+        matches = [item for item in entries if item["name"] == pkg]
         # The last listed entry with the name wins.
         entry = matches[-1] if matches else None
         if entry is None:
@@ -528,7 +553,8 @@ class CodexAdapter(ClientAdapter):
 
     name = "codex"
     label = "Codex"
-    expected_shape = "installed and available lists"
+    entry_key = "pluginId"
+    expected_shape = "installed and available lists of objects"
 
     def _entries_of(self, payload: Any) -> Any | None:
         if not isinstance(payload, dict):
@@ -536,10 +562,13 @@ class CodexAdapter(ClientAdapter):
         installed, available = payload.get("installed"), payload.get("available", [])
         if not isinstance(installed, list) or not isinstance(available, list):
             return None
-        return {
-            "installed": [item for item in installed if isinstance(item, dict)],
-            "available": [item for item in available if isinstance(item, dict)],
-        }
+        # Marketplace presence is read from every available entry, so one that is not an object is not skipped.
+        if not all(isinstance(item, dict) for item in available):
+            return None
+        return {"installed": installed, "available": available}
+
+    def _installed_of(self, entries: Any) -> list[Any]:
+        return entries["installed"]
 
     def inspect_plugins(
         self,
@@ -572,11 +601,12 @@ class CodexAdapter(ClientAdapter):
         return next((item for item in entries["installed"] if item.get("pluginId") == f"{pkg}@{pkg}"), None)
 
     def copies(self, entries: Any, pkg: str) -> list[dict[str, Any]]:
-        # Codex reports no scope, so every copy is user-scoped, as its plugins table always was.
+        # Codex reports no scope, so every copy is user-scoped, as its plugins table always was. A copy is matched by
+        # its plugin id, pkg@pkg or pkg@<marketplace>, because Codex's entry need not carry a name.
         return [
-            plugin_copy(str(item.get("pluginId")), "user", item.get("version"), item.get("enabled", True), None)
+            plugin_copy(item["pluginId"], "user", item.get("version"), item.get("enabled", True), None)
             for item in entries["installed"]
-            if item.get("name") == pkg
+            if item["pluginId"].startswith(f"{pkg}@")
         ]
 
     def plugin_state(self, entries: Any, pkg: str) -> dict[str, Any]:
