@@ -1220,13 +1220,14 @@ def test_host_setup_plans_no_enable_for_a_disabled_claude_agrein_plugin_that_exi
     assert planned.returncode == 0, planned.stdout + planned.stderr
     actions = json.loads(planned.stdout)["actions"]
     commands = [a["command"] for a in actions if a["kind"] == "command"]
-    # Setup touches only the user scope, so it does not enable a copy that lives in another scope.
+    # Setup manages only the user copy: it installs that copy beside this one,
+    # and enables nothing outside the user scope.
     assert [c for c in commands if c[:3] == ["claude", "plugin", "enable"]] == []
     plugin_actions = [a for a in actions if a["component"] == "claude:agrein"]
-    assert [(a["kind"], a["status"]) for a in plugin_actions] == [("skip", "skipped")]
-    assert plugin_actions[0]["description"] == (
-        f"Claude Code plugin 'agrein@agrein' ({version}) is disabled in {scope} scope; "
-        "setup touches only the user scope, so it stays disabled."
+    assert [a["kind"] for a in plugin_actions] == ["command", "command", "skip"]
+    assert plugin_actions[-1]["description"] == (
+        f"Claude Code copy 'agrein@agrein' (version {version}, disabled, {scope} scope) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
     )
     assert (_UNINSTALL_AGREIN in commands) is not cli_stays
 
@@ -1280,7 +1281,15 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_n
 
     assert planned.returncode == 0, planned.stdout + planned.stderr
     actions = json.loads(planned.stdout)["actions"]
-    assert _agrein_commands([a["command"] for a in actions if a["kind"] == "command"]) == []
+    commands = [a["command"] for a in actions if a["kind"] == "command"]
+    assert ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"] in commands
+    assert [c for c in commands if c[:3] in (["claude", "plugin", "update"], ["claude", "plugin", "enable"])] == []
+    assert _UNINSTALL_AGREIN not in commands
+    (note,) = [a["description"] for a in actions if a["component"] == "claude:agrein" and a["kind"] == "skip"]
+    assert note == (
+        "Claude Code copy 'agrein@agrein' (version 0.8.0, enabled, no scope reported) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    )
     keep = actions[-1]
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
     assert "the installed agrein plugin on claude (unscoped 0.8.0) still runs it." in keep["description"]
@@ -1291,7 +1300,11 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_n
 
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
-    assert _agrein_commands(_read_logged_commands(log_path)) == []
+    logged = _read_logged_commands(log_path)
+    # Setup installs the user copy beside the unscoped one, refreshes and enables nothing, and keeps the CLI.
+    assert ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"] in logged
+    assert [c for c in logged if c[:3] in (["claude", "plugin", "update"], ["claude", "plugin", "enable"])] == []
+    assert _UNINSTALL_AGREIN not in logged
     assert (bin_dir / "agrein").exists()
 
 
@@ -1812,7 +1825,6 @@ def test_host_setup_returns_skewed_agc_client_using_broker_version_from_client_r
     assert not any(c[:2] == ["agc", "host"] for c in cmds)
 
 
-
 # A fake codex whose refresh exits 0 and leaves the plugin list that __AFTER_ADD__ holds (a JSON text).
 CODEX_LISTING_AFTER_ADD = """
 import json
@@ -2198,7 +2210,7 @@ def test_host_setup_exits_0_and_runs_no_plugin_command_for_an_unreadable_plugin_
 
 def test_an_unusable_claude_entry_makes_the_whole_list_unreadable_so_setup_plans_no_install(tmp_path: Path) -> None:
     # The review's reproduction: a stack plugin is enabled at 0.15.0, and a second entry has no id. The listing is
-    # unreadable, so the stack plugin is not read as absent, and setup plans no install or refresh for the client.
+    # unreadable, so setup plans only skips for claude and no install, and host check reports the listing.
     env, home, bin_dir = make_isolated_env(tmp_path)
     install_healthy_host_shims(
         bin_dir,
@@ -2209,10 +2221,119 @@ def test_an_unusable_claude_entry_makes_the_whole_list_unreadable_so_setup_plans
         ],
     )
 
-    res = setup_host(clients=["claude"], broker="skip", dry_run=True, env=env, platform="linux")
+    planned = run_cli(["host", "setup", "--clients", "claude", "--json", "--dry-run"], cwd=tmp_path, env=env)
 
-    claude = [action for action in res["actions"] if action["component"].startswith("claude:")]
-    assert claude and {action["kind"] for action in claude} == {"skip"}
-    assert all("claude plugin list --json" in action["description"] for action in claude)
-    commands = [a for a in res["actions"] if a["kind"] == "command" and a["command"][0] == "claude"]
-    assert commands == []
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    actions = json.loads(planned.stdout)["actions"]
+    claude = [a for a in actions if a["component"].startswith("claude:")]
+    assert claude and {a["kind"] for a in claude} == {"skip"}
+    assert all("Run 'claude plugin list --json' to see why." in a["description"] for a in claude)
+
+    checked = run_cli(["host", "check", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
+    assert checked.returncode == 1, checked.stdout + checked.stderr
+    assert json.loads(checked.stdout)["host"]["clients"]["claude"]["error_command"] == "claude plugin list --json"
+
+
+def _claude_host(tmp_path: Path, agrein_claude_entries: list[dict[str, Any]]) -> tuple[dict[str, str], Path]:
+    # Claude Code lists the given agrein entries, and the other stack plugins healthy. No agrein CLI is left behind.
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    install_healthy_host_shims(bin_dir, home, agrein_claude_entries=agrein_claude_entries, log_path=log_path)
+    _install_logging_installer(bin_dir, "uv", log_path)
+    return env, log_path
+
+
+_CLAUDE_SCOPE_WORDS = {"user": "user scope", "project": "project scope", None: "no scope reported"}
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["plan", "upgrade"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize("scope", ["user", "project", None], ids=["user", "project", "no-scope"])
+def test_host_setup_on_claude_leaves_a_fork_copy_alone_and_installs_the_user_copy(
+    tmp_path: Path, scope: str | None, enabled: bool, upgrade: bool
+) -> None:
+    entry: dict[str, Any] = {"id": "agrein@fork", "version": "0.8.0", "scope": scope, "enabled": enabled}
+    if scope == "project":
+        entry["projectPath"] = str(tmp_path / "app")
+    env, _log_path = _claude_host(tmp_path, [entry])
+    args = ["host", "setup", "--clients", "claude", "--json", *(["--upgrade"] if upgrade else [])]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    claude = [a for a in json.loads(planned.stdout)["actions"] if a["component"] == "claude:agrein"]
+    commands = [a["command"] for a in claude if a["kind"] == "command"]
+    assert [c[1:3] for c in commands] == [["plugin", "marketplace"], ["plugin", "install"]]
+    assert commands[-1] == ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"]
+    state = "enabled" if enabled else "disabled"
+    (note,) = [a["description"] for a in claude if a["kind"] == "skip"]
+    assert note == (
+        f"Claude Code copy 'agrein@fork' (version 0.8.0, {state}, {_CLAUDE_SCOPE_WORDS[scope]}) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    )
+
+    checked = run_cli(["host", "check", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
+    assert checked.returncode == 1, checked.stdout + checked.stderr
+    plugin = json.loads(checked.stdout)["host"]["clients"]["claude"]["plugins"]["agrein"]
+    assert plugin["installed"] is False
+    assert plugin["other_copies"] == [
+        {
+            "id": "agrein@fork",
+            "scope": scope,
+            "version": "0.8.0",
+            "enabled": enabled,
+            "project_path": str(tmp_path / "app") if scope == "project" else None,
+        }
+    ]
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["plan", "upgrade"])
+@pytest.mark.parametrize("fork_enabled", [True, False], ids=["fork-enabled", "fork-disabled"])
+@pytest.mark.parametrize("managed_enabled", [True, False], ids=["managed-enabled", "managed-disabled"])
+def test_host_setup_on_claude_with_both_copies_manages_the_user_copy_and_notes_the_fork(
+    tmp_path: Path, managed_enabled: bool, fork_enabled: bool, upgrade: bool
+) -> None:
+    entries = [
+        {"id": "agrein@agrein", "version": "0.9.0", "scope": "user", "enabled": managed_enabled},
+        {"id": "agrein@fork", "version": "0.8.0", "scope": "user", "enabled": fork_enabled},
+    ]
+    env, _log_path = _claude_host(tmp_path, entries)
+    args = ["host", "setup", "--clients", "claude", "--json", *(["--upgrade"] if upgrade else [])]
+
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    claude = [a for a in json.loads(planned.stdout)["actions"] if a["component"] == "claude:agrein"]
+    commands = [a["command"] for a in claude if a["kind"] == "command"]
+    expected: list[list[str]] = []
+    if upgrade:
+        expected += [
+            ["claude", "plugin", "marketplace", "update", "agrein"],
+            ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+        ]
+    if not managed_enabled:
+        expected.append(["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"])
+    assert commands == expected
+    state = "enabled" if fork_enabled else "disabled"
+    fork_note = (
+        f"Claude Code copy 'agrein@fork' (version 0.8.0, {state}, user scope) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    )
+    up_to_date = [] if upgrade or not managed_enabled else ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
+    assert [a["description"] for a in claude if a["kind"] == "skip"] == [*up_to_date, fork_note]
+
+
+def test_host_setup_on_claude_never_runs_a_command_on_the_fork_copy(tmp_path: Path) -> None:
+    entries = [
+        {"id": "agrein@agrein", "version": "0.9.0", "scope": "user", "enabled": False},
+        {"id": "agrein@fork", "version": "0.8.0", "scope": "user", "enabled": True},
+    ]
+    env, log_path = _claude_host(tmp_path, entries)
+
+    live = run_cli(["host", "setup", "--clients", "claude", "--json", "--upgrade"], cwd=tmp_path, env=env)
+
+    assert live.returncode == 0, live.stdout + live.stderr
+    logged = [c for c in _read_logged_commands(log_path) if c[:2] == ["claude", "plugin"]]
+    assert ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"] in logged
+    assert ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"] in logged
+    assert not any("agrein@fork" in c for c in logged)

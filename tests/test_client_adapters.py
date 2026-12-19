@@ -290,19 +290,71 @@ def test_claude_enable_names_the_user_scope() -> None:
     assert ADAPTERS["claude"].enable_remediation("agrein") == "claude plugin enable agrein@agrein --scope user"
 
 
-@pytest.mark.parametrize("scope", ["project", "local", "managed", None])
-def test_claude_upgrade_leaves_a_copy_outside_the_user_scope_alone(scope: str | None) -> None:
-    pinfo = {"installed": True, "enabled": True, "scope": scope, "version": "0.8.0"}
-    actions, _ = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=True)
-    assert [action.kind for action in actions] == ["skip"]
-    assert "setup updates only the user scope" in actions[0].description
+def _claude_plan(listing: list[dict[str, Any]], *, needs_refresh: bool) -> tuple[list[list[str]], list[str]]:
+    # Plan from the state that the listing produces, as setup does.
+    pinfo = ADAPTERS["claude"].plugin_state(listing, "agrein")
+    actions, _ = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=needs_refresh)
+    commands = [action.command for action in actions if action.kind == "command"]
+    return commands, [action.description for action in actions if action.kind == "skip"]
 
 
-@pytest.mark.parametrize("scope", ["project", "local"])
-def test_claude_leaves_a_disabled_copy_outside_the_user_scope_disabled(scope: str) -> None:
-    pinfo = {"installed": True, "enabled": False, "scope": scope, "version": "0.9.0"}
-    assert _claude_commands(pinfo, needs_refresh=False) == []
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("needs_refresh", [False, True])
+@pytest.mark.parametrize(
+    ("scope", "where"),
+    [
+        pytest.param("project", "project scope", id="project"),
+        pytest.param("local", "local scope", id="local"),
+        pytest.param("managed", "managed scope", id="managed"),
+        pytest.param(None, "no scope reported", id="unscoped"),
+    ],
+)
+def test_claude_copy_outside_the_user_scope_is_left_alone_and_the_user_copy_is_installed(
+    enabled: bool, needs_refresh: bool, scope: str | None, where: str
+) -> None:
+    listing = [{"id": "agrein@agrein", "scope": scope, "version": "0.8.0", "enabled": enabled, "projectPath": "/app"}]
 
+    commands, notes = _claude_plan(listing, needs_refresh=needs_refresh)
+
+    source = _builtin("agrein").source.removeprefix("git+")
+    assert commands == [
+        ["claude", "plugin", "marketplace", "add", source],
+        ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"],
+    ]
+    state = "enabled" if enabled else "disabled"
+    assert notes == [
+        f"Claude Code copy 'agrein@agrein' (version 0.8.0, {state}, {where}) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    ]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("needs_refresh", [False, True])
+@pytest.mark.parametrize(
+    ("scope", "where"),
+    [
+        pytest.param("user", "user scope", id="user"),
+        pytest.param("project", "project scope", id="project"),
+        pytest.param(None, "no scope reported", id="unscoped"),
+    ],
+)
+def test_claude_fork_copy_alone_is_noted_by_its_own_id_and_gets_no_enable_or_update(
+    enabled: bool, needs_refresh: bool, scope: str | None, where: str
+) -> None:
+    listing = [{"id": "agrein@fork", "scope": scope, "version": "0.8.0", "enabled": enabled, "projectPath": "/app"}]
+
+    commands, notes = _claude_plan(listing, needs_refresh=needs_refresh)
+
+    source = _builtin("agrein").source.removeprefix("git+")
+    assert commands == [
+        ["claude", "plugin", "marketplace", "add", source],
+        ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"],
+    ]
+    state = "enabled" if enabled else "disabled"
+    assert notes == [
+        f"Claude Code copy 'agrein@fork' (version 0.8.0, {state}, {where}) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    ]
 
 
 PLUGIN_LIST_SHIM = """
@@ -429,16 +481,67 @@ def test_a_case_variant_of_the_plugin_name_is_a_copy_that_no_refresh_replaces(tm
     assert ADAPTERS[client].refreshes(copies[0], "agrein") is False
 
 
-def test_claude_reports_the_copy_it_found_under_that_copy_id(tmp_path: Path) -> None:
-    listing = [{"id": "agrein@other", "scope": "user", "version": "0.9.0", "enabled": True}]
-    path, env, home = _listing_cli(tmp_path, "claude", json.dumps(listing))
+def test_claude_state_manages_the_user_copy_of_name_at_name_and_lists_every_other_copy() -> None:
+    listing = [
+        {"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True},
+        {"id": "agrein@agrein", "scope": "project", "version": "0.7.0", "enabled": True, "projectPath": "/app"},
+        {"id": "agrein@agrein", "scope": "user", "version": "0.9.0", "enabled": False, "installPath": "/cache/agrein"},
+    ]
 
-    plugins, error = ADAPTERS["claude"].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
-    actions, _ = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), plugins["agrein"], needs_refresh=False)
+    state = ADAPTERS["claude"].plugin_state(listing, "agrein")
 
-    assert error is None
-    assert plugins["agrein"]["id"] == "agrein@other"
-    assert [action.description for action in actions] == ["Claude Code plugin 'agrein@other' (0.9.0) is up to date."]
+    assert {key: state[key] for key in ("installed", "id", "enabled", "version", "scope", "install_path")} == {
+        "installed": True,
+        "id": "agrein@agrein",
+        "enabled": False,
+        "version": "0.9.0",
+        "scope": "user",
+        "install_path": "/cache/agrein",
+    }
+    assert state["other_copies"] == [
+        {"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True, "project_path": None},
+        {"id": "agrein@agrein", "scope": "project", "version": "0.7.0", "enabled": True, "project_path": "/app"},
+    ]
+
+
+def test_claude_fork_copy_alone_is_not_installed_and_is_listed_as_another_copy() -> None:
+    listing = [{"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True}]
+
+    state = ADAPTERS["claude"].plugin_state(listing, "agrein")
+
+    assert state["installed"] is False
+    assert [copy["id"] for copy in state["other_copies"]] == ["agrein@fork"]
+
+
+@pytest.mark.parametrize("managed_enabled", [True, False])
+@pytest.mark.parametrize("needs_refresh", [False, True])
+def test_claude_with_both_copies_listed_manages_the_user_copy_and_only_notes_the_fork(
+    managed_enabled: bool, needs_refresh: bool
+) -> None:
+    listing = [
+        {"id": "agrein@fork", "scope": "user", "version": "0.8.0", "enabled": True},
+        {"id": "agrein@agrein", "scope": "user", "version": "0.9.0", "enabled": managed_enabled},
+    ]
+
+    commands, notes = _claude_plan(listing, needs_refresh=needs_refresh)
+
+    expected: list[list[str]] = []
+    if needs_refresh:
+        expected += [
+            ["claude", "plugin", "marketplace", "update", "agrein"],
+            ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+        ]
+    if not managed_enabled:
+        expected.append(["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"])
+    assert commands == expected
+    fork_note = (
+        "Claude Code copy 'agrein@fork' (version 0.8.0, enabled, user scope) is left as it is: "
+        "setup manages only 'agrein@agrein' in the user scope."
+    )
+    up_to_date = (
+        [] if needs_refresh or not managed_enabled else ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
+    )
+    assert notes == [*up_to_date, fork_note]
 
 
 def test_codex_cache_under_a_relative_codex_home_is_reported_as_an_absolute_path(
@@ -456,7 +559,6 @@ def test_codex_cache_under_a_relative_codex_home_is_reported_as_an_absolute_path
     install_path = plugins["agrein"]["install_path"]
     assert Path(install_path).is_absolute()
     assert Path(install_path).resolve() == _codex_cache_dir(tmp_path / "custom-codex").resolve()
-
 
 
 @pytest.mark.parametrize(
@@ -494,27 +596,6 @@ def test_codex_cache_is_not_read_through_a_marketplace_or_version_that_is_not_on
 
     assert error is None
     assert plugins["agrein"]["install_path"] is None
-
-
-
-@pytest.mark.parametrize(
-    ("scope", "where"),
-    [
-        pytest.param("project", "in project scope ", id="project"),
-        pytest.param("local", "in local scope ", id="local"),
-        pytest.param("managed", "in managed scope ", id="managed"),
-        pytest.param(None, "in a scope that Claude Code does not report ", id="unscoped"),
-    ],
-)
-def test_claude_up_to_date_skip_for_a_copy_outside_the_user_scope_names_its_scope(scope: str | None, where: str) -> None:
-    pinfo = {"installed": True, "enabled": True, "scope": scope, "version": "0.9.0"}
-
-    actions, staged = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=False)
-
-    assert staged == []
-    assert [(action.kind, action.status, action.description) for action in actions] == [
-        ("skip", "skipped", f"Claude Code plugin 'agrein@agrein' (0.9.0) {where}is up to date.")
-    ]
 
 
 def test_claude_up_to_date_skip_for_the_user_copy_keeps_its_text() -> None:

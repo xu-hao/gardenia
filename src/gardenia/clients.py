@@ -346,13 +346,24 @@ class ClientAdapter:
         raise NotImplementedError
 
 
-def _claude_scope_phrase(pinfo: Mapping[str, Any]) -> str:
-    scope = pinfo.get("scope")
-    return f"{scope} scope" if scope else "a scope that Claude Code does not report"
+def _is_managed_claude_copy(item: Mapping[str, Any], pkg: str) -> bool:
+    # The one Claude Code copy setup manages: name@name in the user scope, matched exactly.
+    return item.get("id") == f"{pkg}@{pkg}" and optional_text(item.get("scope")) == "user"
+
+
+def _claude_copy_note(copy: Mapping[str, Any], plugin_id: str) -> str:
+    # Names the copy by its own id, scope, and version, and says which copy setup manages.
+    scope = f"{copy['scope']} scope" if copy.get("scope") else "no scope reported"
+    version = f"version {copy['version']}" if copy.get("version") else "no version reported"
+    state = "enabled" if copy.get("enabled") else "disabled"
+    return (
+        f"Claude Code copy '{copy['id']}' ({version}, {state}, {scope}) is left as it is: "
+        f"setup manages only '{plugin_id}' in the user scope."
+    )
 
 
 class ClaudeAdapter(ClientAdapter):
-    """Claude Code: plugins in user, project, local, or managed scope, read from claude plugin list --json."""
+    """Claude Code: plugins from claude plugin list --json. Setup manages only the name@name copy in the user scope."""
 
     name = "claude"
     label = "Claude Code"
@@ -360,48 +371,38 @@ class ClaudeAdapter(ClientAdapter):
     entry_shape = NAME_AT_MARKETPLACE
     entry_expected = "name@marketplace with no whitespace"
 
-    def _candidates(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
-        # pkg@pkg, and any other copy of the plugin from a marketplace: pkg@<marketplace>. The name part is exact.
-        return [item for item in entries if item["id"].startswith(f"{pkg}@")]
+    def _named(self, entries: list[Any], pkg: str) -> list[Any]:
+        # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
+        return [item for item in entries if _name_part(item["id"]).casefold() == pkg.casefold()]
+
+    def _copy(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        return plugin_copy(
+            item["id"],
+            # A copy that reports no scope is not known to be a user-scoped one: setup would not refresh it.
+            optional_text(item.get("scope")),
+            item.get("version"),
+            item.get("enabled", True),
+            optional_path(item.get("projectPath")),
+        )
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
-        return [
-            plugin_copy(
-                item["id"],
-                # A copy that reports no scope is not known to be a user-scoped one: setup would not refresh it.
-                optional_text(item.get("scope")),
-                item.get("version"),
-                item.get("enabled", True),
-                optional_path(item.get("projectPath")),
-            )
-            for item in entries
-            # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
-            if _name_part(item["id"]).casefold() == pkg.casefold()
-        ]
+        return [self._copy(item) for item in self._named(entries, pkg)]
 
     def plugin_state(self, entries: list[Any], pkg: str) -> dict[str, Any]:
-        exact_id = f"{pkg}@{pkg}"
-        candidates = self._candidates(entries, pkg)
-        # Prefer exact id + user scope when multiple entries exist.
-        candidates.sort(
-            key=lambda item: (
-                item.get("id") == exact_id,
-                item.get("scope") == "user",
-                bool(item.get("enabled", False)),
-            ),
-            reverse=True,
-        )
-        entry = candidates[0] if candidates else None
-        if entry is None:
-            return {"installed": False, "enabled": False, "version": None, "scope": None}
-        raw_scope = entry.get("scope")
+        # Setup manages one copy, name@name in the user scope. Every other copy of the plugin is listed under
+        # other_copies, and the plan leaves each one as it is.
+        managed = next((item for item in entries if _is_managed_claude_copy(item, pkg)), None)
+        other_copies = [self._copy(item) for item in self._named(entries, pkg) if item is not managed]
+        if managed is None:
+            return {"installed": False, "enabled": False, "version": None, "scope": None, "other_copies": other_copies}
         return {
             "installed": True,
-            "id": entry["id"],
-            "enabled": bool(entry.get("enabled", True)),
-            "version": optional_text(entry.get("version")),
-            "scope": str(raw_scope) if raw_scope is not None else None,
-            "install_path": optional_path(entry.get("installPath")),
+            "id": managed["id"],
+            "enabled": bool(managed.get("enabled", True)),
+            "version": optional_text(managed.get("version")),
+            "scope": "user",
+            "install_path": optional_path(managed.get("installPath")),
+            "other_copies": other_copies,
         }
 
     def refreshes(self, copy: Mapping[str, Any], pkg: str) -> bool:
@@ -449,9 +450,6 @@ class ClaudeAdapter(ClientAdapter):
         source = marketplace_source(plugin)
         installed = bool(pinfo.get("installed"))
         enabled = bool(pinfo.get("enabled"))
-        # The installed copy may be another marketplace's copy, so the notes and the enable step name the copy itself.
-        copy_id = str(pinfo.get("id") or plugin_id)
-        user_scoped = pinfo.get("scope") == "user"
         plugin_ver = pinfo.get("version")
         actions: list[PlannedAction] = []
         if not installed:
@@ -465,7 +463,7 @@ class ClaudeAdapter(ClientAdapter):
                     ["claude", "plugin", "install", plugin_id, "--scope", "user"],
                 )
             )
-        elif needs_refresh and user_scoped:
+        elif needs_refresh:
             actions.append(
                 _command(component, f"Refresh Claude Code marketplace '{pkg}'.", ["claude", "plugin", "marketplace", "update", pkg])
             )
@@ -476,39 +474,22 @@ class ClaudeAdapter(ClientAdapter):
                     ["claude", "plugin", "update", plugin_id, "--scope", "user"],
                 )
             )
-        elif needs_refresh:
-            # Setup updates only the user scope, so a copy that lives in another scope is left as it is.
-            actions.append(
-                _skip(
-                    component,
-                    f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is in "
-                    f"{_claude_scope_phrase(pinfo)}; setup updates only the user scope, so it is left as it is.",
-                )
-            )
-        # Updating a disabled plugin leaves it disabled, so enable it after any refresh. Setup touches only the user
-        # scope, so a copy that exists only in another scope, or in none that Claude Code reports, stays as it is.
-        if installed and not enabled and user_scoped:
+        # Updating a disabled plugin leaves it disabled, so the enable comes after any refresh.
+        if installed and not enabled:
             actions.append(
                 _command(
                     component,
-                    f"Enable Claude Code plugin '{copy_id}'.",
-                    ["claude", "plugin", "enable", copy_id, "--scope", "user"],
-                )
-            )
-        elif installed and not enabled:
-            actions.append(
-                _skip(
-                    component,
-                    f"Claude Code plugin '{copy_id}' ({plugin_ver or 'installed'}) is disabled in "
-                    f"{_claude_scope_phrase(pinfo)}; setup touches only the user scope, so it stays disabled.",
+                    f"Enable Claude Code plugin '{plugin_id}'.",
+                    ["claude", "plugin", "enable", plugin_id, "--scope", "user"],
                 )
             )
         elif installed and not needs_refresh:
-            # Setup leaves a copy outside the user scope as it is, so the note says which scope the copy is in.
-            where = "" if user_scoped else f" in {_claude_scope_phrase(pinfo)}"
             actions.append(
-                _skip(component, f"Claude Code plugin '{copy_id}' ({plugin_ver or 'installed'}){where} is up to date.")
+                _skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date.")
             )
+        # Every other copy is left as it is, and its skip names that copy.
+        for copy in pinfo.get("other_copies") or []:
+            actions.append(_skip(component, _claude_copy_note(copy, plugin_id)))
         return actions, []
 
 

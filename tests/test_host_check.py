@@ -882,7 +882,9 @@ def test_host_check_does_not_treat_the_only_unscoped_claude_agrein_plugin_as_ref
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
-    (finding,) = data["findings"]
+    # The user copy is not installed, so the check reports that on its own. The leftover CLI has its own finding.
+    (missing,) = [f for f in data["findings"] if f["severity"] == "error" and "is not installed" in f["message"]]
+    (finding,) = [f for f in data["findings"] if f is not missing]
     # No gardenia host setup --upgrade --clients claude: setup would not refresh it.
     assert finding["remediation"].startswith(
         "update or remove the copy of agrein@agrein that 'claude plugin list --json' reports without a scope "
