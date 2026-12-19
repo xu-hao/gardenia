@@ -423,7 +423,7 @@ def test_host_setup_adopts_existing_portula_install_and_refreshes_it_under_upgra
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_path = tmp_path / "calls.jsonl"
     _install_logging_installer(bin_dir, "uv", log_path)
-    # portula 0.1.0 and its plugins were installed by hand with the commands gardenia generates.
+    # portula 0.2.0 and its plugins were installed by hand with the commands gardenia generates.
     install_healthy_host_shims(bin_dir, home, log_path=log_path)
     args = ["host", "setup", "--clients", "agy,claude,codex", "--broker", "skip", "--dry-run", "--json"]
 
@@ -435,7 +435,7 @@ def test_host_setup_adopts_existing_portula_install_and_refreshes_it_under_upgra
         ("claude:portula", "skip", "skipped"),
         ("codex:portula", "skip", "skipped"),
     ]
-    assert "portula 0.1.0 already satisfies >= 0.1.0" in portula_actions[0]["description"]
+    assert "portula 0.2.0 already satisfies >= 0.2.0" in portula_actions[0]["description"]
 
     upgraded = json.loads(run_cli([*args, "--upgrade"], cwd=tmp_path, env=env).stdout)
     upgraded_cmds = [a["command"] for a in upgraded["actions"] if a["kind"] == "command"]
@@ -459,7 +459,7 @@ def test_host_setup_installs_or_upgrades_portula_cli_and_refreshes_drifted_portu
     assert ["uv", "tool", "install", "portula"] in missing_cmds
     assert not any(c == ["uv", "tool", "install", "howhard"] for c in missing_cmds)
 
-    # 2. A drifted portula plugin (0.0.9) is refreshed to match a healthy portula CLI (0.1.0) without --upgrade.
+    # 2. A drifted portula plugin (0.1.0) is refreshed to match a healthy portula CLI (0.2.0) without --upgrade.
     env_drift, home_drift, bin_drift = make_isolated_env(tmp_path / "drift")
     drift_log = tmp_path / "drift.jsonl"
     _install_logging_installer(bin_drift, "uv", drift_log)
@@ -471,7 +471,7 @@ def test_host_setup_installs_or_upgrades_portula_cli_and_refreshes_drifted_portu
             {"name": "agcoord", "enabled": True, "version": "0.10.1"},
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
-            {"name": "portula", "enabled": True, "version": "0.0.9"},
+            {"name": "portula", "enabled": True, "version": "0.1.0"},
         ],
         log_path=drift_log,
     )
@@ -481,11 +481,11 @@ def test_host_setup_installs_or_upgrades_portula_cli_and_refreshes_drifted_portu
     assert ["agy", "plugin", "uninstall", "portula"] in drift_cmds
     assert ["agy", "plugin", "install", "https://github.com/xu-hao/portula"] in drift_cmds
 
-    # 3. An outdated portula CLI (0.0.9 < 0.1.0) is upgraded without --upgrade.
+    # 3. An outdated portula CLI (0.1.0 < 0.2.0) is upgraded without --upgrade.
     env_outdated, home_outdated, bin_outdated = make_isolated_env(tmp_path / "outdated")
     outdated_log = tmp_path / "outdated.jsonl"
     _install_logging_installer(bin_outdated, "uv", outdated_log)
-    install_healthy_host_shims(bin_outdated, home_outdated, portula_ver="0.0.9", log_path=outdated_log)
+    install_healthy_host_shims(bin_outdated, home_outdated, portula_ver="0.1.0", log_path=outdated_log)
     res_outdated = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env_outdated)
     assert res_outdated.returncode == 0, res_outdated.stderr
     outdated_cmds = _read_logged_commands(outdated_log)
@@ -505,8 +505,8 @@ def test_host_setup_refreshes_installed_plugins_when_linked_cli_changes(
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_path = tmp_path / "calls.jsonl"
     _install_logging_installer(bin_dir, "uv", log_path)
-    # Every client has the portula plugin at 0.0.9, so it never drifts from the pre-setup CLI.
-    install_healthy_host_shims(bin_dir, home, portula_ver="0.0.9", log_path=log_path)
+    # Every client has the portula plugin at 0.1.0, so it never drifts from the pre-setup CLI.
+    install_healthy_host_shims(bin_dir, home, portula_ver="0.1.0", log_path=log_path)
     if not cli_present:
         (bin_dir / "portula").unlink()
     args = ["host", "setup", "--clients", "agy,claude,codex", "--json"]
@@ -536,7 +536,7 @@ def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_p
             {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
             {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
             {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
-            {"id": "portula@portula", "version": "0.0.9", "scope": "user", "enabled": False},
+            {"id": "portula@portula", "version": "0.1.0", "scope": "user", "enabled": False},
         ],
         log_path=log_path,
     )
@@ -564,10 +564,10 @@ _DISABLED_PORTULA_REFRESH_AND_ENABLE = [
 @pytest.mark.parametrize(
     ("plugin_ver", "extra_args"),
     [
-        # The disabled plugin matches the healthy 0.1.0 CLI, so only --upgrade refreshes it.
-        pytest.param("0.1.0", ["--upgrade"], id="upgrade"),
-        # The disabled plugin drifted from the healthy 0.1.0 CLI, so a plain run refreshes it.
-        pytest.param("0.0.9", [], id="version-drift"),
+        # The disabled plugin matches the healthy 0.2.0 CLI, so only --upgrade refreshes it.
+        pytest.param("0.2.0", ["--upgrade"], id="upgrade"),
+        # The disabled plugin drifted from the healthy 0.2.0 CLI, so a plain run refreshes it.
+        pytest.param("0.1.0", [], id="version-drift"),
     ],
 )
 def test_host_setup_enables_disabled_claude_plugin_after_refresh(
@@ -851,7 +851,7 @@ def test_host_setup_removes_leftover_agrein_cli_when_clients_outside_clients_run
 def test_host_setup_keeps_leftover_agrein_cli_when_a_left_out_agrein_plugin_is_older_or_unversioned(
     tmp_path: Path, version: str | None, label: str
 ) -> None:
-    others = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.1.0"}
+    others = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.2.0"}
     claude = [{"id": f"{name}@{name}", "version": ver, "scope": "user", "enabled": True} for name, ver in others.items()]
     claude.append({"id": "agrein@agrein", "version": version, "scope": "user", "enabled": True})
     env, bin_dir, log_path = _leftover_agrein_host(
@@ -1511,7 +1511,7 @@ def test_host_setup_does_not_compare_agrein_plugin_version_with_any_cli(tmp_path
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_path = tmp_path / "calls.jsonl"
     _install_logging_installer(bin_dir, "uv", log_path)
-    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.1.0"}
+    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.2.0"}
     # No agrein CLI exists, and the agrein plugin is at a different version on every client.
     install_healthy_host_shims(
         bin_dir,

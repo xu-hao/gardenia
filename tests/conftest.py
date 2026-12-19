@@ -201,7 +201,7 @@ def install_healthy_host_shims(
     howhard_ver: str = "6.0.0",
     agr_ver: str = "0.7.0",
     agc_ver: str = "0.10.1",
-    portula_ver: str = "0.1.0",
+    portula_ver: str = "0.2.0",
     broker_mode: str = "cgroup-v2",
     agy_plugins: list[dict[str, Any]] | None = None,
     claude_plugins: list[dict[str, Any]] | None = None,

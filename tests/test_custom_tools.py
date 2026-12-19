@@ -112,7 +112,7 @@ def _hotgate_host(
     }
     builtin_agy = [
         {"name": spec.name, "enabled": True, "version": version}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.1.0"), strict=True)
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.2.0"), strict=True)
     ]
     builtin_claude = [
         {"id": f"{item['name']}@{item['name']}", "version": item["version"], "scope": "user", "enabled": True}
@@ -198,7 +198,7 @@ def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> Non
         "portula": "portula",
     }
     portula = merged.tool("portula")
-    assert portula is not None and (portula.binary, portula.min_version, portula.linux_only) == ("portula", "0.1.0", True)
+    assert portula is not None and (portula.binary, portula.min_version, portula.linux_only) == ("portula", "0.2.0", True)
     assert merged.tool("agrein") is None
     # Only portula's plugin runs its CLI from hooks, so only it is skipped where that CLI is.
     assert {spec.name for spec in merged.plugins if spec.requires_cli} == {"portula"}
@@ -792,7 +792,7 @@ def _builtin_snippet_host(tmp_path: Path) -> tuple[HotgateHost, Path]:
     (root / "AGENTS.snippet.md").write_text("<!-- agrein:begin -->\n- Installed agrein guidance.\n<!-- agrein:end -->\n")
     claude = [
         {"id": f"{spec.name}@{spec.name}", "version": version, "scope": "user", "enabled": True}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.1.0"), strict=True)
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.2.0"), strict=True)
     ]
     claude[0]["installPath"] = str(root)
     install_healthy_host_shims(host.bin_dir, host.home, claude_plugins=claude)

@@ -82,7 +82,7 @@ BUILTIN_TOOLS: tuple[CliSpec, ...] = (
     CliSpec(name="howhard", binary="howhard", min_version="6.0.0", linux_only=False),
     CliSpec(name="agroute", binary="agr", min_version="0.7.0", linux_only=False),
     CliSpec(name="agcoord", binary="agc", min_version="0.10.0", linux_only=True),
-    CliSpec(name="portula", binary="portula", min_version="0.1.0", linux_only=True),
+    CliSpec(name="portula", binary="portula", min_version="0.2.0", linux_only=True),
 )
 
 # agrein is plugin-only: its plugin has no CLI to compare versions with.

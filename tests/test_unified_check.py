@@ -39,7 +39,7 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
             {"name": "agcoord", "enabled": True, "version": "0.9.1"},  # drift warning
             {"name": "howhard", "enabled": True, "version": "6.0.0"},
             {"name": "agroute", "enabled": True, "version": "0.7.0"},
-            {"name": "portula", "enabled": True, "version": "0.1.0"},
+            {"name": "portula", "enabled": True, "version": "0.2.0"},
         ],
     )
     repo = init_git_repo(tmp_path / "repo", env)  # missing AGENTS.md -> repo error
