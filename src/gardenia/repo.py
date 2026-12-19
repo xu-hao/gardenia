@@ -489,6 +489,7 @@ def render_managed_block(profile: RepoProfile) -> str:
                 "  tracked files, commits, or pull requests."
             ),
             "- PyPI uploads and live host or production changes need explicit owner approval per operation.",
+            "- Start a release only when every open issue except the release's own carries the `later` label.",
         ]
     )
 
