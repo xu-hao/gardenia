@@ -12,15 +12,23 @@ import pytest
 
 import gardenia
 from conftest import (
+    CODEX_FLAG_ARGS,
+    CODEX_FLAG_LIST_COMMAND,
+    CODEX_PLAIN_ARGS,
+    CODEX_PLAIN_LIST_COMMAND,
     IDENTIFIER_KEYS,
     IDENTIFIER_PARAMS,
     codex_plugin_entry,
     identifier_entry,
+    install_healthy_host_shims,
     make_isolated_env,
     make_python_shim,
+    plugin_list_calls,
+    set_plugin_list_mode,
 )
+from gardenia import clients as clients_mod
 from gardenia.clients import ADAPTERS
-from gardenia.models import BUILTIN_PLUGINS, SUPPORTED_CLIENTS, Finding, PluginSpec
+from gardenia.models import BUILTIN_PLUGINS, DEFAULT_TIMEOUT_SECONDS, SUPPORTED_CLIENTS, Finding, PluginSpec
 
 SOURCE_DIR = Path(gardenia.__file__).resolve().parent
 ADAPTER_MODULES = frozenset({"clients.py"})
@@ -28,7 +36,7 @@ ADAPTER_MODULES = frozenset({"clients.py"})
 CODEX_SHIM = """
 import sys
 from pathlib import Path
-if sys.argv[1:] == ["plugin", "list", "--json"]:
+if sys.argv[1:4] == ["plugin", "list", "--json"]:
     print(Path(__LISTING__).read_text(encoding="utf-8"), end="")
     sys.exit(0)
 if "--version" in sys.argv:
@@ -223,7 +231,7 @@ def test_codex_unreadable_plugin_list_is_an_error_with_a_finding(tmp_path: Path)
     assert plugins == {}
     assert error
     assert [finding.message.split(":")[0] for finding in findings] == [
-        "Invalid JSON returned by 'codex plugin list --json'"
+        f"Invalid JSON returned by '{CODEX_FLAG_LIST_COMMAND}'"
     ]
 
 
@@ -300,7 +308,7 @@ def test_claude_leaves_a_disabled_copy_outside_the_user_scope_disabled(scope: st
 PLUGIN_LIST_SHIM = """
 import sys
 from pathlib import Path
-if sys.argv[1:] == ["plugin", "list", "--json"]:
+if sys.argv[1:4] == ["plugin", "list", "--json"]:
     print(Path(__LISTING__).read_text(encoding="utf-8"), end="")
 sys.exit(0)
 """
@@ -366,7 +374,7 @@ def test_codex_available_entry_that_is_not_an_object_makes_the_listing_unreadabl
         path, env=env, home=home, findings=findings, specs=[_builtin("agrein")]
     )
 
-    message = "Unexpected JSON structure from 'codex plugin list --json' (expected installed and available lists of objects)."
+    message = f"Unexpected JSON structure from '{CODEX_FLAG_LIST_COMMAND}' (expected installed and available lists of objects)."
     assert (plugins, error) == ({}, message)
     assert [finding.message for finding in findings] == [message]
 
@@ -400,7 +408,8 @@ def test_an_installed_identifier_is_read_only_when_it_has_the_documented_shape(
         if case == "not-an-object"
         else f"installed entry 2 has no usable '{IDENTIFIER_KEYS[client]}' (expected {_SHAPE_TEXT[client]})"
     )
-    message = f"Could not read {ADAPTERS[client].label} plugins via '{client} plugin list --json': {problem}."
+    command = CODEX_FLAG_LIST_COMMAND if client == "codex" else f"{client} plugin list --json"
+    message = f"Could not read {ADAPTERS[client].label} plugins via '{command}': {problem}."
     assert (plugins, error) == ({}, message)
     assert [finding.message for finding in findings] == [message]
 
@@ -514,3 +523,111 @@ def test_claude_up_to_date_skip_for_the_user_copy_keeps_its_text() -> None:
     actions, _staged = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=False)
 
     assert [action.description for action in actions] == ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
+
+
+def _codex_host(tmp_path: Path) -> tuple[str, dict[str, str], Path, Path]:
+    """A healthy fake host; return codex's path, the env, the home, and the log of every fake CLI call."""
+
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    log_path = tmp_path / "calls.jsonl"
+    install_healthy_host_shims(bin_dir, home, log_path=log_path)
+    return str(bin_dir / "codex"), env, home, log_path
+
+
+def _read_codex(path: str, env: dict[str, str], home: Path) -> tuple[dict[str, Any], str | None, list[Finding]]:
+    findings: list[Finding] = []
+    plugins, error = ADAPTERS["codex"].inspect_plugins(
+        path, env=env, home=home, findings=findings, specs=[_builtin("agrein")]
+    )
+    return plugins, error, findings
+
+
+def test_codex_reads_its_plugin_list_with_the_remote_catalog_disabled(tmp_path: Path) -> None:
+    path, env, home, log_path = _codex_host(tmp_path)
+
+    plugins, error, findings = _read_codex(path, env, home)
+
+    assert (error, findings) == (None, [])
+    assert plugins["agrein"]["installed"] is True
+    assert plugin_list_calls(log_path, "codex") == [CODEX_FLAG_ARGS]
+
+
+def test_codex_falls_back_to_the_plain_list_once_when_the_flag_is_rejected(tmp_path: Path) -> None:
+    path, env, home, log_path = _codex_host(tmp_path)
+    set_plugin_list_mode(home, "codex", flag="reject")
+
+    plugins, error, findings = _read_codex(path, env, home)
+
+    assert (error, findings) == (None, [])
+    assert plugins["agrein"]["installed"] is True
+    assert plugin_list_calls(log_path, "codex") == [CODEX_FLAG_ARGS, CODEX_PLAIN_ARGS]
+
+
+def test_codex_plugin_list_is_not_retried_after_a_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clients_mod, "PLUGIN_LIST_TIMEOUT_SECONDS", 0.5)
+    path, env, home, log_path = _codex_host(tmp_path)
+    set_plugin_list_mode(home, "codex", flag="hang")
+
+    plugins, error, findings = _read_codex(path, env, home)
+
+    assert (plugins, error) == ({}, "Command timed out after 0.5s")
+    assert [(finding.message, finding.remediation) for finding in findings] == [
+        (
+            f"Could not list Codex plugins via '{CODEX_FLAG_LIST_COMMAND}': Command timed out after 0.5s",
+            CODEX_FLAG_LIST_COMMAND,
+        )
+    ]
+    assert plugin_list_calls(log_path, "codex") == [CODEX_FLAG_ARGS]
+
+
+def test_codex_failing_plain_list_is_reported_with_the_plain_command(tmp_path: Path) -> None:
+    path, env, home, log_path = _codex_host(tmp_path)
+    set_plugin_list_mode(home, "codex", flag="reject", plain="fail")
+
+    plugins, error, findings = _read_codex(path, env, home)
+
+    assert (plugins, error) == ({}, "error: plugin list failed")
+    assert [(finding.message, finding.remediation) for finding in findings] == [
+        (
+            f"Could not list Codex plugins via '{CODEX_PLAIN_LIST_COMMAND}': error: plugin list failed",
+            CODEX_PLAIN_LIST_COMMAND,
+        )
+    ]
+    assert plugin_list_calls(log_path, "codex") == [CODEX_FLAG_ARGS, CODEX_PLAIN_ARGS]
+
+
+def test_codex_output_that_is_not_json_is_not_retried_with_the_plain_list(tmp_path: Path) -> None:
+    path, env, home, log_path = _codex_host(tmp_path)
+    set_plugin_list_mode(home, "codex", flag="garbage")
+
+    plugins, _error, findings = _read_codex(path, env, home)
+
+    assert plugins == {}
+    assert [finding.remediation for finding in findings] == [CODEX_FLAG_LIST_COMMAND]
+    assert findings[0].message.startswith(f"Invalid JSON returned by '{CODEX_FLAG_LIST_COMMAND}': ")
+    assert plugin_list_calls(log_path, "codex") == [CODEX_FLAG_ARGS]
+
+
+@pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
+def test_plugin_lists_get_thirty_seconds_and_the_other_probes_keep_five(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: str
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home)
+    path = str(bin_dir / client)
+    timeouts: list[tuple[list[str], float]] = []
+    run_cmd = clients_mod.run_cmd
+
+    def recording_run_cmd(argv: list[str], **kwargs: Any) -> Any:
+        timeouts.append((argv[1:], kwargs["timeout"]))
+        return run_cmd(argv, **kwargs)
+
+    monkeypatch.setattr(clients_mod, "run_cmd", recording_run_cmd)
+    ADAPTERS[client].version(path, env)
+    ADAPTERS[client].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
+
+    listed = [timeout for args, timeout in timeouts if args[:2] == ["plugin", "list"]]
+    probed = [timeout for args, timeout in timeouts if args == ["--version"]]
+    assert listed and set(listed) == {30.0}
+    assert probed == [5.0]
+    assert (clients_mod.PLUGIN_LIST_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS) == (30.0, 5.0)

@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 from gardenia.models import (
     DEFAULT_TIMEOUT_SECONDS,
     Finding,
+    PLUGIN_LIST_TIMEOUT_SECONDS,
     PlannedAction,
     PluginSpec,
     classify_source,
@@ -24,8 +25,9 @@ from gardenia.models import (
 )
 
 # Each client's answer to its plugin list, keyed by client name and binary path, so that one client answers once
-# per run. A failed listing is stored as (None, error).
-PluginListings = dict[tuple[str, str], tuple[list[Any] | None, str | None]]
+# per run: (entries, error, command). entries is None when the list could not be read, error says why, and command is
+# the plugin list command whose output was read or failed.
+PluginListings = dict[tuple[str, str], tuple[list[Any] | None, str | None, str]]
 StagedAction = tuple[PlannedAction, PlannedAction, str]
 
 
@@ -149,6 +151,9 @@ class ClientAdapter:
     entry_expected = "a name with no whitespace or @"
     # Whether the plugin state needs the client's binary on PATH.
     needs_binary = True
+    # The plugin list command. When it exits non-zero (not on a timeout), list_fallback_args, if set, runs once instead.
+    list_args: tuple[str, ...] = ("plugin", "list", "--json")
+    list_fallback_args: tuple[str, ...] | None = None
 
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
         try:
@@ -169,7 +174,7 @@ class ClientAdapter:
     ) -> tuple[dict[str, dict[str, Any]], str | None]:
         """Return the stack-wide state of each spec (one entry per plugin), and the error that stopped the read."""
 
-        entries, error = self.plugin_listing(path, env, findings, listings)
+        entries, error, _command = self.plugin_listing(path, env, findings, listings)
         if entries is None:
             return {}, error
         return {spec.name: self.plugin_state(entries, spec.name) for spec in specs}, None
@@ -187,7 +192,7 @@ class ClientAdapter:
 
         if path is None:
             return [], "not-on-path"
-        entries, error = self.plugin_listing(path, env, [], listings)
+        entries, error, _command = self.plugin_listing(path, env, [], listings)
         if entries is None:
             return [], error
         return self.copies(entries, spec.name), None
@@ -198,9 +203,11 @@ class ClientAdapter:
         env: Mapping[str, str],
         findings: list[Finding],
         listings: PluginListings | None,
-    ) -> tuple[list[Any] | None, str | None]:
+    ) -> tuple[list[Any] | None, str | None, str | None]:
+        """Return (entries, error, command) for the client's plugin list, read once per listings cache."""
+
         if path is None:
-            return None, "not-on-path"
+            return None, "not-on-path", None
         key = (self.name, path)
         if listings is not None and key in listings:
             return listings[key]
@@ -214,13 +221,21 @@ class ClientAdapter:
         path: str,
         env: Mapping[str, str],
         findings: list[Finding],
-    ) -> tuple[list[Any] | None, str | None]:
-        """Run the client's plugin list once, returning its entries, or (None, error) after recording a finding."""
+    ) -> tuple[list[Any] | None, str | None, str]:
+        """Run the client's plugin list once, returning (entries, None, command), or (None, error, command) and a finding.
 
-        command = f"{self.name} plugin list --json"
+        The command is the one whose output was read. A non-zero exit on list_args runs list_fallback_args once instead.
+        A timeout is not retried, so a list that hangs is unreadable at once.
+        """
+
+        args = self.list_args
         try:
-            result = run_cmd([path, "plugin", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+            result = run_cmd([path, *args], timeout=PLUGIN_LIST_TIMEOUT_SECONDS, env=env)
+            if not result.ok and result.returncode is not None and self.list_fallback_args is not None:
+                args = self.list_fallback_args
+                result = run_cmd([path, *args], timeout=PLUGIN_LIST_TIMEOUT_SECONDS, env=env)
         except UnicodeDecodeError as exc:
+            command = " ".join([self.name, *args])
             findings.append(
                 Finding(
                     scope="host",
@@ -230,7 +245,8 @@ class ClientAdapter:
                     remediation=command,
                 )
             )
-            return None, str(exc)
+            return None, str(exc), command
+        command = " ".join([self.name, *args])
         if not result.ok:
             detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
             findings.append(
@@ -242,7 +258,7 @@ class ClientAdapter:
                     remediation=command,
                 )
             )
-            return None, detail
+            return None, detail, command
 
         try:
             payload = json.loads(result.stdout)
@@ -256,19 +272,19 @@ class ClientAdapter:
                     remediation=command,
                 )
             )
-            return None, str(exc)
+            return None, str(exc), command
 
         entries = self._entries_of(payload)
         if entries is None:
             msg = f"Unexpected JSON structure from '{command}' (expected {self.expected_shape})."
             findings.append(Finding(scope="host", severity="error", component=self.name, message=msg, remediation=command))
-            return None, msg
+            return None, msg, command
         problem = self._unreadable_entry(entries)
         if problem is not None:
             msg = f"Could not read {self.label} plugins via '{command}': {problem}."
             findings.append(Finding(scope="host", severity="error", component=self.name, message=msg, remediation=command))
-            return None, msg
-        return entries, None
+            return None, msg, command
+        return entries, None, command
 
     def _entries_of(self, payload: Any) -> Any | None:
         entries = payload.get("plugins") if isinstance(payload, dict) else payload
@@ -591,7 +607,8 @@ class AgyAdapter(ClientAdapter):
 
 
 class CodexAdapter(ClientAdapter):
-    """Codex: plugin state from codex plugin list --json, whose installed and available arrays name marketplaces."""
+    """Codex: plugin state from codex plugin list --json --disable remote_plugin, whose installed and available arrays
+    name marketplaces. The plain list is read only when the flag is rejected."""
 
     name = "codex"
     label = "Codex"
@@ -599,6 +616,10 @@ class CodexAdapter(ClientAdapter):
     entry_shape = NAME_AT_MARKETPLACE
     entry_expected = "name@marketplace with no whitespace"
     expected_shape = "installed and available lists of objects"
+    # The remote plugin catalog is left out: a large catalog download made this list take minutes. A Codex that does
+    # not know the feature exits non-zero, and the plain list is read instead.
+    list_args = ("plugin", "list", "--json", "--disable", "remote_plugin")
+    list_fallback_args = ("plugin", "list", "--json")
 
     def _entries_of(self, payload: Any) -> Any | None:
         if not isinstance(payload, dict):
@@ -624,7 +645,7 @@ class CodexAdapter(ClientAdapter):
         specs: Sequence[PluginSpec],
         listings: PluginListings | None = None,
     ) -> tuple[dict[str, dict[str, Any]], str | None]:
-        entries, error = self.plugin_listing(path, env, findings, listings)
+        entries, error, _command = self.plugin_listing(path, env, findings, listings)
         if entries is None:
             return {}, error
         states: dict[str, dict[str, Any]] = {}

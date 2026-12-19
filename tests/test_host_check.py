@@ -80,7 +80,7 @@ def test_host_check_takes_codex_versions_from_plugin_list_not_the_cache(tmp_path
     # Codex is asked for its plugin list and its version, and for nothing else.
     calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines()]
     codex_calls = {tuple(argv[1:]) for argv in calls if Path(argv[0]).name == "codex"}
-    assert codex_calls == {("plugin", "list", "--json"), ("--version",)}
+    assert codex_calls == {("plugin", "list", "--json", "--disable", "remote_plugin"), ("--version",)}
 
 
 def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path: Path) -> None:
@@ -1010,7 +1010,7 @@ def test_host_check_lists_each_clients_plugins_once_for_the_plugin_check_and_the
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     logged = [json.loads(line)["argv"] for line in log_path.read_text(encoding="utf-8").splitlines()]
-    listed = [Path(argv[0]).name for argv in logged if argv[1:] == ["plugin", "list", "--json"]]
+    listed = [Path(argv[0]).name for argv in logged if argv[1:4] == ["plugin", "list", "--json"]]
     assert sorted(listed) == ["agy", "claude", "codex"]
 
 

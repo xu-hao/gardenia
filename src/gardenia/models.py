@@ -31,6 +31,8 @@ ENTRY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 RESERVED_ENTRY_NAMES = frozenset({"gardenia"})
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
+# A plugin list starts the whole client, which can be slow on a loaded machine. Every other probe keeps the default.
+PLUGIN_LIST_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)

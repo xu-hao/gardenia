@@ -79,16 +79,17 @@ import sys
 from pathlib import Path
 
 STATE = Path(__STATE__)
+BEHAVIOR = Path(__BEHAVIOR__)
 RELEASED = __RELEASED__
 REFRESH = __REFRESH__
+__PLUGIN_LIST_ANSWER__
 args = sys.argv[1:]
 if "--version" in sys.argv:
     print("2.1.353 (Claude Code)")
     sys.exit(0)
 state = json.loads(STATE.read_text(encoding="utf-8"))
-if args == ["plugin", "list", "--json"]:
-    print(json.dumps(state["plugins"]))
-    sys.exit(0)
+if args[:2] == ["plugin", "list"]:
+    answer_plugin_list(args, json.dumps(state["plugins"]))
 if REFRESH and args[:2] == ["plugin", "update"] and "--scope" in args:
     scope = args[args.index("--scope") + 1]
     for item in state["plugins"]:
@@ -104,16 +105,17 @@ import sys
 from pathlib import Path
 
 STATE = Path(__STATE__)
+BEHAVIOR = Path(__BEHAVIOR__)
 RELEASED = __RELEASED__
 REFRESH = __REFRESH__
+__PLUGIN_LIST_ANSWER__
 args = sys.argv[1:]
 if "--version" in sys.argv:
     print("1.6.1")
     sys.exit(0)
 state = json.loads(STATE.read_text(encoding="utf-8"))
-if args == ["plugin", "list", "--json"]:
-    print(json.dumps(state["plugins"]))
-    sys.exit(0)
+if args[:2] == ["plugin", "list"]:
+    answer_plugin_list(args, json.dumps(state["plugins"]))
 if REFRESH and args[:2] == ["plugin", "uninstall"] and len(args) == 3:
     state["plugins"] = [item for item in state["plugins"] if item.get("name") != args[2]]
     state["pending"] = [args[2]]
@@ -125,21 +127,56 @@ elif REFRESH and args[:2] == ["plugin", "install"] and state["pending"]:
 sys.exit(0)
 """
 
+# How a fake client answers its plugin list. Each call reads the behavior file in the test home (set_plugin_list_mode):
+# "list" prints the listing, "garbage" prints text that is not JSON, "wrong-shape" prints JSON of the wrong shape,
+# "reject" and "fail" exit 1, and any other mode hangs past the timeout the test sets. "flag" answers the form that
+# adds --disable remote_plugin, and "plain" answers the plain command.
+PLUGIN_LIST_ANSWER = '''
+import time
+
+PLUGIN_LIST_ARGS = (["plugin", "list", "--json"], ["plugin", "list", "--json", "--disable", "remote_plugin"])
+
+
+def answer_plugin_list(args, listing):
+    if args not in PLUGIN_LIST_ARGS:
+        print("error: unexpected arguments: " + " ".join(args), file=sys.stderr)
+        sys.exit(2)
+    behavior = json.loads(BEHAVIOR.read_text(encoding="utf-8")) if BEHAVIOR.exists() else {}
+    mode = behavior.get("flag" if "--disable" in args else "plain", "list")
+    if mode == "list":
+        print(listing)
+    elif mode == "garbage":
+        print("this is not JSON")
+    elif mode == "wrong-shape":
+        print(json.dumps({"unexpected": True}))
+    elif mode == "reject":
+        print("error: Unknown feature flag: remote_plugin", file=sys.stderr)
+        sys.exit(1)
+    elif mode == "fail":
+        print("error: plugin list failed", file=sys.stderr)
+        sys.exit(1)
+    else:
+        time.sleep(120)
+    sys.exit(0)
+'''
+
+
 CODEX_SHIM = """
 import json
 import sys
 from pathlib import Path
 
 LISTING = Path(__LISTING__)
+BEHAVIOR = Path(__BEHAVIOR__)
 RELEASED = __RELEASED__
 REFRESH = __REFRESH__
+__PLUGIN_LIST_ANSWER__
 args = sys.argv[1:]
 if "--version" in sys.argv:
     print("codex-cli 0.177.4")
     sys.exit(0)
-if args == ["plugin", "list", "--json"]:
-    print(LISTING.read_text(encoding="utf-8"))
-    sys.exit(0)
+if args[:2] == ["plugin", "list"]:
+    answer_plugin_list(args, LISTING.read_text(encoding="utf-8"))
 if REFRESH and args[:2] == ["plugin", "add"] and len(args) == 3 and args[2] in RELEASED:
     payload = json.loads(LISTING.read_text(encoding="utf-8"))
     name, _, marketplace = args[2].partition("@")
@@ -336,6 +373,8 @@ def install_healthy_host_shims(
         bin_dir,
         "agy",
         AGY_SHIM.replace("__STATE__", repr(str(agy_state)))
+        .replace("__BEHAVIOR__", repr(str(plugin_list_behavior_path(home, "agy"))))
+        .replace("__PLUGIN_LIST_ANSWER__", PLUGIN_LIST_ANSWER)
         .replace("__RELEASED__", json.dumps({"agrein": AGREIN_RELEASED}))
         .replace("__REFRESH__", repr(refresh_applies)),
         log_path=log_path,
@@ -370,6 +409,8 @@ def install_healthy_host_shims(
         bin_dir,
         "claude",
         CLAUDE_SHIM.replace("__STATE__", repr(str(claude_state)))
+        .replace("__BEHAVIOR__", repr(str(plugin_list_behavior_path(home, "claude"))))
+        .replace("__PLUGIN_LIST_ANSWER__", PLUGIN_LIST_ANSWER)
         .replace("__RELEASED__", json.dumps({"agrein@agrein": AGREIN_RELEASED}))
         .replace("__REFRESH__", repr(refresh_applies)),
         log_path=log_path,
@@ -404,10 +445,83 @@ def install_healthy_host_shims(
         bin_dir,
         "codex",
         CODEX_SHIM.replace("__LISTING__", repr(str(listing)))
+        .replace("__BEHAVIOR__", repr(str(plugin_list_behavior_path(home, "codex"))))
+        .replace("__PLUGIN_LIST_ANSWER__", PLUGIN_LIST_ANSWER)
         .replace("__RELEASED__", json.dumps({"agrein@agrein": AGREIN_RELEASED}))
         .replace("__REFRESH__", repr(refresh_applies)),
         log_path=log_path,
     )
+
+
+def plugin_list_behavior_path(home: Path, client: str) -> Path:
+    """The file, in the test home, that says how the fake client named client answers its plugin list."""
+
+    return home / f"fake-{client}-plugin-list-behavior.json"
+
+
+def set_plugin_list_mode(home: Path, client: str, *, plain: str = "list", flag: str = "list") -> None:
+    """Make the fake client answer its plugin list in these modes (see PLUGIN_LIST_ANSWER), on every later call.
+
+    ``flag`` applies to the form that adds --disable remote_plugin, and ``plain`` to the plain command.
+    """
+
+    plugin_list_behavior_path(home, client).write_text(json.dumps({"flag": flag, "plain": plain}), encoding="utf-8")
+
+
+def logged_calls(log_path: Path, client: str) -> list[list[str]]:
+    """The arguments of each call that the fake CLI named client received, in order, from the shims' call log."""
+
+    if not log_path.exists():
+        return []
+    calls: list[list[str]] = []
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        argv = json.loads(line)["argv"]
+        if Path(argv[0]).name == client:
+            calls.append(argv[1:])
+    return calls
+
+
+def plugin_list_calls(log_path: Path, client: str) -> list[list[str]]:
+    """The plugin list calls that the fake CLI named client received, in order."""
+
+    return [args for args in logged_calls(log_path, client) if args[:2] == ["plugin", "list"]]
+
+
+CODEX_FLAG_ARGS = ["plugin", "list", "--json", "--disable", "remote_plugin"]
+CODEX_PLAIN_ARGS = ["plugin", "list", "--json"]
+CODEX_FLAG_LIST_COMMAND = "codex plugin list --json --disable remote_plugin"
+CODEX_PLAIN_LIST_COMMAND = "codex plugin list --json"
+UNREADABLE_PLUGIN_LISTS = ("timeout", "garbage", "wrong-shape", "nonzero")
+
+
+def unreadable_plugin_list_command(client: str, mode: str) -> str:
+    """The plugin list command that gardenia runs, and reports, when client's list is unreadable in mode."""
+
+    if client == "codex":
+        return CODEX_PLAIN_LIST_COMMAND if mode == "nonzero" else CODEX_FLAG_LIST_COMMAND
+    return f"{client} plugin list --json"
+
+
+def break_plugin_list(home: Path, client: str, mode: str) -> None:
+    """Make client's plugin list unreadable in mode: a hang past the timeout, output that is not JSON, JSON of the
+    wrong shape, or a non-zero exit. Codex rejects the --disable flag, and its plain list then fails."""
+
+    if mode == "nonzero":
+        set_plugin_list_mode(home, client, flag="reject", plain="fail")
+        return
+    answer = {"timeout": "hang", "garbage": "garbage", "wrong-shape": "wrong-shape"}[mode]
+    set_plugin_list_mode(home, client, flag=answer, plain=answer)
+
+
+def empty_plugin_list(home: Path, client: str) -> None:
+    """Make client's plugin list readable, with no plugins installed."""
+
+    if client == "codex":
+        codex_listing_path(home).write_text(json.dumps({"installed": [], "available": []}), encoding="utf-8")
+    elif client == "claude":
+        (home / "fake-claude-plugin-list.json").write_text(json.dumps({"plugins": []}), encoding="utf-8")
+    else:
+        (home / "fake-agy-plugin-list.json").write_text(json.dumps({"plugins": [], "pending": []}), encoding="utf-8")
 
 
 def codex_listing_path(home: Path) -> Path:
