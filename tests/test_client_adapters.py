@@ -11,7 +11,14 @@ from typing import Any
 import pytest
 
 import gardenia
-from conftest import codex_plugin_entry, make_isolated_env, make_python_shim
+from conftest import (
+    IDENTIFIER_KEYS,
+    IDENTIFIER_PARAMS,
+    codex_plugin_entry,
+    identifier_entry,
+    make_isolated_env,
+    make_python_shim,
+)
 from gardenia.clients import ADAPTERS
 from gardenia.models import BUILTIN_PLUGINS, SUPPORTED_CLIENTS, Finding, PluginSpec
 
@@ -364,87 +371,82 @@ def test_codex_available_entry_that_is_not_an_object_makes_the_listing_unreadabl
     assert [finding.message for finding in findings] == [message]
 
 
-_UNREADABLE_ENTRIES = [
-    pytest.param(
-        "codex",
-        {"marketplaceName": "agrein", "name": "agrein", "version": "0.8.0", "installed": True, "enabled": True},
-        "installed entry 2 has no non-empty 'pluginId' string",
-        id="codex-missing-key",
-    ),
-    pytest.param(
-        "codex",
-        {"pluginId": "", "marketplaceName": "agrein", "version": "0.8.0", "installed": True, "enabled": True},
-        "installed entry 2 has no non-empty 'pluginId' string",
-        id="codex-empty-key",
-    ),
-    pytest.param(
-        "codex",
-        {"pluginId": ["agrein@agrein"], "version": "0.8.0", "installed": True, "enabled": True},
-        "installed entry 2 has no non-empty 'pluginId' string",
-        id="codex-non-string-key",
-    ),
-    pytest.param("codex", "agrein@agrein", "installed entry 2 is not an object", id="codex-not-an-object"),
-    pytest.param(
-        "claude",
-        {"scope": "user", "version": "0.8.0", "enabled": True},
-        "installed entry 2 has no non-empty 'id' string",
-        id="claude-missing-key",
-    ),
-    pytest.param(
-        "claude",
-        {"id": "", "scope": "user", "version": "0.8.0", "enabled": True},
-        "installed entry 2 has no non-empty 'id' string",
-        id="claude-empty-key",
-    ),
-    pytest.param(
-        "claude",
-        {"id": 7, "scope": "user", "version": "0.8.0", "enabled": True},
-        "installed entry 2 has no non-empty 'id' string",
-        id="claude-non-string-key",
-    ),
-    pytest.param("claude", "agrein@agrein", "installed entry 2 is not an object", id="claude-not-an-object"),
-    pytest.param(
-        "agy",
-        {"version": "0.8.0", "enabled": True},
-        "installed entry 2 has no non-empty 'name' string",
-        id="agy-missing-key",
-    ),
-    pytest.param(
-        "agy",
-        {"name": "  ", "version": "0.8.0", "enabled": True},
-        "installed entry 2 has no non-empty 'name' string",
-        id="agy-empty-key",
-    ),
-    pytest.param(
-        "agy",
-        {"name": None, "version": "0.8.0", "enabled": True},
-        "installed entry 2 has no non-empty 'name' string",
-        id="agy-non-string-key",
-    ),
-    pytest.param("agy", ["agrein"], "installed entry 2 is not an object", id="agy-not-an-object"),
-]
+_SHAPE_TEXT = {
+    "codex": "name@marketplace with no whitespace",
+    "claude": "name@marketplace with no whitespace",
+    "agy": "a name with no whitespace or @",
+}
 
 
-@pytest.mark.parametrize(("client", "bad_entry", "problem"), _UNREADABLE_ENTRIES)
-def test_an_installed_entry_that_cannot_name_its_plugin_makes_the_whole_listing_unreadable(
-    tmp_path: Path, client: str, bad_entry: Any, problem: str
+@pytest.mark.parametrize(("client", "case", "value", "readable"), IDENTIFIER_PARAMS)
+def test_an_installed_identifier_is_read_only_when_it_has_the_documented_shape(
+    tmp_path: Path, client: str, case: str, value: Any, readable: bool
 ) -> None:
-    # The readable copy is not enough: the entry that cannot name its plugin could be a copy too, so the listing is
-    # unreadable, its state and copies are unknown, and the error names the client and its list command.
-    path, env, home = _listing_cli(tmp_path, client, json.dumps(_listing(client, [_GOOD_ENTRY[client], bad_entry])))
+    # The stack's own entry is listed first, so the verdict rests on the second entry alone.
+    listing = _listing(client, [_GOOD_ENTRY[client], identifier_entry(client, value)])
+    path, env, home = _listing_cli(tmp_path, client, json.dumps(listing))
     findings: list[Finding] = []
 
     plugins, error = ADAPTERS[client].inspect_plugins(
         path, env=env, home=home, findings=findings, specs=[_builtin("agrein")]
     )
-    copies, copies_error = ADAPTERS[client].copies_of(path, env=env, home=home, spec=_builtin("agrein"))
 
+    if readable:
+        assert (error, findings) == (None, [])
+        assert plugins["agrein"]["installed"] is True
+        return
+    problem = (
+        "installed entry 2 is not an object"
+        if case == "not-an-object"
+        else f"installed entry 2 has no usable '{IDENTIFIER_KEYS[client]}' (expected {_SHAPE_TEXT[client]})"
+    )
     message = f"Could not read {ADAPTERS[client].label} plugins via '{client} plugin list --json': {problem}."
     assert (plugins, error) == ({}, message)
-    assert (copies, copies_error) == ([], message)
-    assert [(f.severity, f.component, f.message, f.remediation) for f in findings] == [
-        ("error", client, message, f"{client} plugin list --json")
-    ]
+    assert [finding.message for finding in findings] == [message]
+
+
+@pytest.mark.parametrize("client", ["codex", "claude", "agy"])
+def test_a_case_variant_of_the_plugin_name_is_a_copy_that_no_refresh_replaces(tmp_path: Path, client: str) -> None:
+    # The removal guard counts the copy, so the CLI stays. The stack's state and its refresh still match exactly.
+    variant = "Agrein" if client == "agy" else "Agrein@agrein"
+    path, env, home = _listing_cli(tmp_path, client, json.dumps(_listing(client, [identifier_entry(client, variant)])))
+
+    copies, error = ADAPTERS[client].copies_of(path, env=env, home=home, spec=_builtin("agrein"))
+    plugins, _ = ADAPTERS[client].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
+
+    assert error is None
+    assert [copy["id"] for copy in copies] == [variant]
+    assert plugins["agrein"]["installed"] is False
+    assert ADAPTERS[client].refreshes(copies[0], "agrein") is False
+
+
+def test_claude_reports_the_copy_it_found_under_that_copy_id(tmp_path: Path) -> None:
+    listing = [{"id": "agrein@other", "scope": "user", "version": "0.9.0", "enabled": True}]
+    path, env, home = _listing_cli(tmp_path, "claude", json.dumps(listing))
+
+    plugins, error = ADAPTERS["claude"].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
+    actions, _ = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), plugins["agrein"], needs_refresh=False)
+
+    assert error is None
+    assert plugins["agrein"]["id"] == "agrein@other"
+    assert [action.description for action in actions] == ["Claude Code plugin 'agrein@other' (0.9.0) is up to date."]
+
+
+def test_codex_cache_under_a_relative_codex_home_is_reported_as_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex resolves a relative CODEX_HOME against the directory it runs in, so gardenia does the same.
+    monkeypatch.chdir(tmp_path)
+    path, env, home = _codex(tmp_path, _codex_agrein_listing())
+    env["CODEX_HOME"] = "custom-codex"
+    _codex_cache_dir(tmp_path / "custom-codex").mkdir(parents=True)
+
+    plugins, error = ADAPTERS["codex"].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
+
+    assert error is None
+    install_path = plugins["agrein"]["install_path"]
+    assert Path(install_path).is_absolute()
+    assert Path(install_path).resolve() == _codex_cache_dir(tmp_path / "custom-codex").resolve()
 
 
 

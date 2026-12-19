@@ -461,13 +461,32 @@ def _normalized_package(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _pipx_venv_is_package(name: str, entry: Any, wanted: str) -> bool:
+    """Whether a pipx environment holds the package: its name and its recorded main package both normalize to it.
+
+    Metadata that is missing or malformed does not count, so nothing is uninstalled on its strength.
+    """
+
+    metadata = entry.get("metadata") if isinstance(entry, dict) else None
+    main_package = metadata.get("main_package") if isinstance(metadata, dict) else None
+    recorded = main_package.get("package") if isinstance(main_package, dict) else None
+    return _normalized_package(name) == wanted and isinstance(recorded, str) and _normalized_package(recorded) == wanted
+
+
 def _installer_lists(installer: str, package: str, env: Mapping[str, str]) -> bool:
-    """Return whether ``uv`` or ``pipx`` reports ``package`` among its installed tools (read-only)."""
+    """Return whether uv or pipx reports package among its installed tools (read-only).
+
+    Output that is not UTF-8 cannot name the package, so it is read as a failed list, the same as a non-zero exit.
+    """
 
     wanted = _normalized_package(package)
     if installer == "pipx":
-        # ``pipx list --json`` is the documented snapshot: its ``venvs`` map is keyed by environment name, the tool name.
-        result = run_cmd(["pipx", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        # pipx list --json is the documented snapshot: its venvs map is keyed by environment name, and each
+        # environment metadata records the main package it was installed for.
+        try:
+            result = run_cmd(["pipx", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        except UnicodeDecodeError:
+            return False
         if not result.ok:
             return False
         try:
@@ -475,11 +494,16 @@ def _installer_lists(installer: str, package: str, env: Mapping[str, str]) -> bo
         except ValueError:
             return False
         venvs = snapshot.get("venvs") if isinstance(snapshot, dict) else None
-        return isinstance(venvs, dict) and any(_normalized_package(name) == wanted for name in venvs)
-    result = run_cmd(["uv", "tool", "list"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        return isinstance(venvs, dict) and any(
+            _pipx_venv_is_package(name, entry, wanted) for name, entry in venvs.items()
+        )
+    try:
+        result = run_cmd(["uv", "tool", "list"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+    except UnicodeDecodeError:
+        return False
     if not result.ok:
         return False
-    # uv prints ``<name> v<version>`` per tool and ``- <executable>`` lines under it, which are skipped.
+    # uv prints a name and version per tool, then "- <executable>" lines under it, which are skipped.
     return any(
         _normalized_package(parts[0]) == wanted
         for parts in (line.split() for line in result.stdout.splitlines())

@@ -37,6 +37,19 @@ def optional_text(value: Any) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+# A plugin identifier is name@marketplace (Codex pluginId, Claude Code id), with no whitespace. Each part is one or more
+# characters other than whitespace and @, so an empty part and a second @ do not fit.
+NAME_AT_MARKETPLACE = re.compile(r"[^\s@]+@[^\s@]+")
+# A bare plugin name (Antigravity name) has no whitespace and no @.
+BARE_NAME = re.compile(r"[^\s@]+")
+
+
+def _name_part(identifier: str) -> str:
+    """Return the plugin name of an identifier: the part before the @, or the whole identifier when there is none."""
+
+    return identifier.partition("@")[0]
+
+
 def plugin_copy(
     identifier: str, scope: str | None, version: Any, enabled: Any, project_path: str | None
 ) -> dict[str, Any]:
@@ -88,10 +101,13 @@ def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool) -> str:
 
 
 def _codex_home(env: Mapping[str, str], home: Path) -> Path:
-    """Return Codex's state root: CODEX_HOME when it is set and non-empty, else ~/.codex."""
+    """Return Codex's state root: CODEX_HOME when it is set and non-empty, else ~/.codex.
+
+    A relative CODEX_HOME is resolved against the current directory, as Codex resolves it, so the root is absolute.
+    """
 
     value = env.get("CODEX_HOME", "")
-    return Path(value) if value else home / ".codex"
+    return Path.cwd() / value if value else home / ".codex"
 
 
 def _single_name(value: Any) -> str | None:
@@ -126,8 +142,11 @@ class ClientAdapter:
     name = ""
     label = ""
     expected_shape = "list"
-    # The key that names the plugin of each installed entry. Every installed entry must carry a non-empty string there.
+    # The key that names the plugin of each installed entry, the form that value must take, and how a finding describes
+    # that form. Every installed entry must carry a value of that form under entry_key.
     entry_key = ""
+    entry_shape: re.Pattern[str] = BARE_NAME
+    entry_expected = "a name with no whitespace or @"
     # Whether the plugin state needs the client's binary on PATH.
     needs_binary = True
 
@@ -263,16 +282,17 @@ class ClientAdapter:
     def _unreadable_entry(self, entries: Any) -> str | None:
         """Return why an installed entry cannot name its plugin, or None when every installed entry can.
 
-        An installed entry that is not an object, or that has no non-empty string under entry_key, could be a copy of
-        a plugin that is still installed. Leaving it out would read as no copy, so the whole listing is unreadable.
+        An installed entry that is not an object, or whose entry_key does not hold a value of the documented shape,
+        could be a copy of a plugin that is still installed. Leaving it out would read as no copy, so the whole listing
+        is unreadable.
         """
 
         for number, item in enumerate(self._installed_of(entries), start=1):
             if not isinstance(item, dict):
                 return f"installed entry {number} is not an object"
             value = item.get(self.entry_key)
-            if not isinstance(value, str) or not value.strip():
-                return f"installed entry {number} has no non-empty '{self.entry_key}' string"
+            if not isinstance(value, str) or self.entry_shape.fullmatch(value) is None:
+                return f"installed entry {number} has no usable '{self.entry_key}' (expected {self.entry_expected})"
         return None
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
@@ -313,9 +333,11 @@ class ClaudeAdapter(ClientAdapter):
     name = "claude"
     label = "Claude Code"
     entry_key = "id"
+    entry_shape = NAME_AT_MARKETPLACE
+    entry_expected = "name@marketplace with no whitespace"
 
     def _candidates(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
-        # pkg@pkg, and any other copy of the plugin from a marketplace: pkg@<marketplace>.
+        # pkg@pkg, and any other copy of the plugin from a marketplace: pkg@<marketplace>. The name part is exact.
         return [item for item in entries if item["id"].startswith(f"{pkg}@")]
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
@@ -328,7 +350,9 @@ class ClaudeAdapter(ClientAdapter):
                 item.get("enabled", True),
                 optional_path(item.get("projectPath")),
             )
-            for item in self._candidates(entries, pkg)
+            for item in entries
+            # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
+            if _name_part(item["id"]).casefold() == pkg.casefold()
         ]
 
     def plugin_state(self, entries: list[Any], pkg: str) -> dict[str, Any]:
@@ -349,6 +373,7 @@ class ClaudeAdapter(ClientAdapter):
         raw_scope = entry.get("scope")
         return {
             "installed": True,
+            "id": entry["id"],
             "enabled": bool(entry.get("enabled", True)),
             "version": optional_text(entry.get("version")),
             "scope": str(raw_scope) if raw_scope is not None else None,
@@ -400,6 +425,8 @@ class ClaudeAdapter(ClientAdapter):
         source = marketplace_source(plugin)
         installed = bool(pinfo.get("installed"))
         enabled = bool(pinfo.get("enabled"))
+        # The installed copy may be another marketplace's copy, so the notes and the enable step name the copy itself.
+        copy_id = str(pinfo.get("id") or plugin_id)
         user_scoped = pinfo.get("scope") == "user"
         plugin_ver = pinfo.get("version")
         actions: list[PlannedAction] = []
@@ -440,15 +467,15 @@ class ClaudeAdapter(ClientAdapter):
             actions.append(
                 _command(
                     component,
-                    f"Enable Claude Code plugin '{plugin_id}'.",
-                    ["claude", "plugin", "enable", plugin_id, "--scope", "user"],
+                    f"Enable Claude Code plugin '{copy_id}'.",
+                    ["claude", "plugin", "enable", copy_id, "--scope", "user"],
                 )
             )
         elif installed and not enabled:
             actions.append(
                 _skip(
                     component,
-                    f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is disabled in "
+                    f"Claude Code plugin '{copy_id}' ({plugin_ver or 'installed'}) is disabled in "
                     f"{_claude_scope_phrase(pinfo)}; setup touches only the user scope, so it stays disabled.",
                 )
             )
@@ -456,7 +483,7 @@ class ClaudeAdapter(ClientAdapter):
             # Setup leaves a copy outside the user scope as it is, so the note says which scope the copy is in.
             where = "" if user_scoped else f" in {_claude_scope_phrase(pinfo)}"
             actions.append(
-                _skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}){where} is up to date.")
+                _skip(component, f"Claude Code plugin '{copy_id}' ({plugin_ver or 'installed'}){where} is up to date.")
             )
         return actions, []
 
@@ -467,12 +494,15 @@ class AgyAdapter(ClientAdapter):
     name = "agy"
     label = "Antigravity"
     entry_key = "name"
+    entry_shape = BARE_NAME
+    entry_expected = "a name with no whitespace or @"
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
+        # Antigravity keeps one copy of each plugin. Its name is compared without regard to case, for the removal guard.
         return [
-            plugin_copy(pkg, "user", item.get("version"), item.get("enabled", True), None)
+            plugin_copy(item["name"], "user", item.get("version"), item.get("enabled", True), None)
             for item in entries
-            if item["name"] == pkg
+            if item["name"].casefold() == pkg.casefold()
         ]
 
     def plugin_state(self, entries: list[Any], pkg: str) -> dict[str, Any]:
@@ -490,8 +520,8 @@ class AgyAdapter(ClientAdapter):
         }
 
     def refreshes(self, copy: Mapping[str, Any], pkg: str) -> bool:
-        # Antigravity keeps one copy of each plugin, and setup reinstalls it.
-        return True
+        # Setup reinstalls the one copy whose name is the plugin's name exactly. A copy that differs only in case stays.
+        return copy["id"] == pkg
 
     def install_remediation(self, plugin: PluginSpec) -> str:
         if agy_needs_git_staging(plugin.source):
@@ -566,6 +596,8 @@ class CodexAdapter(ClientAdapter):
     name = "codex"
     label = "Codex"
     entry_key = "pluginId"
+    entry_shape = NAME_AT_MARKETPLACE
+    entry_expected = "name@marketplace with no whitespace"
     expected_shape = "installed and available lists of objects"
 
     def _entries_of(self, payload: Any) -> Any | None:
@@ -614,11 +646,12 @@ class CodexAdapter(ClientAdapter):
 
     def copies(self, entries: Any, pkg: str) -> list[dict[str, Any]]:
         # Codex reports no scope, so every copy is user-scoped, as its plugins table always was. A copy is matched by
-        # its plugin id, pkg@pkg or pkg@<marketplace>, because Codex's entry need not carry a name.
+        # its plugin id, because Codex's entry need not carry a name. The name part is compared without regard to case,
+        # so Agrein@agrein is a copy for the removal guard; refresh and state stay exact.
         return [
             plugin_copy(item["pluginId"], "user", item.get("version"), item.get("enabled", True), None)
             for item in entries["installed"]
-            if item["pluginId"].startswith(f"{pkg}@")
+            if _name_part(item["pluginId"]).casefold() == pkg.casefold()
         ]
 
     def plugin_state(self, entries: Any, pkg: str) -> dict[str, Any]:

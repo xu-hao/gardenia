@@ -466,8 +466,10 @@ def install_installer_shim(
 
     assert name in ("uv", "pipx")
     listed = dict(tools or {})
-    # pipx: only the environment names are read, from the documented ``pipx list --json`` snapshot.
-    snapshot = json.dumps({"pipx_spec_version": "0.1", "venvs": {tool: {"metadata": {}} for tool in listed}})
+    # pipx: each environment name and its recorded main package are read, from the documented ``pipx list --json`` snapshot.
+    snapshot = json.dumps(
+        {"pipx_spec_version": "0.1", "venvs": {tool: {"metadata": {"main_package": {"package": tool}}} for tool in listed}}
+    )
     return make_python_shim(
         bin_dir,
         name,
@@ -630,3 +632,56 @@ def run_cli(
         text=True,
         check=False,
     )
+
+
+# A value of MISSING leaves the identifier key out of an entry. NOT_AN_OBJECT makes the whole installed entry a bare string.
+MISSING = object()
+NOT_AN_OBJECT = object()
+
+# One row per identifier case, shared by the adapter and host tests. Each row gives the value under Codex's pluginId and
+# Claude Code's id (name@marketplace), the value under Antigravity's name (a bare name), and whether each client reads it.
+IDENTIFIER_CASES: list[tuple[Any, ...]] = [
+    ("valid", "agrein@agrein", "agrein", True, True),
+    ("missing", MISSING, MISSING, False, False),
+    ("empty", "", "", False, False),
+    ("blank", "  ", "  ", False, False),
+    ("non-string", 7, 7, False, False),
+    ("not-an-object", NOT_AN_OBJECT, NOT_AN_OBJECT, False, False),
+    ("no-at", "agrein", "agrein", False, True),
+    ("extra-at", "agrein@agrein@agrein", "agrein@agrein", False, False),
+    ("empty-name", "@agrein", "@agrein", False, False),
+    ("empty-marketplace", "agrein@", "agrein@", False, False),
+    ("leading-space", " agrein@agrein", " agrein", False, False),
+    ("trailing-space", "agrein@agrein ", "agrein ", False, False),
+    ("inner-space", "agr ein@agrein", "agr ein", False, False),
+    ("different-case", "Agrein@agrein", "Agrein", True, True),
+]
+IDENTIFIER_KEYS = {"codex": "pluginId", "claude": "id", "agy": "name"}
+IDENTIFIER_ROWS: list[tuple[str, str, Any, bool]] = [
+    (client, case, value, readable)
+    for case, codex_value, agy_value, codex_readable, agy_readable in IDENTIFIER_CASES
+    for client, value, readable in (
+        ("codex", codex_value, codex_readable),
+        ("claude", codex_value, codex_readable),
+        ("agy", agy_value, agy_readable),
+    )
+]
+IDENTIFIER_PARAMS = [
+    pytest.param(client, case, value, readable, id=f"{client}-{case}")
+    for client, case, value, readable in IDENTIFIER_ROWS
+]
+
+
+def identifier_entry(client: str, value: Any) -> Any:
+    """One installed entry of the client, carrying value under its identifier key, with no key, or as a bare string."""
+
+    if value is NOT_AN_OBJECT:
+        return "agrein" if client == "agy" else "agrein@agrein"
+    fields = {
+        "codex": {"marketplaceName": "agrein", "version": "0.8.0", "installed": True, "enabled": True},
+        "claude": {"scope": "user", "version": "0.8.0", "enabled": True},
+        "agy": {"version": "0.8.0", "enabled": True},
+    }[client]
+    if value is MISSING:
+        return dict(fields)
+    return {IDENTIFIER_KEYS[client]: value, **fields}

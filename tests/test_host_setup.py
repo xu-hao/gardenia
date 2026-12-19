@@ -11,6 +11,8 @@ from typing import Any
 from conftest import (
     add_codex_plugin,
     codex_listing_path,
+    identifier_entry,
+    IDENTIFIER_ROWS,
     install_agcoord_pair,
     install_healthy_host_shims,
     install_installer_shim,
@@ -1797,8 +1799,8 @@ def test_host_setup_returns_skewed_agc_client_using_broker_version_from_client_r
 
 
 
-# A fake codex whose refresh exits 0 and leaves a plugin list with an installed entry that names no plugin.
-CODEX_BAD_AFTER_ADD = """
+# A fake codex whose refresh exits 0 and leaves the plugin list that __AFTER_ADD__ holds (a JSON text).
+CODEX_LISTING_AFTER_ADD = """
 import json
 import sys
 from pathlib import Path
@@ -1812,7 +1814,7 @@ if args == ["plugin", "list", "--json"]:
     print(LISTING.read_text(encoding="utf-8"))
     sys.exit(0)
 if args[:2] == ["plugin", "add"]:
-    LISTING.write_text(json.dumps({"installed": [{"version": "0.9.0", "enabled": True}], "available": []}), encoding="utf-8")
+    LISTING.write_text(__AFTER_ADD__, encoding="utf-8")
 sys.exit(0)
 """
 
@@ -1874,7 +1876,14 @@ def test_host_setup_keeps_leftover_agrein_cli_when_codex_lists_a_malformed_entry
         agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
     )
     listing = codex_listing_path(tmp_path / "home")
-    make_python_shim(bin_dir, "codex", CODEX_BAD_AFTER_ADD.replace("__LISTING__", repr(str(listing))), log_path=log_path)
+    make_python_shim(
+        bin_dir,
+        "codex",
+        CODEX_LISTING_AFTER_ADD.replace("__LISTING__", repr(str(listing))).replace(
+            "__AFTER_ADD__", repr(json.dumps({"installed": [{"version": "0.9.0", "enabled": True}], "available": []}))
+        ),
+        log_path=log_path,
+    )
 
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
 
@@ -1886,3 +1895,154 @@ def test_host_setup_keeps_leftover_agrein_cli_when_codex_lists_a_malformed_entry
     assert "the agrein plugin on codex could not be read, so it may still run it" in keep["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
     assert (bin_dir / "agrein").exists()
+
+
+def _append_listed_entry(home: Path, client: str, entry: Any) -> None:
+    """Add one installed entry to the fake client's plugin list, after the healthy shims have written it."""
+
+    if client == "codex":
+        path, key = codex_listing_path(home), "installed"
+    else:
+        path = home / ("fake-claude-plugin-list.json" if client == "claude" else "fake-agy-plugin-list.json")
+        key = "plugins"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload[key].append(entry)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("client", "case", "value"),
+    [
+        pytest.param(client, case, value, id=f"{client}-{case}")
+        for client, case, value, readable in IDENTIFIER_ROWS
+        if not readable
+    ],
+)
+def test_host_setup_keeps_the_leftover_cli_while_a_listed_identifier_is_unusable(
+    tmp_path: Path, client: str, case: str, value: Any
+) -> None:
+    env, _bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    _append_listed_entry(tmp_path / "home", client, identifier_entry(client, value))
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _UNINSTALL_AGREIN not in _planned_commands(planned.stdout)
+    keep = json.loads(planned.stdout)["actions"][-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert f"the agrein plugin on {client} could not be read, so it may still run it" in keep["description"]
+
+
+_CODEX_UNREADABLE_ROWS = [
+    pytest.param(case, value, id=case)
+    for client, case, value, readable in IDENTIFIER_ROWS
+    if client == "codex" and not readable
+]
+
+
+@pytest.mark.parametrize(("case", "value"), _CODEX_UNREADABLE_ROWS)
+def test_host_setup_keeps_the_leftover_cli_when_codex_relists_an_unusable_identifier_after_the_refresh(
+    tmp_path: Path, case: str, value: Any
+) -> None:
+    # Codex's list reads cleanly before the refresh, so setup refreshes the copy. The re-list after the refresh has an
+    # entry without a usable identifier, so the listing is unreadable and the CLI stays.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
+    )
+    listing = codex_listing_path(tmp_path / "home")
+    after_add = json.dumps({"installed": [identifier_entry("codex", value)], "available": []})
+    make_python_shim(
+        bin_dir,
+        "codex",
+        CODEX_LISTING_AFTER_ADD.replace("__LISTING__", repr(str(listing))).replace("__AFTER_ADD__", repr(after_add)),
+        log_path=log_path,
+    )
+
+    live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
+
+    assert live.returncode == 0, live.stdout + live.stderr
+    actions = json.loads(live.stdout)["actions"]
+    assert ["codex", "plugin", "add", "agrein@agrein"] in [a["command"] for a in actions if a["kind"] == "command"]
+    keep = actions[-1]
+    assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
+    assert "the agrein plugin on codex could not be read, so it may still run it" in keep["description"]
+    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()
+
+
+@pytest.mark.parametrize("client", ["codex", "claude", "agy"])
+def test_host_setup_keeps_the_cli_for_a_case_variant_copy_and_plans_no_refresh_for_it(tmp_path: Path, client: str) -> None:
+    # A copy whose name differs only in case still runs the CLI, so the CLI stays. Refresh matches the plugin name
+    # exactly, so setup plans nothing for that copy.
+    env, _bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
+    variant = "Agrein" if client == "agy" else "Agrein@agrein"
+    _append_listed_entry(tmp_path / "home", client, identifier_entry(client, variant))
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    commands = _planned_commands(planned.stdout)
+    assert _UNINSTALL_AGREIN not in commands
+    assert not any(variant in " ".join(command) for command in commands)
+    keep = json.loads(planned.stdout)["actions"][-1]
+    assert f"as {variant}) still runs it" in keep["description"]
+
+
+_UNINSTALL_PIPX = ["pipx", "uninstall", "agrein"]
+
+PIPX_VENV_CASES = [
+    pytest.param("agrein", {"main_package": {"package": "agrein"}}, True, id="venv-and-package-agrein"),
+    pytest.param("Agrein", {"main_package": {"package": "agrein"}}, True, id="names-agrein-in-another-case"),
+    pytest.param("agrein", {"main_package": {"package": "howhard"}}, False, id="metadata-names-another-package"),
+    pytest.param("agrein", {}, False, id="no-main-package"),
+    pytest.param("agrein", {"main_package": None}, False, id="main-package-not-an-object"),
+    pytest.param("agrein", {"main_package": {}}, False, id="package-missing"),
+    pytest.param("agrein", {"main_package": {"package": 7}}, False, id="package-not-a-string"),
+    pytest.param("agrein", "agrein", False, id="metadata-not-an-object"),
+    pytest.param("agrein-old", {"main_package": {"package": "agrein"}}, False, id="venv-named-otherwise"),
+]
+
+
+@pytest.mark.parametrize(("venv_name", "metadata", "counted"), PIPX_VENV_CASES)
+def test_pipx_counts_a_copy_only_when_its_venv_and_recorded_package_both_name_agrein(
+    tmp_path: Path, venv_name: str, metadata: Any, counted: bool
+) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={})
+    snapshot = {"pipx_spec_version": "0.1", "venvs": {venv_name: {"metadata": metadata}}}
+    make_python_shim(
+        bin_dir,
+        "pipx",
+        f"import sys\nif sys.argv[1:] == ['list', '--json']:\n    print({json.dumps(snapshot)!r})\nsys.exit(0)\n",
+        log_path=log_path,
+    )
+
+    planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert (_UNINSTALL_PIPX in _planned_commands(planned.stdout)) is counted
+
+
+def _write_list_shim(bin_dir: Path, installer: str, mode: str) -> None:
+    """Install a fake uv or pipx whose list prints bytes that are not UTF-8, or exits 1."""
+
+    argv = ["tool", "list"] if installer == "uv" else ["list", "--json"]
+    reply = "sys.stdout.buffer.write(b'agrein v0.8.0\\n\\xff\\n')" if mode == "undecodable" else "sys.exit(1)"
+    make_python_shim(bin_dir, installer, f"import sys\nif sys.argv[1:] == {argv!r}:\n    {reply}\nsys.exit(0)\n")
+
+
+@pytest.mark.parametrize("installer", ["uv", "pipx"])
+def test_a_list_whose_output_is_not_utf8_is_read_like_a_failed_list(tmp_path: Path, installer: str) -> None:
+    env, bin_dir, _log_path = _leftover_agrein_host(tmp_path, installers={})
+    _write_list_shim(bin_dir, installer, "undecodable")
+    undecodable = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+    _write_list_shim(bin_dir, installer, "failing")
+    failing = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
+
+    assert undecodable.returncode == failing.returncode == 0, undecodable.stdout + undecodable.stderr
+    assert "Traceback" not in undecodable.stderr
+    assert json.loads(undecodable.stdout)["actions"] == json.loads(failing.stdout)["actions"]
+    commands = _planned_commands(undecodable.stdout)
+    assert _UNINSTALL_AGREIN not in commands
+    assert _UNINSTALL_PIPX not in commands
