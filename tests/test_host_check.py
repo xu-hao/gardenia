@@ -774,15 +774,24 @@ def test_host_check_keeps_the_leftover_cli_when_the_only_codex_agrein_plugin_is_
 
 
 @pytest.mark.parametrize(
-    ("version", "label"),
+    ("version", "clause"),
     [
-        pytest.param("0.8.9", "0.8.9", id="older"),
-        pytest.param(None, "unknown version", id="no-version"),
-        pytest.param("0.9.0rc1", "0.9.0rc1", id="unparseable-version"),
+        pytest.param("0.8.9", "The installed agrein plugin on codex (user 0.8.9 as agrein@fork) still runs it.", id="older"),
+        pytest.param(
+            None,
+            "The installed agrein plugin on codex (user unknown version as agrein@fork) still runs it.",
+            id="no-version",
+        ),
+        pytest.param(
+            "0.9.0rc1",
+            "The installed agrein plugin on codex (user 0.9.0rc1 as agrein@fork) reports a version gardenia does not "
+            "recognize, so it may still run the CLI.",
+            id="unparseable-version",
+        ),
     ],
 )
 def test_host_check_counts_a_codex_agrein_plugin_from_another_marketplace_that_is_older_or_unreadable(
-    tmp_path: Path, version: str | None, label: str
+    tmp_path: Path, version: str | None, clause: str
 ) -> None:
     env, _bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
     # A disabled copy still counts: it can be enabled again.
@@ -791,7 +800,7 @@ def test_host_check_counts_a_codex_agrein_plugin_from_another_marketplace_that_i
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
     (finding,) = data["findings"]
-    assert f"The installed agrein plugin on codex (user {label} as agrein@fork) still runs it." in finding["message"]
+    assert clause in finding["message"]
     assert finding["remediation"].startswith(f"{_CODEX_FORK_STEP}; then run: gardenia host setup  # ")
 
 

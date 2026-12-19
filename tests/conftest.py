@@ -59,6 +59,90 @@ def make_python_shim(bin_dir: Path, name: str, body: str, *, log_path: Path | No
     return write_executable(bin_dir / name, script)
 
 
+# The fake claude, agy, and codex CLIs answer their plugin lists from state files in the test home. When REFRESH is
+# true, a successful refresh brings the agrein copy to RELEASED: claude plugin update, codex plugin add, and agy
+# uninstall followed by install. 0.9.0 is the first agrein release that no longer calls its CLI.
+AGREIN_RELEASED = "0.9.0"
+
+CLAUDE_SHIM = """
+import json
+import sys
+from pathlib import Path
+
+STATE = Path(__STATE__)
+RELEASED = __RELEASED__
+REFRESH = __REFRESH__
+args = sys.argv[1:]
+if "--version" in sys.argv:
+    print("2.1.353 (Claude Code)")
+    sys.exit(0)
+state = json.loads(STATE.read_text(encoding="utf-8"))
+if args == ["plugin", "list", "--json"]:
+    print(json.dumps(state["plugins"]))
+    sys.exit(0)
+if REFRESH and args[:2] == ["plugin", "update"] and "--scope" in args:
+    scope = args[args.index("--scope") + 1]
+    for item in state["plugins"]:
+        if item.get("id") == args[2] and item.get("scope") == scope and args[2] in RELEASED:
+            item["version"] = RELEASED[args[2]]
+    STATE.write_text(json.dumps(state), encoding="utf-8")
+sys.exit(0)
+"""
+
+AGY_SHIM = """
+import json
+import sys
+from pathlib import Path
+
+STATE = Path(__STATE__)
+RELEASED = __RELEASED__
+REFRESH = __REFRESH__
+args = sys.argv[1:]
+if "--version" in sys.argv:
+    print("1.6.1")
+    sys.exit(0)
+state = json.loads(STATE.read_text(encoding="utf-8"))
+if args == ["plugin", "list", "--json"]:
+    print(json.dumps(state["plugins"]))
+    sys.exit(0)
+if REFRESH and args[:2] == ["plugin", "uninstall"] and len(args) == 3:
+    state["plugins"] = [item for item in state["plugins"] if item.get("name") != args[2]]
+    state["pending"] = [args[2]]
+    STATE.write_text(json.dumps(state), encoding="utf-8")
+elif REFRESH and args[:2] == ["plugin", "install"] and state["pending"]:
+    name = state["pending"].pop()
+    state["plugins"].append({"name": name, "enabled": True, "version": RELEASED.get(name)})
+    STATE.write_text(json.dumps(state), encoding="utf-8")
+sys.exit(0)
+"""
+
+CODEX_SHIM = """
+import json
+import sys
+from pathlib import Path
+
+LISTING = Path(__LISTING__)
+RELEASED = __RELEASED__
+REFRESH = __REFRESH__
+args = sys.argv[1:]
+if "--version" in sys.argv:
+    print("codex-cli 0.177.4")
+    sys.exit(0)
+if args == ["plugin", "list", "--json"]:
+    print(LISTING.read_text(encoding="utf-8"))
+    sys.exit(0)
+if REFRESH and args[:2] == ["plugin", "add"] and len(args) == 3 and args[2] in RELEASED:
+    payload = json.loads(LISTING.read_text(encoding="utf-8"))
+    name, _, marketplace = args[2].partition("@")
+    others = [item for item in payload["installed"] if item["pluginId"] != args[2]]
+    entry = {"pluginId": args[2], "name": name, "marketplaceName": marketplace, "version": RELEASED[args[2]]}
+    payload["installed"] = [*others, {**entry, "installed": True, "enabled": True}]
+    LISTING.write_text(json.dumps(payload), encoding="utf-8")
+sys.exit(0)
+"""
+
+
+
 def install_healthy_host_shims(
     bin_dir: Path,
     home: Path,
@@ -78,6 +162,7 @@ def install_healthy_host_shims(
     codex_versions: dict[str, str] | None = None,
     codex_enabled: dict[str, bool] | None = None,
     log_path: Path | None = None,
+    refresh_applies: bool = True,
 ) -> None:
     """Populate fake host CLI shims and Codex config/cache inside tmp_path.
 
@@ -236,19 +321,14 @@ def install_healthy_host_shims(
         {"name": "agroute", "enabled": True, "version": agr_ver},
         {"name": "portula", "enabled": True, "version": portula_ver},
     ]
+    agy_state = home / "fake-agy-plugin-list.json"
+    agy_state.write_text(json.dumps({"plugins": default_agy, "pending": []}), encoding="utf-8")
     make_python_shim(
         bin_dir,
         "agy",
-        f"""
-        import sys
-        if "--version" in sys.argv:
-            print("1.6.1")
-            sys.exit(0)
-        if sys.argv[1:] == ["plugin", "list", "--json"]:
-            print({json.dumps(json.dumps(default_agy))})
-            sys.exit(0)
-        sys.exit(0)
-        """,
+        AGY_SHIM.replace("__STATE__", repr(str(agy_state)))
+        .replace("__RELEASED__", json.dumps({"agrein": AGREIN_RELEASED}))
+        .replace("__REFRESH__", repr(refresh_applies)),
         log_path=log_path,
     )
 
@@ -275,19 +355,14 @@ def install_healthy_host_shims(
         {"id": "agroute@agroute", "version": agr_ver, "scope": "user", "enabled": True},
         {"id": "portula@portula", "version": portula_ver, "scope": "user", "enabled": True},
     ]
+    claude_state = home / "fake-claude-plugin-list.json"
+    claude_state.write_text(json.dumps({"plugins": default_claude}), encoding="utf-8")
     make_python_shim(
         bin_dir,
         "claude",
-        f"""
-        import sys
-        if sys.argv[1:] == ["plugin", "list", "--json"]:
-            print({json.dumps(json.dumps(default_claude))})
-            sys.exit(0)
-        if "--version" in sys.argv:
-            print("2.1.353 (Claude Code)")
-            sys.exit(0)
-        sys.exit(0)
-        """,
+        CLAUDE_SHIM.replace("__STATE__", repr(str(claude_state)))
+        .replace("__RELEASED__", json.dumps({"agrein@agrein": AGREIN_RELEASED}))
+        .replace("__REFRESH__", repr(refresh_applies)),
         log_path=log_path,
     )
 
@@ -315,21 +390,13 @@ def install_healthy_host_shims(
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps({"name": pkg, "version": ver}), encoding="utf-8")
 
-    # The fake codex CLI answers plugin list --json from that file, and reports the version of Codex it mimics.
+    # The fake codex CLI answers plugin list --json from the listing file, as the codex it mimics does.
     make_python_shim(
         bin_dir,
         "codex",
-        """
-        import sys
-        from pathlib import Path
-        if sys.argv[1:] == ["plugin", "list", "--json"]:
-            print(Path(__LISTING__).read_text(encoding="utf-8"))
-            sys.exit(0)
-        if "--version" in sys.argv:
-            print("codex-cli 0.177.4")
-            sys.exit(0)
-        sys.exit(0)
-        """.replace("__LISTING__", repr(str(listing))),
+        CODEX_SHIM.replace("__LISTING__", repr(str(listing)))
+        .replace("__RELEASED__", json.dumps({"agrein@agrein": AGREIN_RELEASED}))
+        .replace("__REFRESH__", repr(refresh_applies)),
         log_path=log_path,
     )
 

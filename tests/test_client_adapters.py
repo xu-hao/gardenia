@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -182,3 +183,47 @@ def test_codex_copies_list_every_installed_copy_of_the_plugin(tmp_path: Path) ->
 def test_codex_reports_its_own_version_from_the_cli(tmp_path: Path) -> None:
     path, env, _ = _codex(tmp_path, json.dumps({"installed": [], "available": []}))
     assert ADAPTERS["codex"].version(path, env) == "0.177.4"
+
+
+def _claude_commands(pinfo: dict[str, Any], *, needs_refresh: bool) -> list[list[str]]:
+    actions, _ = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=needs_refresh)
+    return [action.command for action in actions if action.kind == "command"]
+
+
+def test_claude_fresh_install_registers_the_marketplace_and_installs_the_user_copy() -> None:
+    source = _builtin("agrein").source.removeprefix("git+")
+    assert _claude_commands({"installed": False}, needs_refresh=False) == [
+        ["claude", "plugin", "marketplace", "add", source],
+        ["claude", "plugin", "install", "agrein@agrein", "--scope", "user"],
+    ]
+
+
+def test_claude_refresh_updates_then_enables_the_user_copy() -> None:
+    pinfo = {"installed": True, "enabled": False, "scope": "user", "version": "0.8.0"}
+    assert _claude_commands(pinfo, needs_refresh=True) == [
+        ["claude", "plugin", "marketplace", "update", "agrein"],
+        ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
+    ]
+
+
+def test_claude_enable_names_the_user_scope() -> None:
+    pinfo = {"installed": True, "enabled": False, "scope": "user", "version": "0.9.0"}
+    assert _claude_commands(pinfo, needs_refresh=False) == [
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"]
+    ]
+    assert ADAPTERS["claude"].enable_remediation("agrein") == "claude plugin enable agrein@agrein --scope user"
+
+
+@pytest.mark.parametrize("scope", ["project", "local", "managed", None])
+def test_claude_upgrade_leaves_a_copy_outside_the_user_scope_alone(scope: str | None) -> None:
+    pinfo = {"installed": True, "enabled": True, "scope": scope, "version": "0.8.0"}
+    actions, _ = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=True)
+    assert [action.kind for action in actions] == ["skip"]
+    assert "setup updates only the user scope" in actions[0].description
+
+
+@pytest.mark.parametrize("scope", ["project", "local"])
+def test_claude_leaves_a_disabled_copy_outside_the_user_scope_disabled(scope: str) -> None:
+    pinfo = {"installed": True, "enabled": False, "scope": scope, "version": "0.9.0"}
+    assert _claude_commands(pinfo, needs_refresh=False) == []

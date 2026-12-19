@@ -255,6 +255,11 @@ class ClientAdapter:
         raise NotImplementedError
 
 
+def _claude_scope_phrase(pinfo: Mapping[str, Any]) -> str:
+    scope = pinfo.get("scope")
+    return f"{scope} scope" if scope else "a scope that Claude Code does not report"
+
+
 class ClaudeAdapter(ClientAdapter):
     """Claude Code: plugins in user, project, local, or managed scope, read from claude plugin list --json."""
 
@@ -319,7 +324,7 @@ class ClaudeAdapter(ClientAdapter):
         return f"claude plugin marketplace update {pkg} && claude plugin update {pkg}@{pkg} --scope user"
 
     def enable_remediation(self, pkg: str) -> str:
-        return f"claude plugin enable {pkg}@{pkg}"
+        return f"claude plugin enable {pkg}@{pkg} --scope user"
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
         scope, identifier = copy["scope"], copy["id"]
@@ -351,6 +356,7 @@ class ClaudeAdapter(ClientAdapter):
         source = marketplace_source(plugin)
         installed = bool(pinfo.get("installed"))
         enabled = bool(pinfo.get("enabled"))
+        user_scoped = pinfo.get("scope") == "user"
         plugin_ver = pinfo.get("version")
         actions: list[PlannedAction] = []
         if not installed:
@@ -364,7 +370,7 @@ class ClaudeAdapter(ClientAdapter):
                     ["claude", "plugin", "install", plugin_id, "--scope", "user"],
                 )
             )
-        elif needs_refresh:
+        elif needs_refresh and user_scoped:
             actions.append(
                 _command(component, f"Refresh Claude Code marketplace '{pkg}'.", ["claude", "plugin", "marketplace", "update", pkg])
             )
@@ -375,19 +381,31 @@ class ClaudeAdapter(ClientAdapter):
                     ["claude", "plugin", "update", plugin_id, "--scope", "user"],
                 )
             )
-        # Updating a disabled plugin leaves it disabled, so enable it after any refresh. Setup touches only
-        # the user scope, so a copy that exists only in another scope, or in none that Claude Code reports,
-        # is left as it is.
-        if installed and not enabled and pinfo.get("scope") == "user":
-            actions.append(_command(component, f"Enable Claude Code plugin '{plugin_id}'.", ["claude", "plugin", "enable", plugin_id]))
-        elif installed and not enabled:
-            scope = pinfo.get("scope")
-            where = f"{scope} scope" if scope else "a scope that Claude Code does not report"
+        elif needs_refresh:
+            # Setup updates only the user scope, so a copy that lives in another scope is left as it is.
             actions.append(
                 _skip(
                     component,
-                    f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is disabled in {where}; "
-                    "setup touches only the user scope, so it stays disabled.",
+                    f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is in "
+                    f"{_claude_scope_phrase(pinfo)}; setup updates only the user scope, so it is left as it is.",
+                )
+            )
+        # Updating a disabled plugin leaves it disabled, so enable it after any refresh. Setup touches only the user
+        # scope, so a copy that exists only in another scope, or in none that Claude Code reports, stays as it is.
+        if installed and not enabled and user_scoped:
+            actions.append(
+                _command(
+                    component,
+                    f"Enable Claude Code plugin '{plugin_id}'.",
+                    ["claude", "plugin", "enable", plugin_id, "--scope", "user"],
+                )
+            )
+        elif installed and not enabled:
+            actions.append(
+                _skip(
+                    component,
+                    f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is disabled in "
+                    f"{_claude_scope_phrase(pinfo)}; setup touches only the user scope, so it stays disabled.",
                 )
             )
         elif installed and not needs_refresh:

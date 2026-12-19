@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -847,6 +848,12 @@ def _copy_status(retired: RetiredCliSpec, version: str | None) -> str:
     return "legacy"
 
 
+def _unrecognized_version(entry: Mapping[str, Any]) -> bool:
+    """Whether a copy reports a version gardenia cannot parse, which counts as legacy but is not known to run the CLI."""
+
+    return entry["version"] is not None and parse_version(entry["version"]) is None
+
+
 def _plugin_copies(
     client: str,
     path: str | None,
@@ -1019,19 +1026,31 @@ def leftover_plugin_labels(plugin: str, plugins: Mapping[str, Mapping[str, Any]]
 
 
 def _blocker_clause(plugin: str, blockers: Sequence[_Blocker]) -> str:
-    """Say which clients' installed copy of ``plugin`` still runs the retired CLI (lower case, no final period)."""
+    """Say which clients' installed copy of ``plugin`` may still run the retired CLI (lower case, no final period).
+
+    A copy whose version cannot be parsed is reported as unrecognized, because gardenia cannot tell what it runs.
+    """
 
     running: dict[str, list[Mapping[str, Any]]] = {}
+    unrecognized: dict[str, list[Mapping[str, Any]]] = {}
     unreadable = []
     for blocker in blockers:
         if blocker.entry is None:
             unreadable.append(blocker.client)
+        elif _unrecognized_version(blocker.entry):
+            unrecognized.setdefault(blocker.client, []).append(blocker.entry)
         else:
             running.setdefault(blocker.client, []).append(blocker.entry)
     clauses = []
     if running:
         copies = ", ".join(f"{client} ({_copies_label(plugin, entries)})" for client, entries in running.items())
         clauses.append(f"the installed {plugin} plugin on {copies} still runs it")
+    if unrecognized:
+        copies = ", ".join(f"{client} ({_copies_label(plugin, entries)})" for client, entries in unrecognized.items())
+        clauses.append(
+            f"the installed {plugin} plugin on {copies} reports a version gardenia does not recognize, "
+            "so it may still run the CLI"
+        )
     if unreadable:
         clauses.append(f"the {plugin} plugin on {', '.join(unreadable)} could not be read, so it may still run it")
     return "; ".join(clauses)
@@ -1166,6 +1185,32 @@ def _retired_cli_removal_actions(
         )
         for installer_name in leftover["installers"]
     ]
+
+
+def _recheck_retired_cli(
+    retired: RetiredCliSpec,
+    leftover: Mapping[str, Any],
+    *,
+    config: HostConfig,
+    env: Mapping[str, str],
+) -> str | None:
+    """Re-list the clients once this run's refreshes have run, and return why the CLI stays, or None if none still runs it.
+
+    A refresh can exit 0 and still leave a legacy copy listed, so the removal checks what the clients report now.
+    """
+
+    if not retired.plugin:
+        return None
+    plugins = _retired_plugin_clients(retired, config=config, home=_effective_home(env), env=env)
+    blockers = _retired_plugin_blockers(retired.plugin, plugins, target_clients=None)
+    if not blockers:
+        return None
+    label = f"{retired.name} CLI{_version_label(leftover['version'])}"
+    return (
+        f"Keeping {label} at {leftover['path']}: after this run's refreshes, "
+        f"{_blocker_clause(retired.plugin, blockers)}. Setup removes the CLI once no installed {retired.plugin} "
+        "plugin runs it."
+    )
 
 
 def _inspect_agroute_config(
@@ -1889,14 +1934,20 @@ def setup_host(
         )
 
     # 5. Remove retired CLIs last, once every installed plugin that called them has been refreshed or is plugin-only.
+    # Each removal is checked again just before it runs, after the refreshes above have run.
+    removal_recheck: dict[int, Any] = {}
     for retired in RETIRED_TOOLS:
         leftover = leftover_clis.get(retired.name)
         if leftover is not None:
-            actions.extend(
-                _retired_cli_removal_actions(
-                    retired, leftover, target_clients=target_clients, config_path=config.path
-                )
+            removals = _retired_cli_removal_actions(
+                retired, leftover, target_clients=target_clients, config_path=config.path
             )
+            for removal in removals:
+                if removal.kind == "command":
+                    removal_recheck[id(removal)] = partial(
+                        _recheck_retired_cli, retired, leftover, config=config, env=effective_env
+                    )
+            actions.extend(removals)
 
     # Execute unless --dry-run.
     ok = True
@@ -1916,6 +1967,11 @@ def setup_host(
                         install.command[-1] = stage
                         break
                 if action.kind == "command" and action.command is not None:
+                    recheck = removal_recheck.get(id(action))
+                    kept = recheck() if recheck is not None else None
+                    if kept is not None:
+                        action.kind, action.status, action.description, action.command = "skip", "skipped", kept, None
+                        continue
                     res = run_cmd(action.command, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, env=effective_env)
                     action.returncode = res.returncode
                     action.stdout = res.stdout.strip()

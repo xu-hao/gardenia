@@ -533,14 +533,14 @@ def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_p
     assert plugin_cmds == [
         ["claude", "plugin", "marketplace", "update", "portula"],
         ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
-        ["claude", "plugin", "enable", "portula@portula"],
+        ["claude", "plugin", "enable", "portula@portula", "--scope", "user"],
     ]
 
 
 _DISABLED_PORTULA_REFRESH_AND_ENABLE = [
     ["claude", "plugin", "marketplace", "update", "portula"],
     ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
-    ["claude", "plugin", "enable", "portula@portula"],
+    ["claude", "plugin", "enable", "portula@portula", "--scope", "user"],
 ]
 
 
@@ -784,7 +784,7 @@ def test_host_setup_removes_leftover_agrein_cli_in_the_run_that_refreshes_the_le
         ["codex", "plugin", "add", "agrein@agrein"],
         ["claude", "plugin", "marketplace", "update", "agrein"],
         ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
-        ["claude", "plugin", "enable", "agrein@agrein"],
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
@@ -1095,15 +1095,24 @@ def test_host_setup_refreshes_the_codex_agrein_plugin_but_keeps_the_cli_for_a_co
 
 
 @pytest.mark.parametrize(
-    ("version", "label"),
+    ("version", "clause"),
     [
-        pytest.param("0.8.9", "0.8.9", id="older"),
-        pytest.param(None, "unknown version", id="no-version"),
-        pytest.param("0.9.0rc1", "0.9.0rc1", id="unparseable-version"),
+        pytest.param("0.8.9", "the installed agrein plugin on codex (user 0.8.9 as agrein@fork) still runs it", id="older"),
+        pytest.param(
+            None,
+            "the installed agrein plugin on codex (user unknown version as agrein@fork) still runs it",
+            id="no-version",
+        ),
+        pytest.param(
+            "0.9.0rc1",
+            "the installed agrein plugin on codex (user 0.9.0rc1 as agrein@fork) reports a version gardenia does not "
+            "recognize, so it may still run the CLI",
+            id="unparseable-version",
+        ),
     ],
 )
 def test_host_setup_keeps_leftover_agrein_cli_when_a_codex_agrein_plugin_from_another_marketplace_is_older_or_unreadable(
-    tmp_path: Path, version: str | None, label: str
+    tmp_path: Path, version: str | None, clause: str
 ) -> None:
     env, bin_dir, log_path = _leftover_agrein_host(
         tmp_path,
@@ -1118,7 +1127,31 @@ def test_host_setup_keeps_leftover_agrein_cli_when_a_codex_agrein_plugin_from_an
     assert proc.returncode == 0, proc.stdout + proc.stderr
     keep = json.loads(proc.stdout)["actions"][-1]
     assert keep["kind"] == "skip"
-    assert f"the installed agrein plugin on codex (user {label} as agrein@fork) still runs it." in keep["description"]
+    assert clause in keep["description"]
+    assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
+    assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_keeps_leftover_agrein_cli_when_a_refresh_exits_zero_but_a_legacy_copy_stays_listed(
+    tmp_path: Path,
+) -> None:
+    # The fake claude accepts the update and still lists agrein 0.8.0, so the refresh did not take.
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"claude": "0.8.0", "codex": "0.9.0", "agy": "0.9.0"},
+        refresh_applies=False,
+    )
+
+    proc = run_cli(["host", "setup", "--upgrade", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    actions = json.loads(proc.stdout)["actions"]
+    update = next(a for a in actions if a["command"] == ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"])
+    assert update["status"] == "executed"
+    keep = actions[-1]
+    assert (keep["kind"], keep["status"]) == ("skip", "skipped")
+    assert "after this run's refreshes, the installed agrein plugin on claude (0.8.0) still runs it" in keep["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
     assert (bin_dir / "agrein").exists()
 
@@ -1205,14 +1238,14 @@ def test_host_setup_still_enables_a_disabled_user_scoped_claude_agrein_plugin_be
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
     assert planned.returncode == 0, planned.stdout + planned.stderr
     assert _agrein_commands(_planned_commands(planned.stdout)) == [
-        ["claude", "plugin", "enable", "agrein@agrein"],
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == [
-        ["claude", "plugin", "enable", "agrein@agrein"],
+        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
