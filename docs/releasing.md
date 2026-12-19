@@ -10,15 +10,19 @@ and Sphinx reads the installed distribution version.
 
 ## Release checklist
 
-1. Bump `__version__` in `src/gardenia/__init__.py` using `MAJOR.MINOR.PATCH` and add a
+1. Start a release only when every open issue except the release's own carries the `later`
+   label, which marks work the owner deferred. Finish the other open issues first, or
+   ask the owner whether to defer them. `gh issue list --state open --search "-label:later"`
+   lists the issues that still block the release.
+2. Bump `__version__` in `src/gardenia/__init__.py` using `MAJOR.MINOR.PATCH` and add a
    dated section in `CHANGELOG.md`. A source commit is a release candidate until
    published; a changelog entry alone does not mean a release is on PyPI.
-2. Land the exact release commit through `agc land` with `bash scripts/check` as its
+3. Land the exact release commit through `agc land` with `bash scripts/check` as its
    gate. The gate runs the full hermetic test suite, builds wheel and sdist archives,
    verifies the wheel in a clean temporary virtual environment via
    `scripts/verify-wheel.py`, and builds Sphinx docs with `-W`.
-3. Create an annotated tag `vX.Y.Z` and GitHub release only when explicitly requested.
-4. Never upload a distribution to PyPI unless the owner explicitly authorizes that exact
+4. Create an annotated tag `vX.Y.Z` and GitHub release only when explicitly requested.
+5. Never upload a distribution to PyPI unless the owner explicitly authorizes that exact
    upload. Permission to implement, test, commit, push, merge, tag, or create a GitHub
    release does not authorize a PyPI upload.
 

@@ -252,7 +252,7 @@ sibling `<!-- <name>:begin --> ... <!-- <name>:end -->` block per active plugin 
 
 | Block | Present when | Content |
 | --- | --- | --- |
-| `gardenia` | always (outside stealth mode) | Rendered from the repository profile alone: issue and `/var/tmp` worktree rules, behavioral testing and `CHANGELOG.md` entries (`[params.gardenia] changelog`), the documentation-only exemption (`[params.gardenia] docs_exemption`), the gate rule (`gate`, `tools`), hermetic tests, and approval rules. |
+| `gardenia` | always (outside stealth mode) | Rendered from the repository profile alone: issue and `/var/tmp` worktree rules, behavioral testing and `CHANGELOG.md` entries (`[params.gardenia] changelog`), the documentation-only exemption (`[params.gardenia] docs_exemption`), the gate rule (`gate`, `tools`), hermetic tests, approval rules, and the [release rule](#release-rule-and-the-later-label). |
 | `agrein`, `agroute`, `howhard`, `agcoord` | listed in `tools` | The plugin's `AGENTS.snippet.md`, with an offline built-in fallback. |
 | `<tool>` | listed in `tools` | The tool plugin's `AGENTS.snippet.md` (no built-in fallback). |
 
@@ -279,6 +279,33 @@ When `agcoord` is absent, the rule uses the configured `gate`:
 ```
 
 There is no automatic fallback to a direct gate when `agc` is missing or unavailable.
+
+#### Release rule and the `later` label
+
+Every `gardenia` block ends with the release rule:
+
+```markdown
+- Start a release only when every open issue except the release's own carries the `later` label.
+```
+
+A release waits while the repository has open issues that are planned for work, so that
+the work ships in one release instead of two in a row. The `later` issue label marks an
+issue the owner deferred, and a deferred issue does not block a release. Only the owner
+defers an issue.
+
+`gardenia` does not create the label: `repo init` and `repos upgrade` make no call to
+the forge, so they work offline and need no forge credentials. Create the label once in
+each managed repository:
+
+```sh
+gh label create later --description "Deferred by the owner; does not block a release"
+```
+
+List the open issues that still block a release (the release's own issue aside) with:
+
+```sh
+gh issue list --state open --search "-label:later"
+```
 
 ## `gardenia host check`
 

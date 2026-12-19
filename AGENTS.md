@@ -21,6 +21,7 @@ procedures listed in [docs/index.md](docs/index.md), the
 - Never put private project names, machine-local paths, or other repositories' issue links in
   tracked files, commits, or pull requests.
 - PyPI uploads and live host or production changes need explicit owner approval per operation.
+- Start a release only when every open issue except the release's own carries the `later` label.
 <!-- gardenia:end -->
 
 <!-- agrein:begin -->
