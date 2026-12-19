@@ -201,7 +201,7 @@ def install_healthy_host_shims(
     howhard_ver: str = "6.0.0",
     agr_ver: str = "0.7.0",
     agc_ver: str = "0.10.1",
-    portula_ver: str = "0.1.0",
+    portula_ver: str = "0.2.0",
     broker_mode: str = "cgroup-v2",
     agy_plugins: list[dict[str, Any]] | None = None,
     claude_plugins: list[dict[str, Any]] | None = None,
@@ -337,7 +337,7 @@ def install_healthy_host_shims(
             print("agc {agc_ver}")
             sys.exit(0)
         if sys.argv[1:3] == ["--json", "list"]:
-            time.sleep(0.5)
+            time.sleep(60)  # Far past the probe's timeout, which kills this process.
             sys.exit(0)
         sys.exit(0)
         """
