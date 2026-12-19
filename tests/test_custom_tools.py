@@ -358,10 +358,12 @@ def test_host_setup_installs_private_tool_and_registers_three_host_plugin(tmp_pa
     (bin_dir / "git").unlink()
     make_python_shim(bin_dir, "git", "pass\n", log_path=log_path)
     for client in ("codex", "claude", "agy"):
+        # Codex lists its plugins as an object, so an empty list is an unreadable listing (#78). The others read a list.
+        empty = '{"installed": [], "available": []}' if client == "codex" else "[]"
         body = (
             "import sys\n"
-            "if sys.argv[1:] == ['plugin', 'list', '--json']:\n"
-            "    print('[]')\n"
+            "if sys.argv[1:4] == ['plugin', 'list', '--json']:\n"
+            f"    print({empty!r})\n"
         )
         make_python_shim(bin_dir, client, body, log_path=log_path)
     _write_config(env, HOTGATE_CONFIG)

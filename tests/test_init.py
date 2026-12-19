@@ -188,7 +188,7 @@ def test_host_install_supplies_custom_snippet_for_repo(tmp_path):
         import sys
         from pathlib import Path
         listing = Path({str(listing)!r})
-        if sys.argv[1:] == ["plugin", "list", "--json"]:
+        if sys.argv[1:4] == ["plugin", "list", "--json"]:
             print(listing.read_text(encoding="utf-8"))
             sys.exit(0)
         if sys.argv[1:] == ["plugin", "add", "sample@sample"]:
