@@ -19,7 +19,7 @@ modules:
 | `howhard`, `agr`, `agc`, `portula`, `gardenia` binaries | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | `gardenia host setup` / `host check` | All repos on workstation |
 | Leftover `agrein` binary (0.8.0 and earlier; `agrein` is plugin-only now) | **Per-Host** | `~/.local/bin` (via `uv tool` / `pipx`) | Reported by `gardenia host check`; removed by `gardenia host setup` once no installed agrein plugin still runs it | All repos on workstation |
 | `agcoord` host broker & cgroup-v2 bindings | **Per-Host** | `~/.local/state/agcoord`, `~/.local/libexec/agcoord`, or `/usr/libexec/agcoord` | `gardenia host setup --broker ...` / `host check` | All repos & worktrees for OS user |
-| User-scoped Codex plugins & cache | **Per-Host** | Codex's own plugin state (`codex plugin list --json`); `$CODEX_HOME/plugins/cache/<marketplace>/<pkg>/<version>/` (`~/.codex` by default) for `AGENTS.snippet.md` | `gardenia host setup --clients codex` / `host check` | All Codex sessions |
+| User-scoped Codex plugins & cache | **Per-Host** | Codex's own plugin state (`codex plugin list --json --disable remote_plugin`); `$CODEX_HOME/plugins/cache/<marketplace>/<pkg>/<version>/` (`~/.codex` by default) for `AGENTS.snippet.md` | `gardenia host setup --clients codex` / `host check` | All Codex sessions |
 | User-scoped Claude Code plugins | **Per-Host** | `~/.claude/plugins/` (`--scope user`) | `gardenia host setup --clients claude` / `host check` | All Claude Code sessions |
 | User-scoped Antigravity plugins | **Per-Host** | `~/.gemini/config/plugins/` | `gardenia host setup --clients agy` / `host check` | All Antigravity sessions |
 | Subscription plans, quota cutoffs & credit reserves | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` | `gardenia host setup --reserve-*` / `host check` | All repos for OS user |
@@ -215,7 +215,7 @@ still times out under heavy load, it reports `reason: "timeout"` with a non-dest
 
 ### 2. Codex inspection through its CLI
 
-`gardenia host check` and `gardenia host setup` read Codex's plugin state with `codex plugin list --json`, as they read Claude Code's and Antigravity's through their own `plugin list --json`. They never read `~/.codex/config.toml`. The plugin cache, whose layout Codex documents, is read only to find a plugin's `AGENTS.snippet.md` and `gardenia.plugin.toml`; [files gardenia reads](reference.md#files-gardenia-reads) lists it. Codex is inspected only while `codex` is on `PATH`. The [client interface limitations](reference.md#client-interface-limitations) list what this relies on.
+`gardenia host check` and `gardenia host setup` read Codex's plugin state with `codex plugin list --json --disable remote_plugin`, as they read Claude Code's and Antigravity's through their own `plugin list --json`. They never read `~/.codex/config.toml`. The plugin cache, whose layout Codex documents, is read only to find a plugin's `AGENTS.snippet.md` and `gardenia.plugin.toml`; [files gardenia reads](reference.md#files-gardenia-reads) lists it. Codex is inspected only while `codex` is on `PATH`. The [client interface limitations](reference.md#client-interface-limitations) list what this relies on.
 
 ### 3. Linked worktrees vs. primary checkouts
 
