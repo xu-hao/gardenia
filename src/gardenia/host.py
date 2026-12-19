@@ -943,10 +943,9 @@ class _Blocker:
     """An installed copy of a retired CLI's plugin that may still run the CLI once the current run is over.
 
     ``kind`` says what must happen to it: ``refresh`` (a ``host setup --clients`` run that includes the client),
-    ``config`` (the host config does not manage the plugin on that client), ``not-on-path`` (the client binary
-    that setup would refresh it with is missing), ``scope`` (a copy setup never refreshes, in whatever scope or
-    from whatever marketplace, so the user must), or ``unreadable`` (the client's plugins could not be read, so
-    ``entry`` is ``None``).
+    ``config`` (the host config does not manage the plugin on that client), ``scope`` (a copy setup never
+    refreshes, in whatever scope or from whatever marketplace, so the user must), or ``unreadable`` (the client's
+    plugins could not be read, so ``entry`` is ``None``).
     """
 
     client: str
@@ -979,8 +978,6 @@ def _retired_plugin_blockers(
                 continue
             if not _setup_refreshes(client, entry, plugin):
                 kind = "scope"
-            elif not record["on_path"]:
-                kind = "not-on-path"
             elif not record["managed"]:
                 kind = "config"
             elif target_clients is not None and client in target_clients:
@@ -1082,12 +1079,6 @@ def _blocker_steps(
         steps.append(
             f"update or uninstall the {plugin} plugin on {_and_join(unmanaged)} yourself, or add {pronoun} to the "
             f"'clients' of its [[plugins]] entry in {config_path}"
-        )
-    missing = clients_of("not-on-path")
-    if missing:
-        steps.append(
-            f"put {_and_join(missing)} on PATH so that setup can refresh the {plugin} plugin there, or update or "
-            "uninstall that plugin yourself"
         )
     steps.extend(
         ADAPTERS[blocker.client].unrefreshed_copy_step(blocker.entry)

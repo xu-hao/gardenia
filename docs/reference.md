@@ -139,7 +139,7 @@ runs the tool's own binary.
 
 | Client | Installed plugin root |
 | --- | --- |
-| `codex` | The highest cached version directory `~/.codex/plugins/cache/<name>/<name>/<version>/`, only when `config.toml` configures `<name>@<name>`. |
+| `codex` | The directory `~/.codex/plugins/cache/<marketplace>/<name>/<version>/` for the `<name>@<name>` entry that `codex plugin list --json` reports, when it exists. Codex documents no cache layout, so this read is an [open item](#client-interface-limitations). |
 | `claude` | `installPath` from `claude plugin list --json`. |
 | `agy` | `path` from `agy plugin list --json`. |
 
@@ -320,10 +320,9 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
 3. User-scoped plugins (`agrein`, `agcoord`, `howhard`, `agroute`, `portula`) per target client:
    - `agy`: `agy plugin list --json`.
    - `claude`: `claude plugin list --json`.
-   - `codex`: parses `~/.codex/config.toml` (`[marketplaces.<pkg>]` and
-     `[plugins."<pkg>@<pkg>"]`) and reads `~/.codex/plugins/cache/<pkg>/<pkg>/*/plugin.json`
-     (selecting the highest semver, falling back to
-     `~/.codex/.tmp/marketplaces/<pkg>/plugin.json`). Never runs `codex plugin list`.
+   - `codex`: `codex plugin list --json`, the `<pkg>@<pkg>` entry of its `installed` list. Its
+     version is the one Codex reports. Codex is inspected only while `codex` is on `PATH`, as the
+     other clients are.
    - A plugin whose hooks run a CLI that is skipped as `platform-unsupported` is not
      expected: its entry in `host.clients.<client>.plugins` carries `"status": "skipped"`
      and `"reason": "platform-unsupported"`, and it is never reported as missing, disabled, or
@@ -412,13 +411,11 @@ beside `portula`, but only once no installed agrein plugin still runs it:
   the same run or already runs a plugin-only version (0.9.0 or later). A client without the
   plugin does not matter. A copy whose version is older, missing, or not a recognizable version
   counts as still running the CLI, and so does a client whose plugin list cannot be read.
-- Setup reads every client found on `PATH`, not only the `--clients` selection. Codex keeps its
-  plugin state on disk, so Codex is read even when `codex` is not on `PATH`: every
-  `agrein@<marketplace>` entry in the `plugins` table of `~/.codex/config.toml`, enabled or not,
-  is a copy, and its version is the highest one cached in that entry's own directory
-  (`~/.codex/plugins/cache/<marketplace>/agrein/<version>/plugin.json`), or unknown, which counts
-  as older, when there is none. Claude Code and Antigravity answer only through their own
-  `plugin list --json`, so one that is not on `PATH` cannot be read and is not considered.
+- Setup reads every client found on `PATH`, not only the `--clients` selection, each through its
+  own `plugin list --json`. Every installed `agrein@<marketplace>` entry that Codex lists, enabled
+  or not, is a copy, at the version Codex reports, or at an unknown version, which counts as older,
+  when it reports none. A client whose command is not on `PATH`, Codex included, is not inspected,
+  so its copies are not counted and do not keep the CLI.
   `claude plugin list --json` reports the user copy and the `project` and `local` copies that
   apply where it runs, so a project's own copy shows up when you run `gardenia host check` or
   `gardenia host setup` from that project, and a copy installed only for another project is not
@@ -447,9 +444,10 @@ beside `portula`, but only once no installed agrein plugin still runs it:
   `--clients` needs `gardenia host setup --upgrade --clients <client>`. A client whose agrein
   plugin the host config does not manage (a `[[plugins]]` entry for `agrein` whose `clients` leave
   it out) cannot be refreshed by setup at all: update or uninstall the plugin there yourself, or
-  add the client to `clients`. The same holds for a Codex that is not on `PATH` but has an old
-  agrein plugin on disk: put `codex` on `PATH`, or update or uninstall the plugin yourself. Once no
-  installed copy runs the CLI, the next `gardenia host setup` removes it.
+  add the client to `clients`. A client that is not on `PATH` is not inspected, so an old agrein
+  plugin there does not keep the CLI. Put the client on `PATH` before the run to have it checked;
+  for Codex, see [client interface limitations](#client-interface-limitations). Once no installed
+  copy runs the CLI, the next `gardenia host setup` removes it.
 - The removal runs `uv tool uninstall agrein`, `pipx uninstall agrein`, or both when both list
   the CLI, as the last step of the plan. `--dry-run` shows the refreshes and the removal, or the
   kept CLI, without running anything.
@@ -522,6 +520,67 @@ each `host.clis` entry is keyed by tool name and includes `install_target`, each
 plugin entry includes `install_path`, and `host.config` reports `path`, `exists`,
 `user_tools`, and `user_plugins`.
 
+## Client interfaces
+
+Gardenia runs each agent client only through that client's command line, with [one adapter per client](architecture.md#agent-client-adapters). A client whose command is not on `PATH` is not inspected.
+
+The commands gardenia runs for each client are:
+
+- `codex`: `codex --version`, `codex plugin list --json`, `codex plugin add <name>@<name>`, `codex plugin marketplace add <source>`, and `codex plugin marketplace upgrade <name>`. Its remediation text also names `codex plugin remove`, which gardenia does not run.
+- `claude`: `claude --version`, `claude plugin list --json`, `claude plugin marketplace add <source>`, `claude plugin marketplace update <name>`, and `claude plugin install`, `update`, or `enable <name>@<name> --scope user`. Its remediation text names `claude plugin update` or `uninstall` with the copy's own scope, which gardenia does not run.
+- `agy`: `agy --version`, `agy plugin list --json`, `agy plugin install <source>`, `agy plugin uninstall <name>`, and `agy plugin enable <name>`. A plugin from a Git source is cloned with `git` into a temporary checkout and installed from there.
+
+### Files gardenia reads
+
+Gardenia reads no client's own files for its state. The table lists every other file or directory it reads outside the repository, the owner documentation that defines it, and the decision taken in the audit.
+
+| Path or command | Used for | Owner documentation | Decision |
+| --- | --- | --- | --- |
+| `GARDENIA_HOST_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` | Host tools and plugins | This reference (host configuration) | Kept: gardenia's own configuration |
+| `GARDENIA_REPOS_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` | Registry of managed repositories | This reference (registry schema) | Kept: gardenia's own configuration |
+| `AGROUTE_USER_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` | Host reserves: read by `host check`, written by `host setup --reserve-*` | [agroute configuration](https://github.com/xu-hao/agroute/blob/main/docs/configuration.md) | Kept |
+| `<git-common-dir>/gardenia/gardenia.toml` | Stealth profile of an untracked repository | [Host and repository files](host-vs-repo.md) | Kept: gardenia's own profile |
+| `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs`, or `GARDENIA_LOG_DIR` | Failure logs that `repos upgrade` writes | This reference | Kept: gardenia's own state |
+| `GARDENIA_WORKTREE_ROOT`, or `/var/tmp` (else the system temporary directory) | Gate worktrees and scratch checkouts that gardenia creates and removes | This reference | Kept: gardenia's own |
+| Repository files: `gardenia.toml`, `pyproject.toml`, `AGENTS.md`, `CLAUDE.md`, `Makefile`, `CHANGELOG.md`, `docs/requirements.txt`, `uv.lock`, `Cargo.lock`, and the optional `agrein.toml`, `agcoord.toml`, `howhard.toml`, and `agroute.toml` | Repository checks, gate inference, and the leftover `agrein.toml` report | This reference | Kept: inside the repository |
+| `<git-common-dir>/agrein/` (presence only) | Leftover `agrein` store report | [agrein switch guide](https://github.com/xu-hao/agrein/blob/main/docs/switch-guide.md) | Kept: reported as a deletable leftover |
+| `<git-common-dir>/howhard/` and its `payloads.sqlite3` (presence only), and the pre-4.0 `requests/*.json` and `decisions/*.json` (counted, never changed) | `repo check` local state | [agroute reference](https://github.com/xu-hao/agroute/blob/main/docs/reference.md) (`.git/howhard/`); [howhard reference](https://github.com/xu-hao/howhard/blob/main/docs/reference.md) (`payloads.sqlite3`, pre-4.0 JSON) | Kept |
+| `<git-common-dir>/howhard/store.json` | Was reported as `store_json` | Not documented by howhard | Removed (#76) |
+| `<git-common-dir>/agroute/` (presence), and `agr prices pending --json` | `repo check` local state | [agroute reference](https://github.com/xu-hao/agroute/blob/main/docs/reference.md) | Kept |
+| `~/.codex/config.toml` | Was Codex's plugin state | Not documented by Codex | Removed (#76) |
+| `~/.codex/.tmp/marketplaces/<name>/plugin.json` | Was a Codex version fallback | Not documented by Codex | Removed (#76) |
+| `~/.codex/plugins/cache/<marketplace>/<name>/<version>/` | Finds `AGENTS.snippet.md` and `gardenia.plugin.toml` for a plugin installed in Codex | Not documented by Codex | Kept as an open item for the owner (see the limitations below) |
+| `codex plugin list --json` | Codex's plugin state | Not in Codex's documentation (see the limitations below) | Kept: the only Codex state read |
+| `claude plugin list --json`, `agy plugin list --json`, and the `installPath` or `path` they report | Plugin state, and the installed plugin directory for snippets | [Claude Code plugin CLI reference](https://code.claude.com/docs/en/plugins/cli-reference); [Antigravity plugins](https://antigravity.google/docs/plugins/) | Kept |
+| `agc --json host config`, `<broker> identity --json`, and `agc --json list --limit 1` | AGCoord broker state | [agcoord host configuration](https://github.com/xu-hao/agcoord/blob/main/docs/native_host.md); [agcoord broker](https://github.com/xu-hao/agcoord/blob/main/docs/native_broker.md) | Kept |
+| `uv tool list`, `pipx list --short`, and the matching uninstall commands | Leftover `agrein` CLI detection and removal | [uv tools](https://docs.astral.sh/uv/concepts/tools/); [pipx](https://pipx.pypa.io/stable/) | Kept; output formats not verified (see the limitations below) |
+| Local plugin source directories named in the host configuration | Snippet and manifest for a local plugin | This reference (plugin source) | Kept |
+| Directory listings under a root named on the command line (repository discovery) | Finds managed checkouts under that root, to the depth given | This reference | Kept: an explicit argument |
+| Command-line tools found on `PATH`: `git`, `gh`, `uv`, `pipx`, `cargo`, `bash`, `agr`, `agc`, and the `--version` of each agent CLI | Commands that gardenia documents in this reference | Each tool's own documentation | Kept |
+
+### Client interface limitations
+
+- **Codex off `PATH`.** Codex is not inspected while `codex` is not on `PATH`, as Claude Code and Antigravity are not. Its copies are not counted, so `gardenia host setup` can remove the `agrein` CLI while an old Codex plugin still runs `agrein hook`. Put `codex` on `PATH` before setup.
+- **Codex's plugin list.** Codex's documentation does not describe `codex plugin list --json` or the fields it prints. Gardenia relies on `installed` (with `pluginId`, `name`, `marketplaceName`, `version`, and `enabled`) and `available` (with `marketplaceName`). Codex reports no scope, so each Codex copy is treated as user-scoped.
+- **Codex enable remediation.** The remediation for a disabled Codex plugin tells the user to edit `~/.codex/config.toml`, because Codex documents no command that enables a plugin. Gardenia does not read that file.
+- **Copies the CLI does not report.** Claude Code reports the user copy and the project and local copies that apply where it runs. A copy installed for another project is not reported; run `gardenia host check` from that project to see its copy.
+- **Dry runs.** `host setup --dry-run` plans the `agrein` CLI removal without the re-list that follows the refreshes, so a real run can keep the CLI.
+- **uv and pipx output.** The leftover `agrein` CLI is found by parsing `uv tool list` and `pipx list --short`. The output formats of both were not checked against uv's or pipx's documentation, so that parsing is unverified.
+- **Codex snippet cache (open item).** Codex's cache is read only for a plugin's `AGENTS.snippet.md` and `gardenia.plugin.toml`. Removing that read would drop block resolution for plugins installed only on Codex, which is user-visible, so the owner decides.
+- **howhard state root.** Gardenia assumes `<git-common-dir>/howhard/`, the location agroute's documentation gives. The state root that `howhard paths --json` reports is the authoritative one, and gardenia does not run it.
+
+### JSON changes (#76)
+
+- `host check --json` gains `host.clients.<client>.version`: the client's `--version` answer, or `null` when the client is not on `PATH` or the answer cannot be read.
+- `host.clients.codex.plugins.<plugin>`: `installed`, `version`, `marketplace_present`, and `install_path` come from `codex plugin list --json`, and `version_source` is removed. `installed` now means that Codex lists the plugin, not that `config.toml` configures it; `marketplace_present` means that Codex lists a marketplace of that name; `install_path` is `~/.codex/plugins/cache/<marketplace>/<plugin>/<version>/` when that directory exists.
+- `host.clients.codex.error` reports a failed `codex plugin list --json`: `Invalid JSON returned by 'codex plugin list --json'`, `Unexpected JSON structure from 'codex plugin list --json'`, or `Could not decode the output of 'codex plugin list --json'`. It used to report an unparseable `config.toml`.
+- `host.leftover_clis.agrein.plugins` has no `codex` entry while `codex` is not on `PATH`. The Codex entries that gardenia does report come from `codex plugin list --json`: `id` (`agrein@<marketplace>`), `version`, `enabled`, `scope` (`"user"`), and `project_path` (`null`).
+- `repo check --json` loses `repo.local_state.howhard_store.store_json`.
+- `host setup --json`: the `claude plugin enable` command gains `"--scope", "user"`. A Claude Code copy outside the user scope under `--upgrade`, and a CLI kept after a refresh that exited `0`, are `skip` actions with new descriptions.
+- Changed text: the unreadable-plugin remediation (`gardenia host check --clients <client>` to see why the plugin could not be read), the unrecognized-version clause, the `Keeping <client> at <path>: after this run's refreshes` clause, and the Claude Code scope skip (`; setup updates only the user scope, so it is left as it is.`).
+- `repo check --json` findings: no `params:<plugin>` "unverified" information for a plugin whose client's plugin list cannot be decoded. The plugin is checked against its local snippet.
+
+
 ## `gardenia repo check`
 
 Read-only repository diagnostic separating tracked policy from local per-clone `.git/`
@@ -546,8 +605,9 @@ alone, with component `agents-md:<name>`:
 
 Block content is not compared. To validate [`[params]`](#typed-plugin-parameters), `repo
 check` reads plugin manifests the same way `repo init` does: it reads the host
-`config.toml` and plugin directories, and runs `claude plugin list --json` and
-`agy plugin list --json` when those clients are on `PATH`. Host problems never fail it.
+`config.toml` and plugin directories, and runs `codex plugin list --json`,
+`claude plugin list --json`, and `agy plugin list --json` when those clients are on `PATH`.
+Host problems never fail it.
 
 Under a [stealth profile](host-vs-repo.md#external-or-shared-repositories-stealth-profiles),
 `config.source` is `stealth`, `agents_md.in_sync` is `null`, and tracked blocks and the
@@ -562,10 +622,10 @@ Reports:
   `missing`), and optional `howhard.toml` / `agroute.toml` / `agcoord.toml` TOML validity
   (`howhard_toml`, `agroute_toml`, `agcoord_toml`). Only TOML syntax is checked; `gardenia`
   never inspects tool-owned keys.
-- `repo.local_state`: `git_dir`, `git_common_dir`, `howhard_store` (`store.json`,
+- `repo.local_state`: `git_dir`, `git_common_dir`, `howhard_store` (directory presence,
   `payloads.sqlite3`, and non-destructive counts of legacy loose `requests/*.json` /
-  `decisions/*.json`), and `agroute_store` (directory presence and non-mutating
-  `agr prices pending --json` check when `agr` is on `PATH`).
+  `decisions/*.json`, see [files gardenia reads](#files-gardenia-reads)), and `agroute_store`
+  (directory presence and non-mutating `agr prices pending --json` check when `agr` is on `PATH`).
 
 ### Leftover agrein files
 
@@ -925,7 +985,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     "local_state": {
       "git_dir": "/path/to/repo/.git",
       "git_common_dir": "/path/to/repo/.git",
-      "howhard_store": {"exists": false, "store_json": false, "payloads_sqlite": false, "has_legacy_loose_json": false},
+      "howhard_store": {"exists": false, "payloads_sqlite": false, "has_legacy_loose_json": false},
       "agroute_store": {"exists": false, "prices_pending_checked": true, "pending_price_count": 0, "pending_models": []}
     }
   },

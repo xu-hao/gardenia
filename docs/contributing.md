@@ -48,3 +48,7 @@ agc land <pr> --label "Land Gardenia changes"
 
 Documentation-only changes follow the narrower exemption in `AGENTS.md`. End changed
 work with the four-part [session handoff](session_handoff_format.md).
+
+## Client and owner interfaces
+
+Gardenia reads and runs only documented interfaces: a client's documented command line, and an owner's documented files. Before a change adds a read of a file outside the repository and gardenia's own configuration, confirm the file in its owner's documentation and record it in the audit in [files gardenia reads](reference.md#files-gardenia-reads). An undocumented read is removed, not kept. Client behavior belongs in that client's adapter ([agent client adapters](architecture.md#agent-client-adapters)); nothing else compares a client name.

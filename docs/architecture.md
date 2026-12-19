@@ -137,3 +137,11 @@ synchronizes, and audits the environment around that loop:
   worktrees without touching any primary checkout. See [Host vs. repository
   boundary](host-vs-repo.md) and the [CLI and schema reference](reference.md) for every
   file path and flag.
+
+## Agent client adapters
+
+`gardenia` supports three agent clients, `codex`, `claude`, and `agy`. Each is one `ClientAdapter` in `src/gardenia/clients.py`, and `ADAPTERS` maps each name to its adapter. An adapter owns what gardenia needs from its client: whether the client's command is on `PATH`, its version, the state and copies of each plugin, the commands that install, refresh, enable, and uninstall a plugin, and the setup plan for each plugin.
+
+- An adapter reads a client only through that client's command line, as listed in [client interfaces](reference.md#client-interfaces). It never reads the client's own files for state.
+- Code outside the adapters never compares a client name. It chooses an adapter by name from `ADAPTERS`. `tests/test_client_adapters.py` enforces this with a scan of the package source.
+- A client whose command is not on `PATH` is not inspected, and its copies are not counted anywhere.
