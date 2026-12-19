@@ -17,7 +17,7 @@
 gardenia --version
 ```
 
-Prints `gardenia 0.5.0` and exits `0`.
+Prints `gardenia 0.6.0` and exits `0`.
 
 Running bare `gardenia` prints an onboarding overview and command cheat sheet and exits 0.
 
@@ -977,7 +977,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
 ```json
 {
   "format": "gardenia-check-v1",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "ok": true,
   "strict": false,
   "host": {
