@@ -541,7 +541,7 @@ def test_host_check_reports_leftover_agrein_cli_with_the_removal_that_host_setup
     # Reporting only asks the installers what they list; nothing is removed.
     assert (bin_dir / "agrein").exists()
     logged = [json.loads(line)["argv"][1:] for line in log_path.read_text(encoding="utf-8").splitlines()]
-    assert all(argv in (["tool", "list"], ["list", "--short"]) for argv in logged)
+    assert all(argv in (["tool", "list"], ["list", "--json"]) for argv in logged)
 
     assert run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env).returncode == 1
     human = run_cli(["host", "check"], cwd=tmp_path, env=env).stdout

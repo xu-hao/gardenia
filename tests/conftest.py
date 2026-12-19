@@ -460,6 +460,8 @@ def install_installer_shim(
 
     assert name in ("uv", "pipx")
     listed = dict(tools or {})
+    # pipx: only the environment names are read, from the documented ``pipx list --json`` snapshot.
+    snapshot = json.dumps({"pipx_spec_version": "0.1", "venvs": {tool: {"metadata": {}} for tool in listed}})
     return make_python_shim(
         bin_dir,
         name,
@@ -470,8 +472,8 @@ def install_installer_shim(
             if {name!r} == "uv" and args == ["tool", "list"]:
                 print(f"{{tool}} v{{version}}")
                 print(f"- {{tool}}")
-            elif {name!r} == "pipx" and args == ["list", "--short"]:
-                print(f"{{tool}} {{version}}")
+        if {name!r} == "pipx" and args == ["list", "--json"]:
+            print({snapshot!r})
         sys.exit(0)
         """,
         log_path=log_path,

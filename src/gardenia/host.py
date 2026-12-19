@@ -464,12 +464,22 @@ def _normalized_package(name: str) -> str:
 def _installer_lists(installer: str, package: str, env: Mapping[str, str]) -> bool:
     """Return whether ``uv`` or ``pipx`` reports ``package`` among its installed tools (read-only)."""
 
-    argv = ["uv", "tool", "list"] if installer == "uv" else ["pipx", "list", "--short"]
-    result = run_cmd(argv, timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+    wanted = _normalized_package(package)
+    if installer == "pipx":
+        # ``pipx list --json`` is the documented snapshot: its ``venvs`` map is keyed by environment name, the tool name.
+        result = run_cmd(["pipx", "list", "--json"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+        if not result.ok:
+            return False
+        try:
+            snapshot = json.loads(result.stdout)
+        except ValueError:
+            return False
+        venvs = snapshot.get("venvs") if isinstance(snapshot, dict) else None
+        return isinstance(venvs, dict) and any(_normalized_package(name) == wanted for name in venvs)
+    result = run_cmd(["uv", "tool", "list"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
     if not result.ok:
         return False
-    wanted = _normalized_package(package)
-    # Both installers print ``<name> <version>`` per tool; ``uv`` also prints ``- <executable>`` lines.
+    # uv prints ``<name> v<version>`` per tool and ``- <executable>`` lines under it, which are skipped.
     return any(
         _normalized_package(parts[0]) == wanted
         for parts in (line.split() for line in result.stdout.splitlines())
