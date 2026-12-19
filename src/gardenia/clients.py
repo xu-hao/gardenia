@@ -453,8 +453,10 @@ class ClaudeAdapter(ClientAdapter):
                 )
             )
         elif installed and not needs_refresh:
+            # Setup leaves a copy outside the user scope as it is, so the note says which scope the copy is in.
+            where = "" if user_scoped else f" in {_claude_scope_phrase(pinfo)}"
             actions.append(
-                _skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date.")
+                _skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}){where} is up to date.")
             )
         return actions, []
 

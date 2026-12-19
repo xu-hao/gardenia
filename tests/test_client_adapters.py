@@ -483,3 +483,32 @@ def test_codex_cache_is_not_read_through_a_marketplace_or_version_that_is_not_on
 
     assert error is None
     assert plugins["agrein"]["install_path"] is None
+
+
+
+@pytest.mark.parametrize(
+    ("scope", "where"),
+    [
+        pytest.param("project", "in project scope ", id="project"),
+        pytest.param("local", "in local scope ", id="local"),
+        pytest.param("managed", "in managed scope ", id="managed"),
+        pytest.param(None, "in a scope that Claude Code does not report ", id="unscoped"),
+    ],
+)
+def test_claude_up_to_date_skip_for_a_copy_outside_the_user_scope_names_its_scope(scope: str | None, where: str) -> None:
+    pinfo = {"installed": True, "enabled": True, "scope": scope, "version": "0.9.0"}
+
+    actions, staged = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=False)
+
+    assert staged == []
+    assert [(action.kind, action.status, action.description) for action in actions] == [
+        ("skip", "skipped", f"Claude Code plugin 'agrein@agrein' (0.9.0) {where}is up to date.")
+    ]
+
+
+def test_claude_up_to_date_skip_for_the_user_copy_keeps_its_text() -> None:
+    pinfo = {"installed": True, "enabled": True, "scope": "user", "version": "0.9.0"}
+
+    actions, _staged = ADAPTERS["claude"].plan_plugin(_builtin("agrein"), pinfo, needs_refresh=False)
+
+    assert [action.description for action in actions] == ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
