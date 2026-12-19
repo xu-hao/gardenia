@@ -445,3 +445,41 @@ def test_an_installed_entry_that_cannot_name_its_plugin_makes_the_whole_listing_
     assert [(f.severity, f.component, f.message, f.remediation) for f in findings] == [
         ("error", client, message, f"{client} plugin list --json")
     ]
+
+
+
+@pytest.mark.parametrize(
+    ("marketplace", "version"),
+    [
+        pytest.param("..", "0.9.0", id="marketplace-parent"),
+        pytest.param("agrein", "..", id="version-parent"),
+        pytest.param("agrein", "../0.9.0", id="version-with-separator"),
+        pytest.param("a/b", "0.9.0", id="marketplace-with-separator"),
+        pytest.param("a\\b", "0.9.0", id="marketplace-with-backslash"),
+        pytest.param("", "0.9.0", id="marketplace-empty"),
+        pytest.param("agrein", ".", id="version-dot"),
+        pytest.param("agrein", "0.9.0/extra", id="version-with-extra-component"),
+    ],
+)
+def test_codex_cache_is_not_read_through_a_marketplace_or_version_that_is_not_one_name(
+    tmp_path: Path, marketplace: str, version: str
+) -> None:
+    # Both names come from the CLI's output. Each planted directory is one that a traversal or an empty name reaches.
+    codex_home = tmp_path / "codex-home"
+    for planted in (
+        "plugins/cache/agrein/agrein/0.9.0",
+        "plugins/agrein/0.9.0",
+        "plugins/cache/agrein/0.9.0",
+        "plugins/cache/a/b/agrein/0.9.0",
+        "plugins/cache/a\\b/agrein/0.9.0",
+        "plugins/cache/agrein/agrein/0.9.0/extra",
+    ):
+        (codex_home / planted).mkdir(parents=True)
+    entry = {"pluginId": "agrein@agrein", "name": "agrein", "marketplaceName": marketplace, "version": version}
+    path, env, home = _codex(tmp_path, json.dumps({"installed": [{**entry, "installed": True, "enabled": True}], "available": []}))
+    env["CODEX_HOME"] = str(codex_home)
+
+    plugins, error = ADAPTERS["codex"].inspect_plugins(path, env=env, home=home, findings=[], specs=[_builtin("agrein")])
+
+    assert error is None
+    assert plugins["agrein"]["install_path"] is None

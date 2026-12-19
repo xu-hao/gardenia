@@ -94,6 +94,14 @@ def _codex_home(env: Mapping[str, str], home: Path) -> Path:
     return Path(value) if value else home / ".codex"
 
 
+def _single_name(value: Any) -> str | None:
+    """Return value when it names one path component: a non-empty string that is not '.' or '..' and has no separator."""
+
+    if not isinstance(value, str) or value in ("", ".", "..") or "/" in value or "\\" in value:
+        return None
+    return value
+
+
 def _codex_cache_root(codex_home: Path, marketplace: Any, pkg: str, version: str | None) -> str | None:
     """Return the directory where Codex keeps an installed plugin, if that directory exists.
 
@@ -104,9 +112,11 @@ def _codex_cache_root(codex_home: Path, marketplace: Any, pkg: str, version: str
     AGENTS.snippet.md and gardenia.plugin.toml, nothing else.
     """
 
-    if version is None or not isinstance(marketplace, str):
+    # The marketplace and version come from the CLI's output, so each must name one directory under the cache.
+    marketplace_name, version_name = _single_name(marketplace), _single_name(version)
+    if marketplace_name is None or version_name is None:
         return None
-    root = codex_home / "plugins" / "cache" / marketplace / pkg / version
+    root = codex_home / "plugins" / "cache" / marketplace_name / pkg / version_name
     return str(root) if root.is_dir() else None
 
 
