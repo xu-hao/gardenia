@@ -1158,3 +1158,64 @@ def test_a_failed_disable_after_antigravity_refresh_names_the_command(new_host: 
     host.by_hand(failed["recovery"][0])
     host.setup()
     assert (host.changes, host.copy["enabled"]) == ([], False)
+
+
+@pytest.mark.parametrize("client", ["agy", "claude"])
+@pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
+def test_failed_plugin_recovery_message_keeps_the_previous_state(new_host: NewHost, client: str, enabled: bool) -> None:
+    host = on_default_branch(new_host(client))
+    if client == "agy":
+        host.configure(None)  # An ordinary refresh uninstalls and reinstalls the copy.
+    host.copy["enabled"] = enabled
+    fault = "agy plugin disable demo" if client == "agy" and not enabled else f"{client} plugin install"
+    host.faults[fault] = 1
+
+    output = host.run("host", "setup", "--clients", client, *(["--upgrade"] if client == "agy" else []))
+
+    assert host.code == 1, output
+    failure = output.split("    This step failed.", 1)[1]
+    commands = []
+    for line in failure.splitlines()[1:]:
+        if not line.startswith("    $ "):
+            break  # Later unexecuted plan steps are printed after the recovery block.
+        commands.append(line.removeprefix("    $ "))
+    if enabled:
+        assert "Run 'gardenia host setup' again, or run what is left:" in failure
+        assert "another setup run would leave the plugin enabled" not in failure.lower()
+    else:
+        assert "Run 'gardenia host setup' again" not in failure
+        assert "another setup run would leave the plugin enabled" in failure.lower()
+    expected = [f"claude plugin install {PLUGIN_ID} --scope user"] if client == "claude" else []
+    if enabled and client == "agy":
+        expected = [f"agy plugin install {URL}"]
+    if not enabled:
+        expected += [f"claude plugin disable {PLUGIN_ID} --scope user" if client == "claude" else "agy plugin disable demo"]
+    assert [host.plain(command) for command in commands] == expected
+    host.by_hand(" && ".join(commands))
+    assert host.copy is not None and host.copy["enabled"] is enabled
+    assert host.content == ("main" if client == "agy" else "v0.10.0")
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+@pytest.mark.parametrize("channel", [None, "release"])
+def test_cli_install_keeps_the_callers_directory_and_plugin_steps_use_root(
+    new_host: NewHost, client: str, channel: str | None
+) -> None:
+    host = new_host(client, channel=channel)
+    host.clis["howhard"] = "5.0.0"  # Install the CLI that is below its minimum as well as the missing plugin.
+    run = host._run
+    calls: list[tuple[list[str], str]] = []
+
+    def record(argv: list[str], **options: Any) -> Any:
+        calls.append((argv, str(options.get("cwd") or Path.cwd())))
+        return run(argv, **options)
+
+    host._run = record
+    host.setup()
+
+    assert host.code == 0, host.err
+    cli_installs = [where for argv, where in calls if argv[1:3] == ["tool", "install"]]
+    plugin_steps = [where for argv, where in calls if argv[1:2] == ["plugin"] and "list" not in argv]
+    assert cli_installs == [str(host.cwd)]
+    assert plugin_steps and set(plugin_steps) == {"/"}
+    assert host.copy is not None and host.copy["enabled"] is True
