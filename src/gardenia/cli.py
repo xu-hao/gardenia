@@ -19,7 +19,7 @@ from gardenia.host import (
     verify_builtin_blocks,
     verify_repo_tools,
 )
-from gardenia.models import CHECK_FORMAT, RELEASE_CHANNEL, Finding, GardeniaError, compute_ok
+from gardenia.models import CHECK_FORMAT, Finding, GardeniaError, compute_ok
 from gardenia.repo import (
     BUILTIN_SIBLING_TOOLS,
     check_repo,
@@ -413,12 +413,6 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
     broker = host["broker"]
     broker_detail = broker.get("reason") or broker["mode"] or broker["status"]
     lines.append(f"  AGCoord broker: {broker['status']} ({broker_detail})")
-    channels = []
-    for pkg, pinfo in host["plugins"].items():
-        # The reason why a release is unknown is long, and a finding gives it.
-        release = pinfo["wanted_tag"] or ("unknown" if pinfo["status"] == "unknown" else pinfo["reason"])
-        channels.append(f"{pkg}={pinfo['channel']}{f' ({release})' if pinfo['channel'] == RELEASE_CHANNEL else ''}")
-    lines.append(f"  Plugin channels: {', '.join(channels)}")
     if host["clients"]:
         for client, cinfo in host["clients"].items():
             if not cinfo["installed"]:
@@ -512,11 +506,6 @@ def _format_actions_human(title: str, actions: list[dict[str, Any]], *, dry_run:
         elif action.get("path"):
             line += f" ({action['path']})"
         lines.append(line)
-        if status == "failed" and action.get("stderr"):
-            lines.extend(f"    {text}" for text in action["stderr"].splitlines())
-        if action.get("recovery"):
-            lines.append("    The switch is not finished. Run 'gardenia host setup' again, or run:")
-            lines.extend(f"    $ {command}" for command in action["recovery"])
     return lines
 
 

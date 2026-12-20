@@ -24,7 +24,6 @@ modules:
 | User-scoped Antigravity plugins | **Per-Host** | `~/.gemini/config/plugins/` | `gardenia host setup --clients agy` / `host check` | All Antigravity sessions |
 | Subscription plans, quota cutoffs & credit reserves | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` | `gardenia host setup --reserve-*` / `host check` | All repos for OS user |
 | User-configured tools & plugins | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` (or `GARDENIA_HOST_CONFIG`) | Read by `gardenia host`, `gardenia check`, `repo init` / `render` / `check`, and `gardenia repos check` / `upgrade` | All repos for OS user |
-| Gardenia's plugin marketplaces for [the release channel](reference.md#the-release-channel) | **Per-Host** | `${XDG_DATA_HOME:-~/.local/share}/gardenia/marketplaces/<plugin>/` | Written by `gardenia host setup`; read by `host check`, and in place by Codex and Claude Code | All Codex, Claude Code, and Antigravity sessions |
 | Installed plugin `AGENTS.snippet.md` and optional `gardenia.plugin.toml` files | **Per-Host** | Each client's installed plugin root, or a local-directory plugin source (built-in plugins fall back to copies inside `gardenia`) | Read by `repo init`, `repos upgrade`, `gardenia check`, and `repos check`; read by `repo check` / `repo render` to validate `[params]`, where host problems are never fatal | All repos using the plugin or tool |
 | Managed repository registry | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (or `GARDENIA_REPOS_CONFIG`) | `gardenia repos` (`list`, `add`, `remove`, `scan`, `prune`) and primary `repo init` | All fleet sweeps for OS user |
 | Upgrade sweep failure logs | **Per-Host** | `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs/` (or `GARDENIA_LOG_DIR`) | `gardenia repos upgrade` | Local diagnostics only |
@@ -79,9 +78,6 @@ cli = "hotgate"
 - `gardenia host check` verifies `hotgate --version >= 0.1.0`, verifies plugin installation
   and enablement per client, and reports CLI-vs-plugin version drift under
   `"scope": "host"`.
-- The plugin comes from the repository's default branch. To run its newest release instead, add
-  `channel = "release"` to its entry, or `plugin_channel = "release"` at the top of the file for
-  every plugin; see [the release channel](reference.md#the-release-channel).
 
 ### 2. Ship `AGENTS.snippet.md` from the plugin
 

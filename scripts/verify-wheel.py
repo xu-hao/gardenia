@@ -23,13 +23,10 @@ with zipfile.ZipFile(wheel) as archive:
     for mod in (
         "__init__.py",
         "__main__.py",
-        "channels.py",
         "cli.py",
-        "clients.py",
         "host.py",
         "models.py",
         "params.py",
-        "releases.py",
         "repo.py",
         "repos.py",
         "snippets.py",
