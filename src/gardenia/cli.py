@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shlex
 import sys
 from typing import Any, Sequence
 
@@ -19,7 +20,7 @@ from gardenia.host import (
     verify_builtin_blocks,
     verify_repo_tools,
 )
-from gardenia.models import CHECK_FORMAT, Finding, GardeniaError, compute_ok
+from gardenia.models import CHECK_FORMAT, RELEASE_CHANNEL, Finding, GardeniaError, compute_ok
 from gardenia.repo import (
     BUILTIN_SIBLING_TOOLS,
     check_repo,
@@ -413,6 +414,11 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
     broker = host["broker"]
     broker_detail = broker.get("reason") or broker["mode"] or broker["status"]
     lines.append(f"  AGCoord broker: {broker['status']} ({broker_detail})")
+    channels = [
+        f"{pkg}={info['channel']}" + (f" ({info['wanted_tag'] or 'unknown'})" if info["channel"] == RELEASE_CHANNEL else "")
+        for pkg, info in host["plugins"].items()
+    ]
+    lines.append(f"  Plugin channels: {', '.join(channels)}")
     if host["clients"]:
         for client, cinfo in host["clients"].items():
             if not cinfo["installed"]:
@@ -502,10 +508,13 @@ def _format_actions_human(title: str, actions: list[dict[str, Any]], *, dry_run:
         status = action["status"]
         line = f"  [{status}] {action['component']}: {action['description']}"
         if action.get("command"):
-            line += f"\n    $ {' '.join(action['command'])}"
+            line += f"\n    $ {shlex.join(action['command'])}"
         elif action.get("path"):
             line += f" ({action['path']})"
         lines.append(line)
+        if action.get("recovery"):
+            lines.append("    This step failed. Run 'gardenia host setup' again, or run what is left:")
+            lines.extend(f"    $ {command}" for command in action["recovery"])
     return lines
 
 

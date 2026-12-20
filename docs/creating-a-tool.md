@@ -305,6 +305,14 @@ gate on nonzero status. Any separate install/load smoke test must also use dispo
 client homes, remove what it creates, and never mutate the real `~/.codex`, `~/.claude`,
 or `~/.gemini`. Do not run `gardenia host setup` against your real home as a test.
 
+## Tag releases
+
+Give each release a `vMAJOR.MINOR.PATCH` tag on a commit whose manifests carry the same version. A
+host on [the release channel](reference.md#the-release-channel) installs the plugin at the newest such
+tag, and ignores pre-release tags. It does not go past the version of the plugin's CLI on that host.
+It skips a release whose marketplace file is missing for one of its clients, or names another
+repository instead of a directory in the release. Hosts on the default branch do not need tags.
+
 ## Register the tool on a host and select it per repository
 
 In host `config.toml` (`${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml`):

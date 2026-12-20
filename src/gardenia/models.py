@@ -26,6 +26,12 @@ SUPPORTED_CLIENTS: tuple[str, ...] = ("codex", "claude", "agy")
 PLUGIN_SNIPPET_FILENAME = "AGENTS.snippet.md"
 PLUGIN_MANIFEST_FILENAME = "gardenia.plugin.toml"
 AGCOORD_CONFIG_FILENAME = "agcoord.toml"
+# Where a plugin comes from: the default branch of its repository, or its newest release tag. A plugin whose source is
+# a local path has neither, so its channel is reported as local and cannot be configured.
+DEFAULT_BRANCH_CHANNEL = "default-branch"
+RELEASE_CHANNEL = "release"
+LOCAL_CHANNEL = "local"
+PLUGIN_CHANNELS: tuple[str, ...] = (DEFAULT_BRANCH_CHANNEL, RELEASE_CHANNEL)
 # Tool and plugin names double as path components and ``<!-- <name>:begin -->`` markers.
 ENTRY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 RESERVED_ENTRY_NAMES = frozenset({"gardenia"})
@@ -62,6 +68,7 @@ class PluginSpec:
     cli: str | None = None
     # The plugin's hooks run ``cli``, so it is skipped wherever that CLI is skipped as platform-unsupported.
     requires_cli: bool = False
+    channel: str = DEFAULT_BRANCH_CHANNEL
 
 
 @dataclass(frozen=True)
@@ -150,9 +157,14 @@ class PlannedAction:
     returncode: int | None = None
     stdout: str | None = None
     stderr: str | None = None
+    # On a failed step of a plugin, the commands that are left to run for that plugin.
+    recovery: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.recovery is None:
+            del data["recovery"]
+        return data
 
 
 @dataclass(frozen=True)
@@ -233,8 +245,12 @@ def run_cmd(
     cwd: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     env: Mapping[str, str] | None = None,
+    errors: str = "strict",
 ) -> CommandResult:
-    """Execute a subprocess with bounded timeout and normalized error capture."""
+    """Execute a subprocess with bounded timeout and normalized error capture.
+
+    Output that is not valid text raises UnicodeDecodeError, unless ``errors`` names another way to decode it.
+    """
 
     effective_env = dict(os.environ if env is None else env)
     try:
@@ -244,6 +260,7 @@ def run_cmd(
             env=effective_env,
             capture_output=True,
             text=True,
+            errors=errors,
             timeout=timeout,
             check=False,
         )
