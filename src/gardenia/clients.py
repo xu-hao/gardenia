@@ -3,15 +3,21 @@
 Callers reach a client only through ADAPTERS, which is keyed by the names in SUPPORTED_CLIENTS. Choosing an
 adapter by its name is allowed; spelling a client name as a string literal anywhere else is not, and a test enforces
 that. An adapter reads a client's plugin state from what that client's own CLI reports.
+
+A plugin on the release channel reaches a client through gardenia's own directory for that plugin: Codex and Claude Code
+register it as a marketplace whose one entry names the release tag, and Antigravity, which reports no source, gets a
+record of the tag it was given. due says what a placement needs, for the check and for setup, and plan_channel plans it.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field, replace
 import json
+import os
 from pathlib import Path
 import re
 import shlex
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from gardenia.models import (
     DEFAULT_TIMEOUT_SECONDS,
@@ -19,16 +25,91 @@ from gardenia.models import (
     PLUGIN_LIST_TIMEOUT_SECONDS,
     PlannedAction,
     PluginSpec,
+    RELEASE_CHANNEL,
     classify_source,
     extract_version,
+    parse_version,
     run_cmd,
+    version_lt,
 )
+from gardenia.releases import Release, same_repository
 
 # Each client's answer to its plugin list, keyed by client name and binary path, so that one client answers once
 # per run: (entries, error, command). entries is None when the list could not be read, error says why, and command is
 # the plugin list command whose output was read or failed.
 PluginListings = dict[tuple[str, str], tuple[list[Any] | None, str | None, str]]
 StagedAction = tuple[PlannedAction, PlannedAction, str]
+
+
+@dataclass
+class Steps:
+    """A group of setup steps that run in order, and what running them needs."""
+
+    actions: list[PlannedAction] = field(default_factory=list)
+    # A clone, the install that reads its checkout, and the plugin: the checkout is made just before the clone.
+    staged: list[StagedAction] = field(default_factory=list)
+    # Where the commands run. None is the directory gardenia runs in, with its environment.
+    cwd: str | None = None
+    env: Mapping[str, str] | None = None
+    # gardenia's marketplace file, and the text that names no release. When the steps stop before the install, the file
+    # goes back to what it held, or to that text, so that it never names a release that was not installed.
+    marketplace: tuple[Path, str] | None = None
+    # The step that takes the installed copy away. From there the file stays, because the rest of the steps need it.
+    removal: PlannedAction | None = None
+    install: PlannedAction | None = None
+    # Plans the group again just before it runs, when an earlier group decides what it has to do.
+    replan: Callable[[], Steps] | None = None
+
+    def add(self, action: PlannedAction) -> PlannedAction:
+        self.actions.append(action)
+        return action
+
+
+@dataclass(frozen=True)
+class Registration:
+    """A marketplace as its client reports it: the local directory it is read from, if any, and its source."""
+
+    directory: str | None
+    source: str
+
+
+@dataclass(frozen=True)
+class Placement:
+    """One plugin on one client: what its channel asks for, and where the installed copy comes from now."""
+
+    plugin: PluginSpec
+    state: Mapping[str, Any]
+    # gardenia's own directory for the plugin. The client's file in it names the release the client was last given.
+    directory: Path
+    # The release to install, or None when the plugin's own source is wanted.
+    release: Release | None = None
+    registration: Registration | None = None
+    # The other installed copies that would go away with the plugin's marketplace.
+    bystanders: tuple[Mapping[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class Due:
+    """What a placement needs, why (a sentence, empty when nothing is wrong), and what keeps setup from doing it."""
+
+    move: Literal["keep", "install", "refresh", "switch"]
+    why: str = ""
+    # A sentence, and the steps for the user that remove the obstacle, worded to follow "To go on, ".
+    blocker: str = ""
+    steps: str = ""
+
+
+def read_json(path: Path) -> Any | None:
+    """Return the JSON a file of gardenia's own holds, or None when it is missing or is not JSON."""
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def json_text(value: Any) -> str:
+    return json.dumps(value, indent=2) + "\n"
 
 
 def optional_path(value: Any) -> str | None:
@@ -70,6 +151,10 @@ def _command(component: str, description: str, argv: list[str]) -> PlannedAction
 
 def _skip(component: str, description: str) -> PlannedAction:
     return PlannedAction(kind="skip", component=component, description=description, status="skipped")
+
+
+def _write(component: str, description: str, path: Path, text: str) -> PlannedAction:
+    return PlannedAction(kind="write_file", component=component, description=description, path=str(path), text=text)
 
 
 def agy_source(plugin: PluginSpec) -> str:
@@ -154,6 +239,10 @@ class ClientAdapter:
     # The plugin list command. When it exits non-zero (not on a timeout), list_fallback_args, if set, runs once instead.
     list_args: tuple[str, ...] = ("plugin", "list", "--json")
     list_fallback_args: tuple[str, ...] | None = None
+    # The file in gardenia's directory for a plugin that names the release this client was last given.
+    release_file = ""
+    # What a check adds to the command that switches a plugin's channel on this client.
+    switch_warning = ""
 
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
         try:
@@ -171,10 +260,11 @@ class ClientAdapter:
         findings: list[Finding],
         specs: Sequence[PluginSpec],
         listings: PluginListings | None = None,
+        cwd: str | None = None,
     ) -> tuple[dict[str, dict[str, Any]], str | None]:
         """Return the stack-wide state of each spec (one entry per plugin), and the error that stopped the read."""
 
-        entries, error, _command = self.plugin_listing(path, env, findings, listings)
+        entries, error, _command = self.plugin_listing(path, env, findings, listings, cwd)
         if entries is None:
             return {}, error
         return {spec.name: self.plugin_state(entries, spec.name) for spec in specs}, None
@@ -203,6 +293,7 @@ class ClientAdapter:
         env: Mapping[str, str],
         findings: list[Finding],
         listings: PluginListings | None,
+        cwd: str | None = None,
     ) -> tuple[list[Any] | None, str | None, str | None]:
         """Return (entries, error, command) for the client's plugin list, read once per listings cache."""
 
@@ -211,7 +302,7 @@ class ClientAdapter:
         key = (self.name, path)
         if listings is not None and key in listings:
             return listings[key]
-        result = self._list_plugins(path, env, findings)
+        result = self._list_plugins(path, env, findings, cwd)
         if listings is not None:
             listings[key] = result
         return result
@@ -224,73 +315,69 @@ class ClientAdapter:
         found = listings.get((self.name, path))
         return found[2] if found is not None and found[1] is not None else None
 
+    def _read_list(
+        self,
+        path: str,
+        args: tuple[str, ...],
+        fallback_args: tuple[str, ...] | None,
+        what: str,
+        *,
+        env: Mapping[str, str],
+        cwd: str | None,
+        findings: list[Finding],
+    ) -> tuple[Any, str | None, str]:
+        """Run one of the client's list commands once, returning (payload, None, command), or (None, error, command) and a finding.
+
+        The command is the one whose output was read. A non-zero exit on args runs fallback_args once instead. A
+        timeout is not retried, so a list that hangs is unreadable at once.
+        """
+
+        try:
+            result = run_cmd([path, *args], cwd=cwd, timeout=PLUGIN_LIST_TIMEOUT_SECONDS, env=env)
+            if not result.ok and result.returncode is not None and fallback_args is not None:
+                args = fallback_args
+                result = run_cmd([path, *args], cwd=cwd, timeout=PLUGIN_LIST_TIMEOUT_SECONDS, env=env)
+        except UnicodeDecodeError as exc:
+            command = " ".join([self.name, *args])
+            findings.append(self._unreadable(command, f"Could not decode the output of '{command}': {exc}"))
+            return None, str(exc), command
+        command = " ".join([self.name, *args])
+        if not result.ok:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+            findings.append(self._unreadable(command, f"Could not list {self.label} {what} via '{command}': {detail}"))
+            return None, detail, command
+        try:
+            return json.loads(result.stdout), None, command
+        except json.JSONDecodeError as exc:
+            findings.append(self._unreadable(command, f"Invalid JSON returned by '{command}': {exc}"))
+            return None, str(exc), command
+
+    def _unreadable(self, command: str, message: str) -> Finding:
+        return Finding(scope="host", severity="error", component=self.name, message=message, remediation=command)
+
     def _list_plugins(
         self,
         path: str,
         env: Mapping[str, str],
         findings: list[Finding],
+        cwd: str | None,
     ) -> tuple[list[Any] | None, str | None, str]:
-        """Run the client's plugin list once, returning (entries, None, command), or (None, error, command) and a finding.
+        """Read the client's plugin list, returning (entries, None, command), or (None, error, command) and a finding."""
 
-        The command is the one whose output was read. A non-zero exit on list_args runs list_fallback_args once instead.
-        A timeout is not retried, so a list that hangs is unreadable at once.
-        """
-
-        args = self.list_args
-        try:
-            result = run_cmd([path, *args], timeout=PLUGIN_LIST_TIMEOUT_SECONDS, env=env)
-            if not result.ok and result.returncode is not None and self.list_fallback_args is not None:
-                args = self.list_fallback_args
-                result = run_cmd([path, *args], timeout=PLUGIN_LIST_TIMEOUT_SECONDS, env=env)
-        except UnicodeDecodeError as exc:
-            command = " ".join([self.name, *args])
-            findings.append(
-                Finding(
-                    scope="host",
-                    severity="error",
-                    component=self.name,
-                    message=f"Could not decode the output of '{command}': {exc}",
-                    remediation=command,
-                )
-            )
-            return None, str(exc), command
-        command = " ".join([self.name, *args])
-        if not result.ok:
-            detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
-            findings.append(
-                Finding(
-                    scope="host",
-                    severity="error",
-                    component=self.name,
-                    message=f"Could not list {self.label} plugins via '{command}': {detail}",
-                    remediation=command,
-                )
-            )
-            return None, detail, command
-
-        try:
-            payload = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            findings.append(
-                Finding(
-                    scope="host",
-                    severity="error",
-                    component=self.name,
-                    message=f"Invalid JSON returned by '{command}': {exc}",
-                    remediation=command,
-                )
-            )
-            return None, str(exc), command
-
+        payload, error, command = self._read_list(
+            path, self.list_args, self.list_fallback_args, "plugins", env=env, cwd=cwd, findings=findings
+        )
+        if error is not None:
+            return None, error, command
         entries = self._entries_of(payload)
         if entries is None:
             msg = f"Unexpected JSON structure from '{command}' (expected {self.expected_shape})."
-            findings.append(Finding(scope="host", severity="error", component=self.name, message=msg, remediation=command))
+            findings.append(self._unreadable(command, msg))
             return None, msg, command
         problem = self._unreadable_entry(entries)
         if problem is not None:
             msg = f"Could not read {self.label} plugins via '{command}': {problem}."
-            findings.append(Finding(scope="host", severity="error", component=self.name, message=msg, remediation=command))
+            findings.append(self._unreadable(command, msg))
             return None, msg, command
         return entries, None, command
 
@@ -345,6 +432,263 @@ class ClientAdapter:
     ) -> tuple[list[PlannedAction], list[StagedAction]]:
         raise NotImplementedError
 
+    def outside_projects(self, env: Mapping[str, str]) -> tuple[str | None, Mapping[str, str]]:
+        """Return the directory and environment in which the client sees only the user's own configuration."""
+
+        return None, env
+
+    def read_registrations(
+        self, path: str, *, env: Mapping[str, str], cwd: str | None, findings: list[Finding]
+    ) -> tuple[dict[str, Registration] | None, str]:
+        """Return (registered marketplaces by name, command); the first is None, with a finding, when they are unreadable."""
+
+        return {}, ""
+
+    def bystanders(self, entries: Any, pkg: str) -> tuple[Mapping[str, Any], ...]:
+        """Return the installed copies that go away with the plugin's marketplace, apart from the one setup manages."""
+
+        return ()
+
+    def broken_releases(self, error: str, root: Path) -> list[str]:
+        """Name the plugins whose directory under root is why the client could not list its plugins."""
+
+        return []
+
+    def plan_repair(self, pkg: str, directory: Path) -> PlannedAction:
+        """Plan the file that lets the client list its plugins again, for a plugin that broken_releases names."""
+
+        raise NotImplementedError
+
+    def recorded_release(self, directory: Path) -> Release | None:
+        """Return the release that gardenia's file for this client names."""
+
+        raise NotImplementedError
+
+    def registered_channel(self, at: Placement) -> str | None:
+        """Return "release" when the plugin comes from gardenia's directory, "other" when not, None when from nowhere."""
+
+        raise NotImplementedError
+
+    def due(self, at: Placement) -> Due | None:
+        """Say what brings a placement to its channel. None means the release channel has no part in it."""
+
+        raise NotImplementedError
+
+    def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
+        """Plan the steps for a placement. needs_refresh is for a plugin that the release channel has no part in."""
+
+        raise NotImplementedError
+
+    def _subject(self, at: Placement) -> str:
+        return f"Plugin '{at.plugin.name}' in client '{self.name}'"
+
+    def _release_gap(self, at: Placement, recorded: Release | None) -> str:
+        """Say how the installed copy differs from the wanted release, or nothing when it does not."""
+
+        assert at.release is not None
+        version, tag = at.state.get("version"), at.release.tag
+        older = version_lt(version, tag)
+        if older is not None and parse_version(version) != parse_version(tag):
+            return f"{self._subject(at)} is {version}, {'older' if older else 'newer'} than its release {tag}."
+        # A copy whose version cannot be compared is at the release that gardenia last installed.
+        if recorded is None:
+            return f"{self._subject(at)} has no record of its release {tag}."
+        if recorded.tag != tag:
+            return f"{self._subject(at)} was last set up from {recorded.tag}, not from its release {tag}."
+        return ""
+
+    def _blocked(self, at: Placement, due: Due) -> Steps:
+        skip = f"Skipping {self.name} plugin '{at.plugin.name}'. {due.why} {due.blocker}"
+        return Steps([_skip(f"{self.name}:{at.plugin.name}", f"{skip} To go on, {due.steps}, then run 'gardenia host setup' again.")])
+
+
+class MarketplaceAdapter(ClientAdapter):
+    """A client that installs a plugin from a marketplace registered under the plugin's name.
+
+    For the release channel that marketplace is gardenia's directory for the plugin. The client reads it in place, so
+    moving to the next release means rewriting the tag in it. Neither client changes the source of a marketplace that
+    is already registered, so a change of channel removes the marketplace and adds it again.
+    """
+
+    # The environment variable that moves the client's configuration directory.
+    home_variable = ""
+    marketplace_list_args = ("plugin", "marketplace", "list", "--json")
+    # How the sources start that the client refuses to register as a marketplace.
+    unregistrable: tuple[str, ...] = ()
+    # The file beside the marketplace that notes a switch until it is finished.
+    switch_file = ""
+
+    def outside_projects(self, env: Mapping[str, str]) -> tuple[str | None, Mapping[str, str]]:
+        # Both clients merge the settings of the project they run in: they list that project's enabled state, and Claude
+        # Code's marketplace remove also edits the project's settings.
+        configured = env.get(self.home_variable, "")
+        if configured and not os.path.isabs(configured):
+            env = {**env, self.home_variable: os.path.abspath(configured)}
+        return os.sep, env
+
+    def read_registrations(
+        self, path: str, *, env: Mapping[str, str], cwd: str | None, findings: list[Finding]
+    ) -> tuple[dict[str, Registration] | None, str]:
+        payload, error, command = self._read_list(
+            path, self.marketplace_list_args, None, "marketplaces", env=env, cwd=cwd, findings=findings
+        )
+        if error is not None:
+            return None, command
+        entries = self._marketplaces_of(payload)
+        if not isinstance(entries, list) or not all(
+            isinstance(item, dict) and isinstance(item.get("name"), str) for item in entries
+        ):
+            message = f"Unexpected JSON structure from '{command}' (expected a list of named marketplaces)."
+            findings.append(self._unreadable(command, message))
+            return None, command
+        return {item["name"]: self._registration(item) for item in entries}, command
+
+    def _marketplaces_of(self, payload: Any) -> Any:
+        raise NotImplementedError
+
+    def _registration(self, item: Mapping[str, Any]) -> Registration:
+        raise NotImplementedError
+
+    def _marketplace_text(self, pkg: str, release: Release | None) -> str:
+        """Return the marketplace file that offers the plugin at a release, or offers nothing."""
+
+        raise NotImplementedError
+
+    def recorded_release(self, directory: Path) -> Release | None:
+        payload = read_json(directory / self.release_file)
+        try:
+            source = payload["plugins"][0]["source"]
+            url, tag = source["url"], source["ref"]
+        except (KeyError, IndexError, TypeError):
+            return None
+        return Release(url, tag) if isinstance(url, str) and isinstance(tag, str) else None
+
+    def registered_channel(self, at: Placement) -> str | None:
+        if at.registration is None:
+            return None
+        return RELEASE_CHANNEL if self._is_ours(at) else "other"
+
+    def _is_ours(self, at: Placement) -> bool:
+        directory = at.registration.directory if at.registration is not None else None
+        return directory is not None and os.path.realpath(directory) == os.path.realpath(at.directory)
+
+    def due(self, at: Placement) -> Due | None:
+        due = self._channel_due(at)
+        if self._unfinished_switch(at) is None or (due is not None and (due.move == "switch" or due.blocker)):
+            return due
+        return self._unfinished_due(at, due)
+
+    def _unfinished_due(self, at: Placement, due: Due | None) -> Due | None:
+        """Say what finishes a switch that stopped after the marketplace was changed. due is what is wanted otherwise."""
+
+        raise NotImplementedError
+
+    def _channel_due(self, at: Placement) -> Due | None:
+        ours = self._is_ours(at)
+        if at.release is None and not ours:
+            return None
+        unmanaged = self._unmanaged(at)
+        if unmanaged is not None:
+            return unmanaged
+        recorded = self.recorded_release(at.directory)
+        installed = bool(at.state.get("installed"))
+        why = ""
+        if at.release is None:
+            given = f" at {recorded.tag}" if recorded else ""
+            why = f"{self._subject(at)} is still registered to gardenia's release marketplace{given}, not to {at.plugin.source}."
+        elif at.registration is not None and not ours:
+            why = f"{self._subject(at)} is registered to {at.registration.source}, not to its release {at.release.tag}."
+        elif installed and at.registration is None:
+            why = f"{self._subject(at)} has no registered marketplace, so it does not follow its release {at.release.tag}."
+        elif installed and recorded is not None and not same_repository(recorded.url, at.release.url):
+            why = f"{self._subject(at)} is a release of {recorded.url}, not of {at.release.url}."
+        if why:
+            blocker, steps = self._switch_blocker(at)
+            return Due("switch", why, blocker, steps)
+        if not installed:
+            return Due("install")
+        gap = self._release_gap(at, recorded)
+        if not gap:
+            return Due("keep")
+        blocker, steps = self._refresh_blocker(at)
+        return Due("refresh", gap, blocker, steps)
+
+    def _unmanaged(self, at: Placement) -> Due | None:
+        """Say why setup leaves the listed copy alone, when it is not the copy that setup manages."""
+
+        return None
+
+    def _switch_blocker(self, at: Placement) -> tuple[str, str]:
+        """Return why the marketplace must not be removed, and what the user can do, or two empty strings."""
+
+        source = marketplace_source(at.plugin)
+        if at.release is None and source.startswith(self.unregistrable):
+            return (
+                f"Setup does not switch it, because {self.label} cannot register '{source}' as a marketplace.",
+                "give the plugin a 'source' that it can, such as user@host:path",
+            )
+        if at.bystanders:
+            names = ", ".join(self._copy_label(copy) for copy in at.bystanders)
+            steps = " and ".join(self._uninstall_step(copy) for copy in at.bystanders)
+            return (
+                f"Setup does not switch it, because removing its marketplace would also remove {names}, which setup "
+                "does not manage.",
+                steps,
+            )
+        return self._refresh_blocker(at)
+
+    def _refresh_blocker(self, at: Placement) -> tuple[str, str]:
+        """Return why a new release must not be installed over the copy, and what the user can do, or two empty strings."""
+
+        return "", ""
+
+    def _copy_label(self, copy: Mapping[str, Any]) -> str:
+        return f"'{copy['id']}'"
+
+    def _uninstall_step(self, copy: Mapping[str, Any]) -> str:
+        raise NotImplementedError
+
+    def _unfinished_switch(self, at: Placement) -> Mapping[str, Any] | None:
+        """Return the note that a switch leaves until it is finished: whether the plugin was disabled before it."""
+
+        note = read_json(at.directory / self.switch_file)
+        return note if isinstance(note, dict) and isinstance(note.get("disabled"), bool) else None
+
+    def _unfinished_why(self, at: Placement) -> str:
+        return f"{self._subject(at)} is not installed again yet, because a switch of its channel stopped."
+
+    def _add_switch_note(self, steps: Steps, at: Placement, note: Mapping[str, Any]) -> None:
+        """Keep the note of a switch, or with an empty one say that the switch is finished."""
+
+        pkg = at.plugin.name
+        if note == self._unfinished_switch(at):
+            return
+        what = "is being switched" if note else "was switched"
+        steps.add(
+            _write(
+                f"{self.name}:{pkg}",
+                f"Note that the channel of {self.label} plugin '{pkg}@{pkg}' {what}.",
+                at.directory / self.switch_file,
+                json_text(note),
+            )
+        )
+
+    def _add_marketplace_file(self, steps: Steps, at: Placement) -> None:
+        """Point gardenia's marketplace at the wanted release, unless it names that release already."""
+
+        if at.release is None or self.recorded_release(at.directory) == at.release:
+            return
+        pkg, path = at.plugin.name, at.directory / self.release_file
+        steps.marketplace = (path, self._marketplace_text(pkg, None))
+        steps.add(
+            _write(
+                f"{self.name}:{pkg}",
+                f"Point gardenia's {self.label} marketplace for '{pkg}' at release {at.release.tag} of {at.release.url}.",
+                path,
+                self._marketplace_text(pkg, at.release),
+            )
+        )
+
 
 def _preferred_claude_copy(entries: list[Any], pkg: str) -> Mapping[str, Any] | None:
     # The copy the Claude Code state reports, as it was before the adapters: a copy whose name part is pkg, preferring
@@ -363,6 +707,10 @@ def _preferred_claude_copy(entries: list[Any], pkg: str) -> Mapping[str, Any] | 
     )
 
 
+def _at_release(at: Placement) -> str:
+    return f" {at.release.tag}" if at.release is not None else ""
+
+
 def _claude_copy_note(copy: Mapping[str, Any], plugin_id: str) -> str:
     # Names the copy by its own id, scope, and version, and says which copy setup manages.
     scope = f"{copy['scope']} scope" if copy.get("scope") else "no scope reported"
@@ -374,7 +722,7 @@ def _claude_copy_note(copy: Mapping[str, Any], plugin_id: str) -> str:
     )
 
 
-class ClaudeAdapter(ClientAdapter):
+class ClaudeAdapter(MarketplaceAdapter):
     """Claude Code: plugins from claude plugin list --json. Setup manages only the name@name copy in the user scope."""
 
     name = "claude"
@@ -382,6 +730,11 @@ class ClaudeAdapter(ClientAdapter):
     entry_key = "id"
     entry_shape = NAME_AT_MARKETPLACE
     entry_expected = "name@marketplace with no whitespace"
+    home_variable = "CLAUDE_CONFIG_DIR"
+    release_file = ".claude-plugin/marketplace.json"
+    unregistrable = ("ssh://", "file://")
+    switch_file = "claude.json"
+    switch_warning = "Claude Code deletes the plugin's saved options and data in this switch"
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:
         # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
@@ -504,6 +857,156 @@ class ClaudeAdapter(ClientAdapter):
             actions.append(_skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date."))
         return actions, []
 
+    def _marketplaces_of(self, payload: Any) -> Any:
+        return payload
+
+    def _registration(self, item: Mapping[str, Any]) -> Registration:
+        directory = optional_path(item.get("path"))
+        source = optional_text(item.get("repo")) or optional_text(item.get("url")) or directory or "another source"
+        ref = optional_text(item.get("ref"))
+        return Registration(directory, f"{source} at {ref}" if ref else source)
+
+    def _marketplace_text(self, pkg: str, release: Release | None) -> str:
+        source = {"source": "url", "url": release.url, "ref": release.tag} if release else None
+        return json_text(
+            {
+                "name": pkg,
+                "description": f"The release of {pkg} that gardenia host setup installs.",
+                "owner": {"name": "gardenia"},
+                "plugins": [{"name": pkg, "source": source}] if source else [],
+            }
+        )
+
+    def bystanders(self, entries: list[Any], pkg: str) -> tuple[Mapping[str, Any], ...]:
+        # Removing a marketplace uninstalls every plugin from it, in every scope and in every project.
+        copies = (self._copy(item) for item in entries if item["id"].partition("@")[2] == pkg)
+        return tuple(copy for copy in copies if not self.refreshes(copy, pkg))
+
+    def _copy_label(self, copy: Mapping[str, Any]) -> str:
+        scope = f"{copy['scope']} scope" if copy["scope"] else "no scope reported"
+        return f"'{copy['id']}' ({scope}{', in ' + copy['project_path'] if copy['project_path'] else ''})"
+
+    def _uninstall_step(self, copy: Mapping[str, Any]) -> str:
+        scope, identifier = copy["scope"], copy["id"]
+        if scope not in ("user", "project", "local"):
+            return f"remove the copy of {identifier} with {scope + ' scope' if scope else 'no reported scope'} yourself"
+        step = f"run 'claude plugin uninstall {identifier} --scope {scope}'"
+        return step if scope == "user" else f"{step} in {copy['project_path'] or 'the project that uses it'}"
+
+    def _unmanaged(self, at: Placement) -> Due | None:
+        pkg, state = at.plugin.name, at.state
+        if not state.get("installed") or self.refreshes(state, pkg):
+            return None
+        listed = {"project_path": None, **state}
+        copy = next((c for c in at.bystanders if (c["id"], c["scope"]) == (state["id"], state["scope"])), listed)
+        note = _claude_copy_note(state, f"{pkg}@{pkg}")
+        return Due("keep", note, "It does not follow the plugin's channel.", self._uninstall_step(copy))
+
+    def _managed(self, at: Placement) -> Placement:
+        # An unfinished switch has removed the copy that setup manages, so another copy that is listed now is not it.
+        listed = at.state.get("installed") and not self.refreshes(at.state, at.plugin.name)
+        if listed and self._unfinished_switch(at) is not None:
+            return replace(at, state={"installed": False, "enabled": False, "version": None, "scope": None})
+        return at
+
+    def due(self, at: Placement) -> Due | None:
+        return super().due(self._managed(at))
+
+    def _unfinished_due(self, at: Placement, due: Due | None) -> Due | None:
+        # The plugin went with its marketplace, so a copy that is listed was installed again.
+        return due if at.state.get("installed") else Due("install", self._unfinished_why(at))
+
+    def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
+        at = self._managed(at)
+        pkg = at.plugin.name
+        component, plugin_id = f"claude:{pkg}", f"{pkg}@{pkg}"
+        due = self.due(at)
+        if due is not None and due.blocker:
+            return self._blocked(at, due)
+        installed = bool(at.state.get("installed"))
+        enabled = bool(at.state.get("enabled"))
+        switching = due is not None and due.move == "switch"
+        # A switch removes the plugin, and with it the disabled state. Both are noted first, for the run that finishes a
+        # switch that stopped.
+        note = self._unfinished_switch(at)
+        if switching and installed:
+            note = {"disabled": not enabled}
+        stays_disabled = note is not None and note["disabled"]
+        steps = Steps()
+        if due is None:
+            state = {**at.state, "enabled": enabled or stays_disabled}
+            steps.actions, _staged = self.plan_plugin(at.plugin, state, needs_refresh=needs_refresh)
+        else:
+            if note is not None:
+                self._add_switch_note(steps, at, note)
+            if due.move != "keep":
+                self._add_marketplace_file(steps, at)
+            if switching:
+                steps.removal = steps.add(self._removal(at))
+            if switching or at.registration is None:
+                source = str(at.directory) if at.release is not None else marketplace_source(at.plugin)
+                steps.add(
+                    _command(component, f"Register Claude Code marketplace '{source}'.", ["claude", "plugin", "marketplace", "add", source])
+                )
+            elif due.move != "keep":
+                steps.add(
+                    _command(component, f"Refresh Claude Code marketplace '{pkg}'.", ["claude", "plugin", "marketplace", "update", pkg])
+                )
+            if switching or not installed:
+                steps.install = steps.add(
+                    _command(
+                        component,
+                        f"Install Claude Code user plugin '{plugin_id}'{_at_release(at)}.",
+                        ["claude", "plugin", "install", plugin_id, "--scope", "user"],
+                    )
+                )
+            elif due.move == "refresh":
+                steps.install = steps.add(
+                    _command(
+                        component,
+                        f"Move Claude Code user plugin '{plugin_id}' to its release{_at_release(at)}.",
+                        ["claude", "plugin", "update", plugin_id, "--scope", "user"],
+                    )
+                )
+        if stays_disabled and (enabled or switching or not installed):
+            steps.add(
+                _command(
+                    component,
+                    f"Disable Claude Code plugin '{plugin_id}' again, as it was before the switch.",
+                    ["claude", "plugin", "disable", plugin_id, "--scope", "user"],
+                )
+            )
+        elif due is not None and installed and not enabled and not stays_disabled:
+            steps.add(
+                _command(
+                    component,
+                    f"Enable Claude Code plugin '{plugin_id}'.",
+                    ["claude", "plugin", "enable", plugin_id, "--scope", "user"],
+                )
+            )
+        if note is not None:
+            self._add_switch_note(steps, at, {})
+        if not steps.actions:
+            steps.add(_skip(component, f"Claude Code plugin '{plugin_id}' is at its release{_at_release(at)}."))
+        return steps
+
+    def _removal(self, at: Placement) -> PlannedAction:
+        pkg = at.plugin.name
+        component, plugin_id = f"claude:{pkg}", f"{pkg}@{pkg}"
+        loss = "and deletes the plugin's saved options and data"
+        if at.registration is None:
+            return _command(
+                component,
+                f"Uninstall Claude Code plugin '{plugin_id}', whose marketplace is gone. Claude Code removes the plugin {loss}.",
+                ["claude", "plugin", "uninstall", plugin_id, "--scope", "user"],
+            )
+        consequence = f" With it, Claude Code uninstalls '{plugin_id}' {loss}." if at.state.get("installed") else ""
+        return _command(
+            component,
+            f"Remove Claude Code marketplace '{pkg}' ({at.registration.source}) to change its source.{consequence}",
+            ["claude", "plugin", "marketplace", "remove", pkg],
+        )
+
 
 class AgyAdapter(ClientAdapter):
     """Antigravity (agy): one copy of each plugin, read from agy plugin list --json."""
@@ -513,6 +1016,7 @@ class AgyAdapter(ClientAdapter):
     entry_key = "name"
     entry_shape = BARE_NAME
     entry_expected = "a name with no whitespace or @"
+    release_file = "agy.json"
 
     def copies(self, entries: list[Any], pkg: str) -> list[dict[str, Any]]:
         # Antigravity keeps one copy of each plugin. Its name is compared without regard to case, for the removal guard.
@@ -606,8 +1110,91 @@ class AgyAdapter(ClientAdapter):
             )
         return actions, staged
 
+    def recorded_release(self, directory: Path) -> Release | None:
+        payload = read_json(directory / self.release_file)
+        url, tag = (payload.get("url"), payload.get("tag")) if isinstance(payload, dict) else (None, None)
+        return Release(url, tag) if isinstance(url, str) and isinstance(tag, str) else None
 
-class CodexAdapter(ClientAdapter):
+    def registered_channel(self, at: Placement) -> str | None:
+        if not at.state.get("installed"):
+            return None
+        return RELEASE_CHANNEL if self.recorded_release(at.directory) is not None else "other"
+
+    def due(self, at: Placement) -> Due | None:
+        recorded = self.recorded_release(at.directory)
+        if at.release is None and recorded is None:
+            return None
+        if not at.state.get("installed"):
+            return Due("install")
+        if at.release is None:
+            assert recorded is not None
+            return Due("switch", f"{self._subject(at)} is still at release {recorded.tag}, not at {at.plugin.source}.")
+        if recorded is None:
+            return Due("switch", f"{self._subject(at)} was not installed from a release, so it may not be {at.release.tag}.")
+        if not same_repository(recorded.url, at.release.url):
+            return Due("switch", f"{self._subject(at)} is a release of {recorded.url}, not of {at.release.url}.")
+        gap = self._release_gap(at, recorded)
+        return Due("refresh", gap) if gap else Due("keep")
+
+    def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
+        pkg = at.plugin.name
+        component = f"agy:{pkg}"
+        due = self.due(at)
+        if due is None:
+            return Steps(*self.plan_plugin(at.plugin, at.state, needs_refresh=needs_refresh))
+        disabled = bool(at.state.get("installed")) and not at.state.get("enabled")
+        steps = Steps()
+        if due.move != "keep":
+            # Antigravity installs over the copy it has, so the plugin is never gone, not even when the install fails.
+            self._add_install(steps, at)
+        if disabled:
+            verb = "disable" if due.move == "switch" else "enable"
+            again = " again, as it was before the switch" if due.move == "switch" else ""
+            steps.add(
+                _command(component, f"{verb.capitalize()} Antigravity plugin '{pkg}'{again}.", ["agy", "plugin", verb, pkg])
+            )
+        if due.move != "keep":
+            # Last, so that a run that stops before it starts over from the same state.
+            record = {"url": at.release.url, "tag": at.release.tag} if at.release is not None else {}
+            what = f"release {at.release.tag}" if at.release is not None else "no release"
+            steps.add(
+                _write(
+                    component,
+                    f"Record that Antigravity plugin '{pkg}' is at {what}.",
+                    at.directory / self.release_file,
+                    json_text(record),
+                )
+            )
+        if not steps.actions:
+            steps.add(_skip(component, f"Antigravity plugin '{pkg}' is at its release{_at_release(at)}."))
+        return steps
+
+    def _add_install(self, steps: Steps, at: Placement) -> None:
+        pkg = at.plugin.name
+        component = f"agy:{pkg}"
+        if at.release is None and not agy_needs_git_staging(at.plugin.source):
+            url = agy_source(at.plugin)
+            steps.add(_command(component, f"Install Antigravity plugin '{pkg}' from {url}.", ["agy", "plugin", "install", url]))
+            return
+        stage = "<temporary checkout>/repo"
+        source = agy_git_clone_url(at.plugin) if at.release is None else at.release.url
+        branch = [] if at.release is None else ["--branch", at.release.tag]
+        clone = steps.add(
+            _command(
+                component,
+                f"Shallow-clone{_at_release(at)} of the source for Antigravity plugin '{pkg}' into a temporary checkout."
+                if at.release is not None
+                else f"Shallow-clone the source for Antigravity plugin '{pkg}' into a temporary checkout.",
+                ["git", "clone", "--depth", "1", *branch, source, stage],
+            )
+        )
+        install = steps.add(
+            _command(component, f"Install Antigravity plugin '{pkg}' from the temporary checkout.", ["agy", "plugin", "install", stage])
+        )
+        steps.staged.append((clone, install, pkg))
+
+
+class CodexAdapter(MarketplaceAdapter):
     """Codex: plugin state from codex plugin list --json --disable remote_plugin, whose installed and available arrays
     name marketplaces. The plain list is read only when that command exits non-zero."""
 
@@ -621,6 +1208,10 @@ class CodexAdapter(ClientAdapter):
     # not know the feature exits non-zero, and the plain list is read instead.
     list_args = ("plugin", "list", "--json", "--disable", "remote_plugin")
     list_fallback_args = ("plugin", "list", "--json")
+    home_variable = "CODEX_HOME"
+    release_file = ".agents/plugins/marketplace.json"
+    switch_file = "codex.json"
+    unregistrable = ("file://",)
 
     def _entries_of(self, payload: Any) -> Any | None:
         if not isinstance(payload, dict):
@@ -645,8 +1236,9 @@ class CodexAdapter(ClientAdapter):
         findings: list[Finding],
         specs: Sequence[PluginSpec],
         listings: PluginListings | None = None,
+        cwd: str | None = None,
     ) -> tuple[dict[str, dict[str, Any]], str | None]:
-        entries, error, _command = self.plugin_listing(path, env, findings, listings)
+        entries, error, _command = self.plugin_listing(path, env, findings, listings, cwd)
         if entries is None:
             return {}, error
         states: dict[str, dict[str, Any]] = {}
@@ -756,6 +1348,105 @@ class CodexAdapter(ClientAdapter):
                 _skip(component, f"Codex plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date.")
             )
         return actions, []
+
+    def _marketplaces_of(self, payload: Any) -> Any:
+        return payload.get("marketplaces") if isinstance(payload, dict) else None
+
+    def _registration(self, item: Mapping[str, Any]) -> Registration:
+        registered = item.get("marketplaceSource")
+        source = optional_path(registered.get("source")) if isinstance(registered, dict) else None
+        local = isinstance(registered, dict) and registered.get("sourceType") == "local"
+        return Registration(source if local else None, source or "another source")
+
+    def _marketplace_text(self, pkg: str, release: Release | None) -> str:
+        source = {"source": "url", "url": release.url, "ref": release.tag} if release else None
+        entry = {
+            "name": pkg,
+            "source": source,
+            "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+            "category": "Productivity",
+        }
+        return json_text({"name": pkg, "plugins": [entry] if source else []})
+
+    def broken_releases(self, error: str, root: Path) -> list[str]:
+        # Codex lists no plugin at all while the file of any registered directory is missing or invalid, and its error
+        # names each such directory, with symbolic links resolved.
+        roots = "|".join(re.escape(path) for path in {str(root), os.path.realpath(root)})
+        names = re.findall(rf"(?:{roots})/([A-Za-z0-9][A-Za-z0-9._-]*)", error)
+        return list(dict.fromkeys(names))
+
+    def plan_repair(self, pkg: str, directory: Path) -> PlannedAction:
+        return _write(
+            f"codex:{pkg}",
+            f"Restore gardenia's Codex marketplace for '{pkg}', without which Codex cannot list any plugin. Then run "
+            "'gardenia host setup' again for the plugins themselves.",
+            directory / self.release_file,
+            self._marketplace_text(pkg, None),
+        )
+
+    def bystanders(self, entries: Any, pkg: str) -> tuple[Mapping[str, Any], ...]:
+        # Codex keeps the files of a plugin whose marketplace is removed, but no longer lists or loads the plugin.
+        return tuple(
+            plugin_copy(item["pluginId"], "user", item.get("version"), item.get("enabled", True), None)
+            for item in entries["installed"]
+            if item["pluginId"].partition("@")[2] == pkg and item["pluginId"] != f"{pkg}@{pkg}"
+        )
+
+    def _uninstall_step(self, copy: Mapping[str, Any]) -> str:
+        return f"run 'codex plugin remove {copy['id']}'"
+
+    def _refresh_blocker(self, at: Placement) -> tuple[str, str]:
+        if not at.state.get("installed") or at.state.get("enabled"):
+            return "", ""
+        plugin_id = f"{at.plugin.name}@{at.plugin.name}"
+        return (
+            f"Setup leaves it, because it is disabled and 'codex plugin add {plugin_id}', the only command that "
+            "installs another version, would enable it.",
+            f"set enabled = true under [plugins.\"{plugin_id}\"] in $CODEX_HOME/config.toml (~/.codex/config.toml by default)",
+        )
+
+    def _unfinished_due(self, at: Placement, due: Due | None) -> Due | None:
+        # Codex keeps the old copy of a plugin whose marketplace changes, and lists it again once the new one is there.
+        # Nothing it reports tells that copy from a new one, so the plugin is installed again.
+        return Due("refresh" if at.state.get("installed") else "install", self._unfinished_why(at), *self._refresh_blocker(at))
+
+    def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
+        pkg = at.plugin.name
+        component, plugin_id = f"codex:{pkg}", f"{pkg}@{pkg}"
+        due = self.due(at)
+        if due is None:
+            return Steps(self.plan_plugin(at.plugin, at.state, needs_refresh=needs_refresh)[0])
+        if due.blocker:
+            return self._blocked(at, due)
+        if due.move == "keep":
+            return Steps([_skip(component, f"Codex plugin '{plugin_id}' is at its release{_at_release(at)}.")])
+        steps = Steps()
+        # A disabled plugin is never switched here, because the install would enable it.
+        switching = due.move == "switch"
+        if switching:
+            self._add_switch_note(steps, at, {"disabled": False})
+        self._add_marketplace_file(steps, at)
+        registered = at.registration is not None
+        if switching and at.registration is not None:
+            steps.removal = steps.add(
+                _command(
+                    component,
+                    f"Remove Codex marketplace '{pkg}' ({at.registration.source}) to change its source.",
+                    ["codex", "plugin", "marketplace", "remove", pkg],
+                )
+            )
+            registered = False
+        if not registered:
+            source = str(at.directory) if at.release is not None else marketplace_source(at.plugin)
+            steps.add(
+                _command(component, f"Register Codex marketplace '{source}'.", ["codex", "plugin", "marketplace", "add", source])
+            )
+        steps.install = steps.add(
+            _command(component, f"Install Codex plugin '{plugin_id}'{_at_release(at)}.", ["codex", "plugin", "add", plugin_id])
+        )
+        if switching or self._unfinished_switch(at) is not None:
+            self._add_switch_note(steps, at, {})
+        return steps
 
 
 def marketplace_source(plugin: PluginSpec) -> str:

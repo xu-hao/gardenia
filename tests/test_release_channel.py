@@ -1,0 +1,979 @@
+"""The release channel of host plugins: its setting, the tag it chooses, and what setup and the check say about it.
+
+test_release_channel_states.py goes through every state of one client. The tests here cover one rule each.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any
+from unittest import mock
+
+import pytest
+
+from conftest import make_isolated_env
+from release_host import CLIENTS, GIT, PLUGIN, PLUGIN_ID, REPOSITORY, URL, ReleaseHost
+
+from gardenia import releases
+
+INSTALL = {
+    "claude": [
+        "claude plugin marketplace add <directory>",
+        f"claude plugin install {PLUGIN_ID} --scope user",
+    ],
+    "codex": ["codex plugin marketplace add <directory>", f"codex plugin add {PLUGIN_ID}"],
+    "agy": [f"git clone --depth 1 --branch v0.10.0 {URL} <checkout>", "agy plugin install <checkout>"],
+}
+REFRESH = {
+    "claude": [f"claude plugin marketplace update {PLUGIN}", f"claude plugin update {PLUGIN_ID} --scope user"],
+    "codex": [f"codex plugin add {PLUGIN_ID}"],
+    "agy": INSTALL["agy"],
+}
+SWITCH = {
+    "claude": [f"claude plugin marketplace remove {PLUGIN}", *INSTALL["claude"]],
+    "codex": [f"codex plugin marketplace remove {PLUGIN}", *INSTALL["codex"]],
+    "agy": INSTALL["agy"],
+}
+SWITCH_BACK = {
+    "claude": [
+        f"claude plugin marketplace remove {PLUGIN}",
+        f"claude plugin marketplace add {REPOSITORY}",
+        f"claude plugin install {PLUGIN_ID} --scope user",
+    ],
+    "codex": [
+        f"codex plugin marketplace remove {PLUGIN}",
+        f"codex plugin marketplace add {REPOSITORY}",
+        f"codex plugin add {PLUGIN_ID}",
+    ],
+    "agy": [f"agy plugin install https://github.com/{REPOSITORY}"],
+}
+
+
+def on_default_branch(tmp_path: Path, client: str, **options: Any) -> ReleaseHost:
+    """A host that gardenia set up without the setting, and that has the setting now."""
+
+    host = ReleaseHost(tmp_path, client, channel=None, **options)
+    host.setup()
+    assert host.code == 0 and host.content() == "head"
+    host.set_channel("release")
+    return host
+
+
+# Without the setting.
+
+TODAY = {
+    "claude": {
+        "list": ["claude plugin list --json"],
+        "absent": [f"claude plugin marketplace add {REPOSITORY}", f"claude plugin install {PLUGIN_ID} --scope user"],
+        "current": [],
+        "upgrade": [f"claude plugin marketplace update {PLUGIN}", f"claude plugin update {PLUGIN_ID} --scope user"],
+        "disabled": [f"claude plugin enable {PLUGIN_ID} --scope user"],
+    },
+    "codex": {
+        "list": ["codex plugin list --json --disable remote_plugin"],
+        "absent": [f"codex plugin marketplace add {REPOSITORY}", f"codex plugin add {PLUGIN_ID}"],
+        "current": [],
+        "upgrade": [f"codex plugin marketplace upgrade {PLUGIN}", f"codex plugin add {PLUGIN_ID}"],
+        "disabled": [],
+    },
+    "agy": {
+        "list": ["agy plugin list --json"],
+        "absent": [f"agy plugin install https://github.com/{REPOSITORY}"],
+        "current": [],
+        "upgrade": [f"agy plugin uninstall {PLUGIN}", f"agy plugin install https://github.com/{REPOSITORY}"],
+        "disabled": [f"agy plugin enable {PLUGIN}"],
+    },
+}
+
+
+@pytest.mark.parametrize("channel", [None, "default-branch"])
+@pytest.mark.parametrize("state", ["absent", "current", "upgrade", "disabled"])
+@pytest.mark.parametrize("client", CLIENTS)
+def test_without_the_release_channel_setup_runs_the_commands_it_always_ran(
+    tmp_path: Path, client: str, state: str, channel: str | None
+) -> None:
+    host = ReleaseHost(tmp_path, client, channel=channel)
+    if state != "absent":
+        host.setup()
+        host.copy()["enabled"] = state != "disabled"
+
+    host.setup(*(["--upgrade"] if state == "upgrade" else []))
+
+    assert host.code == 0
+    tools = ["uv tool install --upgrade howhard", "uv tool install --upgrade agroute"] if state == "upgrade" else []
+    reads = ["howhard --version", "agr --version", *TODAY[client]["list"], f"{client} --version"]
+    assert [entry["line"] for entry in host.log] == [*reads, *tools, *TODAY[client][state]]
+    assert {entry["cwd"] for entry in host.log} == {str(host.cwd)}
+    assert not host.directory.exists()
+
+
+# The setting.
+
+
+def channels(host: ReleaseHost) -> dict[str, str]:
+    return {name: plugin["channel"] for name, plugin in host.check()["host"]["plugins"].items()}
+
+
+@pytest.mark.parametrize(
+    "host_wide, entry, expected",
+    [
+        (None, "", "default-branch"),
+        (None, 'channel = "release"', "release"),
+        (None, 'channel = "default-branch"', "default-branch"),
+        ("default-branch", 'channel = "release"', "release"),
+        ("release", "", "release"),
+        ("release", 'channel = "default-branch"', "default-branch"),
+        ("release", 'channel = "release"', "release"),
+    ],
+)
+def test_a_plugin_entry_overrides_the_host_wide_channel(
+    tmp_path: Path, host_wide: str | None, entry: str, expected: str
+) -> None:
+    host = ReleaseHost(tmp_path, channel=host_wide, entry=f'source = "{REPOSITORY}"\n{entry}')
+    host.builtins["howhard"] += f"\n{entry}"
+    host.write_config()
+
+    found = channels(host)
+
+    assert found[PLUGIN] == found["howhard"] == expected
+    assert found["agrein"] == (host_wide or "default-branch")
+    assert host.check()["host"]["config"]["plugin_channel"] == (host_wide or "default-branch")
+    host.setup()
+    assert host.content() == ("v0.10.0" if expected == "release" else "head")
+
+
+@pytest.mark.parametrize("value", ['"stable"', '"Release"', '""', "true", "1", '["release"]'])
+@pytest.mark.parametrize("place", ["plugin_channel", "channel"])
+def test_any_other_channel_is_a_configuration_error_before_anything_runs(tmp_path: Path, place: str, value: str) -> None:
+    host = ReleaseHost(tmp_path, channel=None)
+    if place == "plugin_channel":
+        host.tools = f"plugin_channel = {value}"
+    else:
+        host.entry += f"\nchannel = {value}"
+    host.write_config()
+
+    host.run("host", "setup", "--clients", "claude")
+
+    assert host.code == 2 and host.log == []
+    label = "'plugin_channel'" if place == "plugin_channel" else f"'channel' for plugin '{PLUGIN}'"
+    assert f"{label} must be one of: default-branch, release; got " in host.err
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+@pytest.mark.parametrize("entry, code", [("", 0), ('channel = "default-branch"', 0), ('channel = "release"', 2)])
+def test_a_local_plugin_keeps_its_path_and_has_no_release(tmp_path: Path, client: str, entry: str, code: int) -> None:
+    checkout = tmp_path / "checkout"
+    for name in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json", "plugin.json"):
+        (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+        plugin = {"name": PLUGIN, "source": "./", "policy": {}, "category": "x"}
+        text = {"name": PLUGIN, "version": "0.1.0"} if name == "plugin.json" else {
+            "name": PLUGIN, "owner": {"name": "x"}, "plugins": [plugin]
+        }
+        (checkout / name).write_text(json.dumps(text), encoding="utf-8")
+    host = ReleaseHost(tmp_path, client, entry=f'source = "{checkout}"\n{entry}')
+
+    host.run("host", "setup", "--clients", client)
+
+    assert host.code == code
+    if code == 2:
+        assert host.log == []
+        assert f"plugin '{PLUGIN}' cannot set channel = \"release\": its source is a local path" in host.err
+        return
+    assert host.content() == "local"
+    assert not any(line.startswith("git ls-remote") for line in (entry["line"] for entry in host.log))
+    assert channels(host)[PLUGIN] == "local"
+
+
+# Which tag.
+
+
+@pytest.mark.parametrize(
+    "tags, wanted",
+    [
+        (("v0.9.0", "v0.10.0"), "v0.10.0"),
+        (("v0.10.0", "v0.9.0"), "v0.10.0"),
+        (("v1.0.0", "v1.1.0-rc.1", "v2.0.0-alpha"), "v1.0.0"),
+        (("v1.0.0", "1.2.0", "v1.3", "v01.4.0", "v1.5.0+build.1", "release-v1.6.0", "vendor/v1.7.0", "V1.8.0"), "v1.0.0"),
+        (("v1.0.0-rc.1", "nightly"), None),
+        ((), None),
+    ],
+)
+@pytest.mark.parametrize("client", CLIENTS)
+def test_the_newest_stable_tag_is_wanted(tmp_path: Path, client: str, tags: tuple[str, ...], wanted: str | None) -> None:
+    host = ReleaseHost(tmp_path, client, tags=tags)
+
+    report = host.check()["host"]["plugins"][PLUGIN]
+    result = host.setup()
+
+    assert host.code == 0
+    assert report["wanted_tag"] == host.content() == host.recorded() == wanted
+    if wanted is None:
+        assert report["reason"] == "its repository has no vMAJOR.MINOR.PATCH tag"
+        assert host.commands == []
+        assert [action["kind"] for action in host.actions(result)] == ["skip"]
+
+
+def with_cli(host: ReleaseHost, version: str | None, index: tuple[str, ...] = ()) -> None:
+    host.state["binaries"][PLUGIN], host.state["index"][PLUGIN] = PLUGIN, list(index)
+    if version is not None:
+        host.add_cli(PLUGIN, version)
+    host.tools = f'[[tools]]\nname = "{PLUGIN}"\npackage = "{PLUGIN}"'
+    host.entry = f'source = "{REPOSITORY}"\ncli = "{PLUGIN}"'
+    host.write_config()
+
+
+@pytest.mark.parametrize(
+    "version, wanted, reason",
+    [
+        ("0.9.0", "v0.9.0", None),
+        ("0.9.7", "v0.9.0", None),
+        ("0.10.0-rc.1", "v0.9.0", None),
+        ("0.10.0", "v0.10.0", None),
+        ("0.11.0", "v0.10.0", None),
+        ("0.8.0", None, f"every release is above its CLI '{PLUGIN}' 0.8.0"),
+        ("unknown", None, f"the version of its CLI '{PLUGIN}' could not be read"),
+        (None, None, f"its CLI '{PLUGIN}' was not found on PATH"),
+    ],
+)
+def test_a_plugin_does_not_pass_its_linked_cli(
+    tmp_path: Path, version: str | None, wanted: str | None, reason: str | None
+) -> None:
+    host = ReleaseHost(tmp_path)
+    with_cli(host, version)
+
+    report = host.check()
+
+    assert report["host"]["plugins"][PLUGIN] == {
+        "source": REPOSITORY,
+        "channel": "release",
+        "wanted_tag": wanted,
+        "status": "unknown" if reason else "ok",
+        "reason": reason,
+    }
+    assert [finding["message"] for finding in host.findings(report, f"plugin:{PLUGIN}")] == (
+        [f"The release of plugin '{PLUGIN}' ({REPOSITORY}) is unknown, because {reason}."] if reason else []
+    )
+
+
+@pytest.mark.parametrize(
+    "version, args, index, installed, tag",
+    [
+        ("0.9.0", (), ("0.10.0",), "0.9.0", "v0.9.0"),
+        ("0.9.0", ("--upgrade",), ("0.10.0",), "0.10.0", "v0.10.0"),
+        # The package index can lag behind the tags, and the plugin waits for it.
+        ("0.8.0", ("--upgrade",), ("0.9.0",), "0.9.0", "v0.9.0"),
+        (None, (), ("0.9.0",), "0.9.0", "v0.9.0"),
+    ],
+)
+def test_the_release_follows_the_cli_that_this_run_leaves_installed(
+    tmp_path: Path, version: str | None, args: tuple[str, ...], index: tuple[str, ...], installed: str, tag: str
+) -> None:
+    host = ReleaseHost(tmp_path)
+    with_cli(host, version, index)
+
+    plan = host.setup("--dry-run", *args)
+    if version is None or args:
+        note = f"This run changes the {PLUGIN} CLI first, and then chooses the newest release that is not above it."
+        assert host.actions(plan)[0]["description"].endswith(note)
+        assert "release v0.10.0" in host.actions(plan)[0]["description"]
+    host.setup(*args)
+
+    assert host.code == 0
+    assert host.state["clis"][PLUGIN] == installed
+    assert host.content() == host.recorded() == tag
+
+
+def test_a_cli_change_promises_no_release_when_the_tags_are_unreadable(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    with_cli(host, "0.9.0", ("0.10.0",))
+    host.origin["unreadable"] = 3
+
+    skip = host.actions(host.setup("--upgrade", "--dry-run"))[0]["description"]
+
+    assert "the release of example-owner/demo is unknown" in skip and "This run changes" not in skip
+
+
+def test_a_cli_held_to_the_brokers_line_holds_its_plugin(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, platform="linux", entry="", channel=None)
+    host.builtins["agcoord"] = 'clients = ["claude"]\nchannel = "release"'
+    host.write_config()
+    host.add_origin("xu-hao/agcoord", "agcoord", ("v0.14.0", "v0.14.1", "v0.15.0"))
+    host.state["index"].update(portula=["0.2.0"], agcoord=["0.14.0", "0.14.1", "0.15.0"])
+    for name, version in (("agc", "0.14.0"), ("portula", "0.2.0")):
+        host.add_cli(name, version)
+    host.add_command("agcoord-broker")
+
+    plan = host.setup("--upgrade", "--dry-run")
+    assert "release v0.14.1" in host.actions(plan, "agcoord")[0]["description"]
+    host.setup("--upgrade")
+
+    assert host.code == 0, host.log
+    assert host.state["clis"]["agc"] == "0.14.1"
+    assert [copy["content"] for copy in host.state["claude"]["plugins"]] == ["v0.14.1"]
+    assert host.check()["host"]["plugins"]["agcoord"]["wanted_tag"] == "v0.14.1"
+
+
+def test_a_cli_that_does_not_run_here_holds_nothing_back(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, entry="")
+    host.builtins["agcoord"] = host.builtins["portula"] = 'clients = ["claude"]'
+    host.write_config()
+    host.add_origin("xu-hao/agcoord", "agcoord", ("v0.14.1", "v0.15.0"))
+
+    plugins = host.check()["host"]["plugins"]
+    host.setup()
+
+    assert plugins["agcoord"]["wanted_tag"] == "v0.15.0"
+    assert [plugins["portula"][key] for key in ("wanted_tag", "status", "reason")] == [None, "skipped", "platform-unsupported"]
+    assert [plugins["howhard"][key] for key in ("wanted_tag", "status", "reason")] == [None, "skipped", "no-inspected-client"]
+    assert [copy["content"] for copy in host.state["claude"]["plugins"]] == ["v0.15.0"]
+    text = host.run("host", "check", "--clients", "claude")
+    assert "agcoord=release (v0.15.0), howhard=release (no-inspected-client)" in text
+    assert "portula=release (platform-unsupported)" in text
+
+
+# When the tag cannot be read.
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_a_failed_tag_read_is_tried_again(tmp_path: Path, failures: int) -> None:
+    host = ReleaseHost(tmp_path)
+    host.origin["unreadable"] = failures
+
+    host.setup()
+
+    assert [entry["line"] for entry in host.log if "ls-remote" in entry["line"]] == [f"git ls-remote --tags {URL}"] * (failures + 1)
+    assert host.content() == "v0.10.0"
+
+
+@pytest.mark.parametrize("cause", ["fails", "hangs", "no-git"])
+@pytest.mark.parametrize("installed", [None, "default-branch", "release"])
+@pytest.mark.parametrize("client", CLIENTS)
+def test_an_unreadable_tag_leaves_the_plugin_as_it_is(
+    tmp_path: Path, client: str, installed: str | None, cause: str
+) -> None:
+    host = ReleaseHost(tmp_path, client, channel=installed)
+    if installed is not None:
+        host.setup()
+    host.set_channel("release")
+    before = host.snapshot()
+    command = f"git ls-remote --tags {URL}"
+    if cause == "no-git":
+        (host.bin / "git").unlink()
+        reason, remedy = "git was not found on PATH", "Install git."
+    else:
+        host.fail("git ls-remote", "fail" if cause == "fails" else "hang", times=100)
+        detail = "git: the test made this command fail" if cause == "fails" else "Command timed out after 15.0s"
+        reason, remedy = f"'{command}' failed 3 times: {detail}", f"Run '{command}' to see why."
+
+    result = host.setup("--upgrade") if installed else host.setup()
+
+    assert host.code == 0
+    assert [entry["line"] for entry in host.log].count(command) == (0 if cause == "no-git" else 3)
+    assert not any(PLUGIN in line for line in host.commands)
+    assert host.snapshot() == before
+    assert [(action["status"], action["description"]) for action in host.actions(result)] == [
+        (
+            "skipped",
+            f"Skipping {client} plugin '{PLUGIN}': the release of {REPOSITORY} is unknown, because {reason}. "
+            f"Setup leaves the plugin as it is. {remedy}",
+        )
+    ]
+    report = host.check()
+    plugin = report["host"]["plugins"][PLUGIN]
+    assert (plugin["wanted_tag"], plugin["status"], plugin["reason"]) == (None, "unknown", reason)
+    assert host.findings(report, f"plugin:{PLUGIN}") == [
+        {
+            "scope": "host",
+            "severity": "warning",
+            "component": f"plugin:{PLUGIN}",
+            "message": f"The release of plugin '{PLUGIN}' ({REPOSITORY}) is unknown, because {reason}.",
+            "remediation": remedy,
+        }
+    ]
+    assert f"{PLUGIN}=release (unknown)" in host.run("host", "check", "--clients", client)
+
+
+def test_tags_are_read_without_a_prompt_outside_the_current_repository_with_bounded_retries(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    runs, pauses = [], []
+
+    def run_cmd(argv: list[str], **options: Any) -> Any:
+        runs.append((argv, options["cwd"], options["timeout"], options["env"]["GIT_TERMINAL_PROMPT"]))
+        return mock.Mock(ok=False, stderr="fatal:\n  no route.\n", stdout="", returncode=128)
+
+    with mock.patch.object(releases, "run_cmd", run_cmd), mock.patch.object(releases.time, "sleep", pauses.append):
+        read = releases.read_release_tags(URL, host.env)
+
+    assert runs == [(["git", "ls-remote", "--tags", URL], "/", 15.0, "0")] * 3
+    assert pauses == [1.0, 2.0]
+    assert read.problem == f"'git ls-remote --tags {URL}' failed 3 times: fatal: no route"
+
+
+def test_the_tags_of_a_real_repository(tmp_path: Path) -> None:
+    env, _home, _bin = make_isolated_env(tmp_path)
+    origin = tmp_path / "origin"
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    for args in (
+        ["init", "-q", str(origin)],
+        ["-C", str(origin), *identity, "commit", "-q", "--allow-empty", "-m", "first"],
+        ["-C", str(origin), "tag", "v0.9.0"],
+        ["-C", str(origin), *identity, "tag", "-a", "v0.10.0", "-m", "annotated"],
+        ["-C", str(origin), "tag", "v0.11.0-rc.1"],
+        ["-C", str(origin), "branch", "v0.12.0"],
+    ):
+        subprocess.run([GIT, *args], check=True, env=env)
+
+    read = releases.read_release_tags(origin.as_uri(), env)
+
+    assert sorted(read.tags) == ["v0.10.0", "v0.9.0"] and read.problem == ""
+    assert releases.newest_release_tag(read.tags) == "v0.10.0"
+
+
+# Where the release comes from.
+
+
+@pytest.mark.parametrize(
+    "source, url",
+    [
+        (REPOSITORY, URL),
+        (f"{REPOSITORY}.git", URL),
+        (f"https://git.example.com/{REPOSITORY}.git", f"https://git.example.com/{REPOSITORY}.git"),
+        (f"git+https://git.example.com/{REPOSITORY}.git", f"https://git.example.com/{REPOSITORY}.git"),
+        (f"ssh://git@git.example.com/{REPOSITORY}.git", f"ssh://git@git.example.com/{REPOSITORY}.git"),
+        (f"git@git.example.com:{REPOSITORY}.git", f"git@git.example.com:{REPOSITORY}.git"),
+        (f"file:///srv/git/{REPOSITORY}.git", f"file:///srv/git/{REPOSITORY}.git"),
+    ],
+)
+@pytest.mark.parametrize("client", CLIENTS)
+def test_every_kind_of_git_source_has_releases(tmp_path: Path, client: str, source: str, url: str) -> None:
+    host = ReleaseHost(tmp_path, client, entry=f'source = "{source}"')
+
+    host.setup()
+
+    assert host.code == 0 and host.content() == "v0.10.0"
+    assert f"git ls-remote --tags {url}" in [entry["line"] for entry in host.log]
+    if client == "agy":
+        assert host.commands[0] == f"git clone --depth 1 --branch v0.10.0 {url} <checkout>"
+        assert json.loads((host.directory / "agy.json").read_text(encoding="utf-8")) == {"url": url, "tag": "v0.10.0"}
+    elif client == "claude":
+        assert json.loads((host.directory / ".claude-plugin/marketplace.json").read_text(encoding="utf-8")) == {
+            "name": PLUGIN,
+            "description": f"The release of {PLUGIN} that gardenia host setup installs.",
+            "owner": {"name": "gardenia"},
+            "plugins": [{"name": PLUGIN, "source": {"source": "url", "url": url, "ref": "v0.10.0"}}],
+        }
+    else:
+        assert json.loads((host.directory / ".agents/plugins/marketplace.json").read_text(encoding="utf-8")) == {
+            "name": PLUGIN,
+            "plugins": [
+                {
+                    "name": PLUGIN,
+                    "source": {"source": "url", "url": url, "ref": "v0.10.0"},
+                    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                    "category": "Productivity",
+                }
+            ],
+        }
+
+
+def test_another_spelling_of_the_same_repository_is_not_another_source(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    host.setup()
+    host.entry = f'source = "git@github.com:{REPOSITORY}.git"'
+    host.write_config()
+
+    assert [action["kind"] for action in host.actions(host.setup())] == ["skip"]
+    assert host.findings(host.check()) == []
+    host.origin["tags"].append("v0.11.0")
+    host.setup()
+
+    assert host.commands == REFRESH["claude"]
+    assert f"git@github.com:{REPOSITORY}.git" in (host.directory / ".claude-plugin/marketplace.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "value, root", [(None, "home/.local/share"), ("relative/data", "home/.local/share"), ("~/data", "home/data"), ("", "home/.local/share")]
+)
+def test_the_directory_follows_xdg_data_home(tmp_path: Path, value: str | None, root: str) -> None:
+    host = ReleaseHost(tmp_path)
+    host.env.pop("XDG_DATA_HOME")
+    if value is not None:
+        host.env["XDG_DATA_HOME"] = value
+
+    host.setup()
+
+    directory = tmp_path / root / "gardenia" / "marketplaces" / PLUGIN
+    assert host.marketplace() == {"path": str(directory)}
+    assert (directory / ".claude-plugin" / "marketplace.json").is_file()
+
+
+# What setup plans.
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_opting_in_then_a_new_release_then_opting_out(tmp_path: Path, client: str) -> None:
+    host = on_default_branch(tmp_path, client)
+    host.state["claude"]["saved"] = {PLUGIN_ID: "options"}
+
+    host.setup()
+    assert (host.code, host.commands) == (0, SWITCH[client])
+    assert host.content() == host.recorded() == "v0.10.0"
+
+    host.state["claude"]["saved"] = {PLUGIN_ID: "new options"}
+    assert [action["kind"] for action in host.actions(host.setup("--upgrade"))] == ["skip"]
+
+    host.origin["tags"].append("v0.11.0")
+    finding = host.findings(host.check())[0]
+    assert finding["message"] == f"Plugin '{PLUGIN}' in client '{client}' is 0.10.0, older than its release v0.11.0."
+    assert finding["remediation"] == "gardenia host setup"
+    host.setup()
+    assert host.commands == [line.replace("v0.10.0", "v0.11.0") for line in REFRESH[client]]
+    assert host.content() == host.recorded() == "v0.11.0"
+    assert host.findings(host.check()) == []
+    assert host.state["claude"]["saved"] == {PLUGIN_ID: "new options"}
+
+    host.set_channel("default-branch")
+    assert "not " in host.findings(host.check())[0]["message"]
+    host.setup()
+    assert (host.code, host.commands) == (0, SWITCH_BACK[client])
+    assert host.content() == "head" and host.findings(host.check()) == []
+    host.setup()
+    assert host.commands == []
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_the_first_install_comes_from_the_release(tmp_path: Path, client: str) -> None:
+    host = ReleaseHost(tmp_path, client)
+    missing = host.findings(host.check())
+    assert [(finding["severity"], finding["remediation"]) for finding in missing] == [("error", "gardenia host setup")]
+
+    host.setup()
+
+    assert host.commands == INSTALL[client] and host.content() == "v0.10.0"
+
+
+def test_the_plan_says_what_claude_code_deletes_in_a_switch(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    reported = host.findings(host.check())
+    assert [(finding["message"], finding["remediation"]) for finding in reported] == [
+        (
+            f"Plugin '{PLUGIN}' in client 'claude' is registered to {REPOSITORY}, not to its release v0.10.0.",
+            "gardenia host setup  # Claude Code deletes the plugin's saved options and data in this switch",
+        )
+    ]
+
+    text = host.run("host", "setup", "--clients", "claude", "--dry-run")
+
+    assert (
+        f"  [planned] claude:{PLUGIN}: Remove Claude Code marketplace '{PLUGIN}' ({REPOSITORY}) to change its source. With it, "
+        f"Claude Code uninstalls '{PLUGIN_ID}' and deletes the plugin's saved options and data.\n"
+        f"    $ claude plugin marketplace remove {PLUGIN}\n"
+    ) in text
+    assert host.commands == []
+
+
+@pytest.mark.parametrize("client", ["claude", "codex"])
+def test_a_switch_that_would_remove_another_copy_is_skipped_with_the_steps_that_allow_it(tmp_path: Path, client: str) -> None:
+    host = on_default_branch(tmp_path, client)
+    if client == "claude":
+        other = {"id": PLUGIN_ID, "scope": "project", "projectPath": "/srv/work", "version": "0.1.0", "enabled": True, "content": "x"}
+        host.state["claude"]["plugins"].append(other)
+        named = f"'{PLUGIN_ID}' (project scope, in /srv/work)"
+        step = f"run 'claude plugin uninstall {PLUGIN_ID} --scope project' in /srv/work"
+    else:
+        host.state["codex"]["plugins"][f"helper@{PLUGIN}"] = {"version": "0.1.0", "enabled": True, "content": "x"}
+        named, step = f"'helper@{PLUGIN}'", f"run 'codex plugin remove helper@{PLUGIN}'"
+    before = host.snapshot()
+    why = (
+        f"Plugin '{PLUGIN}' in client '{client}' is registered to {REPOSITORY}, not to its release v0.10.0. Setup does not "
+        f"switch it, because removing its marketplace would also remove {named}, which setup does not manage."
+    )
+
+    result = host.setup()
+
+    assert host.code == 0 and host.commands == [] and host.snapshot() == before
+    assert [action["description"] for action in host.actions(result)] == [
+        f"Skipping {client} plugin '{PLUGIN}'. {why} To go on, {step}, then run 'gardenia host setup' again."
+    ]
+    finding = host.findings(host.check())[0]
+    assert finding["message"] == why
+    assert finding["remediation"] == f"{step[0].upper()}{step[1:]}, then run: gardenia host setup"
+
+
+def test_a_disabled_codex_plugin_is_not_moved_because_that_would_enable_it(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "codex")
+    host.copy()["enabled"] = False
+
+    result = host.setup()
+
+    assert host.commands == [] and host.copy()["enabled"] is False
+    assert (
+        f"Setup leaves it, because it is disabled and 'codex plugin add {PLUGIN_ID}', the only command that installs another "
+        f"version, would enable it. To go on, set enabled = true under [plugins.\"{PLUGIN_ID}\"] in $CODEX_HOME/config.toml "
+        "(~/.codex/config.toml by default), then run 'gardenia host setup' again."
+    ) in host.actions(result)[0]["description"]
+
+
+@pytest.mark.parametrize(
+    "client, source, refused",
+    [
+        ("claude", f"ssh://git@git.example.com/{REPOSITORY}.git", True),
+        ("claude", f"file:///srv/git/{REPOSITORY}.git", True),
+        ("claude", f"git@git.example.com:{REPOSITORY}.git", False),
+        ("codex", f"file:///srv/git/{REPOSITORY}.git", True),
+        ("codex", f"ssh://git@git.example.com/{REPOSITORY}.git", False),
+    ],
+)
+def test_a_source_the_client_cannot_register_is_not_switched_back_to(
+    tmp_path: Path, client: str, source: str, refused: bool
+) -> None:
+    host = ReleaseHost(tmp_path, client, entry=f'source = "{source}"')
+    host.setup()
+    host.set_channel("default-branch")
+
+    result = host.setup()
+
+    assert host.code == 0
+    assert host.content() == ("v0.10.0" if refused else "head")
+    assert (f"cannot register '{source}' as a marketplace" in host.actions(result)[0]["description"]) == refused
+
+
+@pytest.mark.parametrize("client", ["claude", "codex"])
+def test_a_marketplace_registered_at_a_fixed_tag_is_switched(tmp_path: Path, client: str) -> None:
+    host = ReleaseHost(tmp_path, client)
+    host.state[client]["marketplaces"][PLUGIN] = {"url": REPOSITORY, "ref": "v0.9.0"}
+    copy = {"version": "0.9.0", "enabled": True, "content": "v0.9.0"}
+    if client == "claude":
+        host.state[client]["plugins"].append({"id": PLUGIN_ID, "scope": "user", **copy})
+        assert f"is registered to {REPOSITORY} at v0.9.0, not to its release" in host.findings(host.check())[0]["message"]
+    else:
+        host.state[client]["plugins"][PLUGIN_ID] = copy
+
+    host.setup()
+
+    assert host.commands == SWITCH[client] and host.content() == "v0.10.0"
+
+
+def test_a_project_neither_decides_the_plan_nor_is_changed_by_it(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    settings = host.cwd / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    text = json.dumps({"enabledPlugins": {PLUGIN_ID: False}, "extraKnownMarketplaces": {PLUGIN: {"source": REPOSITORY}}})
+    settings.write_text(text, encoding="utf-8")
+
+    host.setup()
+
+    assert host.commands == SWITCH["claude"]
+    assert settings.read_text(encoding="utf-8") == text
+    assert {entry["cwd"] for entry in host.log if " plugin " in entry["line"]} == {"/"}
+    host.setup()
+    assert host.commands == []
+
+
+def test_a_relative_client_home_still_means_the_same_directory(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    host.env["CLAUDE_CONFIG_DIR"] = "claude-home"
+    seen = []
+    answer = host._answer
+
+    def record(argv: list[str], *, env: dict[str, str], **options: Any) -> Any:
+        if Path(argv[0]).name == "claude" and argv[1] == "plugin":
+            seen.append(env["CLAUDE_CONFIG_DIR"])
+        return answer(argv, env=env, **options)
+
+    with mock.patch.object(host, "_answer", record):
+        host.setup()
+
+    assert set(seen) == {str(host.cwd / "claude-home")}
+
+
+# When a step fails.
+
+
+def test_a_failed_switch_names_the_commands_that_finish_it(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    host.copy()["enabled"] = False
+    host.fail("claude plugin install")
+
+    text = host.run("host", "setup", "--clients", "claude")
+
+    assert host.code == 1 and host.content() is None
+    assert (
+        f"  [failed] claude:{PLUGIN}: Install Claude Code user plugin '{PLUGIN_ID}' v0.10.0.\n"
+        f"    $ claude plugin install {PLUGIN_ID} --scope user\n"
+        "    claude: the test made this command fail\n"
+        "    The switch is not finished. Run 'gardenia host setup' again, or run:\n"
+        f"    $ claude plugin install {PLUGIN_ID} --scope user\n"
+        f"    $ claude plugin disable {PLUGIN_ID} --scope user\n"
+    ) in text
+    messages = [finding["message"] for finding in host.findings(host.check())]
+    assert f"Plugin '{PLUGIN}' in client 'claude' is not installed again yet, because a switch of its channel stopped." in messages
+
+    host.setup()
+
+    assert host.code == 0 and host.content() == "v0.10.0" and host.copy()["enabled"] is False
+
+
+@pytest.mark.parametrize("channel, content", [("release", "v0.10.0"), ("default-branch", "head")])
+def test_codex_installs_the_plugin_again_after_a_switch_that_stopped(tmp_path: Path, channel: str, content: str) -> None:
+    host = ReleaseHost(tmp_path, "codex", channel="release" if channel == "default-branch" else None)
+    host.origin["head"] = "0.10.0"  # The same version number as the release.
+    host.setup()
+    host.set_channel(channel)
+    host.fail("codex plugin add")
+    host.setup()
+    # Codex lists the old copy again, and its version does not tell it from the new one.
+    assert host.code == 1 and host.copy()["version"] == "0.10.0" and host.content() != content
+    assert "a switch of its channel stopped" in host.findings(host.check())[0]["message"]
+
+    host.setup()
+
+    assert host.code == 0 and host.commands == [f"codex plugin add {PLUGIN_ID}"] and host.content() == content
+    assert host.findings(host.check()) == []
+
+
+@pytest.mark.parametrize("client", ["claude", "codex"])
+def test_a_marketplace_file_that_cannot_be_written_stops_the_switch_before_the_removal(tmp_path: Path, client: str) -> None:
+    host = on_default_branch(tmp_path, client)
+    before = host.snapshot()[0]
+    (tmp_path / "data").write_text("not a directory", encoding="utf-8")
+
+    result = host.setup()
+
+    assert host.code == 1 and host.commands == [] and host.snapshot()[0] == before
+    failed = host.actions(result)[0]
+    assert (failed["kind"], failed["status"]) == ("write_file", "failed")
+    assert "Not a directory" in failed["stderr"] or "File exists" in failed["stderr"]
+
+
+@pytest.mark.parametrize("stopped_at", ["plugin marketplace add", "plugin install"])
+def test_an_interrupted_switch_is_finished_by_the_next_run(tmp_path: Path, stopped_at: str) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    answer = host._answer
+
+    def interrupt(argv: list[str], **options: Any) -> Any:
+        if " ".join(argv[1:]).startswith(stopped_at):
+            raise KeyboardInterrupt
+        return answer(argv, **options)
+
+    with mock.patch.object(host, "_answer", interrupt), pytest.raises(KeyboardInterrupt):
+        host.setup()
+    assert host.content() is None
+
+    host.setup()
+
+    assert host.code == 0 and host.content() == "v0.10.0"
+
+
+def test_an_interrupted_refresh_does_not_leave_the_file_naming_the_new_release(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, tags=("v0.9.0",))
+    host.setup()
+    host.origin["tags"].append("v0.10.0")
+    answer = host._answer
+
+    def interrupt(argv: list[str], **options: Any) -> Any:
+        if argv[1:3] == ["plugin", "update"]:
+            assert host.recorded() == "v0.10.0"
+            raise KeyboardInterrupt
+        return answer(argv, **options)
+
+    with mock.patch.object(host, "_answer", interrupt), pytest.raises(KeyboardInterrupt):
+        host.setup()
+
+    assert host.content() == host.recorded() == "v0.9.0"
+
+
+def test_one_client_that_fails_does_not_undo_what_another_was_given(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, "codex")
+    host.add_command("claude")
+    host.fail("claude plugin install")
+
+    host.run("host", "setup", "--clients", "codex,claude")
+
+    assert host.code == 1
+    assert host.content("codex") == host.recorded("codex") == "v0.10.0"
+    assert host.content("claude") is None and host.recorded("claude") is None
+
+
+# When a client cannot be read.
+
+
+@pytest.mark.parametrize("mode, says", [("fail", "the test made this command fail"), ("garbage", "Invalid JSON"), ("hang", "timed out")])
+@pytest.mark.parametrize("client", ["claude", "codex"])
+def test_an_unreadable_marketplace_list_changes_nothing(tmp_path: Path, client: str, mode: str, says: str) -> None:
+    host = on_default_branch(tmp_path, client)
+    before = host.snapshot()
+    command = f"{client} plugin marketplace list --json"
+    host.fail(command, mode, times=100)
+
+    result = host.setup()
+
+    assert host.code == 0 and host.commands == [] and host.snapshot() == before
+    assert [action["description"] for action in host.actions(result)] == [
+        f"Skipping {client} plugin '{PLUGIN}': where it comes from is unknown because the {client} marketplace list could "
+        f"not be read. Run '{command}' to see why."
+    ]
+    report = host.check()
+    finding = host.findings(report, client)[0]
+    assert says in finding["message"] and (finding["severity"], finding["remediation"]) == ("error", command)
+    assert report["host"]["clients"][client]["plugins"][PLUGIN]["registered_channel"] is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+@pytest.mark.parametrize("client", CLIENTS)
+def test_a_closed_data_directory_is_no_obstacle_without_the_setting(tmp_path: Path, client: str) -> None:
+    host = ReleaseHost(tmp_path, client, channel=None)
+    (tmp_path / "data").mkdir(mode=0o000)
+    try:
+        report = host.check()
+        plan = host.setup("--dry-run")
+    finally:
+        (tmp_path / "data").chmod(0o700)
+
+    assert [finding["message"] for finding in host.findings(report)] == [
+        f"User-scoped plugin 'demo' is not installed for client '{client}'."
+    ]
+    assert host.planned(plan) == TODAY[client]["absent"]
+
+
+@pytest.mark.parametrize("mode", ["fail", "garbage", "hang"])
+@pytest.mark.parametrize("client", CLIENTS)
+def test_an_unreadable_plugin_list_changes_nothing(tmp_path: Path, client: str, mode: str) -> None:
+    host = on_default_branch(tmp_path, client)
+    before = host.snapshot()
+    host.fail(f"{client} plugin list", mode, times=100)
+
+    result = host.setup()
+
+    assert host.code == 0 and host.commands == [] and host.snapshot() == before
+    assert [action["kind"] for action in host.actions(result)] == ["skip"]
+    assert f"its state is unknown because the {client} plugin list could not be read" in host.actions(result)[0]["description"]
+    assert [finding["severity"] for finding in host.findings(host.check(), client)] == ["error"]
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_no_tag_is_read_for_a_client_that_is_not_on_path(tmp_path: Path, client: str) -> None:
+    host = ReleaseHost(tmp_path, client)
+    (host.bin / client).unlink()
+
+    report = json.loads(host.run("host", "check", "--json"))
+    assert report["host"]["plugins"][PLUGIN]["reason"] == "no-inspected-client"
+    assert not any("git ls-remote" in entry["line"] for entry in host.log)
+    host.run("host", "setup", "--clients", client)
+
+    assert host.code == 2 and host.commands == []
+
+
+def test_codex_is_repaired_when_gardenias_directory_is_gone(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, "codex")
+    host.setup()
+    shutil.rmtree(tmp_path / "data")
+
+    finding = host.findings(host.check())[0]
+    assert finding["severity"] == "error" and finding["remediation"] == "gardenia host setup"
+    assert finding["message"] == (
+        f"Codex cannot list any plugin, because gardenia's marketplace for '{PLUGIN}' at {host.directory} is missing or invalid."
+    )
+    host.run("init", "--clients", "codex", "--no-default-reserves")
+    assert host.code == 2 and "Run 'gardenia host setup' to restore it." in host.err
+
+    result = host.setup()
+    assert host.code == 0 and host.commands == [] and host.recorded() is None
+    assert [action["kind"] for action in host.actions(result)] == ["write_file", "skip"]
+
+    host.setup()
+    assert host.code == 0 and host.content() == host.recorded() == "v0.10.0"
+    assert host.findings(host.check()) == []
+
+
+# What the check says.
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_the_check_shows_the_channel_the_release_and_where_the_copy_comes_from(tmp_path: Path, client: str) -> None:
+    host = on_default_branch(tmp_path, client)
+    before = host.check()["host"]["clients"][client]["plugins"][PLUGIN]
+    host.setup()
+    after = host.check()["host"]
+    text = host.run("host", "check", "--clients", client)
+
+    assert (before["registered_channel"], before["version"]) == ("other", "0.11.0")
+    assert after["clients"][client]["plugins"][PLUGIN]["registered_channel"] == "release"
+    assert after["plugins"][PLUGIN]["wanted_tag"] == "v0.10.0" and after["plugins"][PLUGIN]["status"] == "ok"
+    assert "  Plugin channels: " in text and f"{PLUGIN}=release (v0.10.0)" in text
+
+
+def test_the_check_warns_about_a_copy_newer_than_its_release(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    host.setup()
+    host.origin["tags"].remove("v0.10.0")
+
+    assert [finding["message"] for finding in host.findings(host.check())] == [
+        f"Plugin '{PLUGIN}' in client 'claude' is 0.10.0, newer than its release v0.9.0."
+    ]
+    assert host.check("--strict")["ok"] is False
+    host.setup()
+    assert host.content() == host.recorded() == "v0.9.0"
+
+
+@pytest.mark.parametrize("channel", ["release", "default-branch"])
+def test_a_released_plugin_is_compared_with_its_release_and_not_with_its_cli(tmp_path: Path, channel: str) -> None:
+    host = ReleaseHost(tmp_path, channel=channel)
+    with_cli(host, "0.10.7")
+    host.setup()
+    subprocess.run([GIT, "init", "-q", str(host.cwd)], check=True, env=host.env)
+    (host.cwd / "gardenia.toml").write_text(f'tools = ["{PLUGIN}"]\n', encoding="utf-8")
+
+    for args in (["host", "check"], ["check"]):
+        report = json.loads(host.run(*args, "--clients", "claude", "--json"))
+        assert bool(host.findings(report)) == (channel == "default-branch"), args
+
+
+# The CLI that agrein left behind.
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_the_retired_cli_stays_until_a_release_has_replaced_the_plugin_that_runs_it(tmp_path: Path, readable: bool) -> None:
+    host = ReleaseHost(tmp_path, entry="")
+    host.builtins["agrein"] = 'clients = ["claude"]'
+    host.write_config()
+    host.add_origin("xu-hao/agrein", "agrein", ("v0.9.0",))["unreadable"] = 0 if readable else 100
+    host.add_cli("agrein", "0.8.0")
+    host.state["claude"]["marketplaces"]["agrein"] = {"url": "xu-hao/agrein"}
+    host.state["claude"]["plugins"] = [
+        {"id": "agrein@agrein", "scope": "user", "version": "0.8.0", "enabled": True, "content": "head"}
+    ]
+
+    result = host.setup()
+
+    assert host.code == 0
+    assert ("agrein" in host.state["clis"]) is not readable
+    if not readable:
+        kept = next(action for action in result["actions"] if action["component"] == "agrein")
+        assert kept["status"] == "skipped" and "This run does not refresh it there" in kept["description"]
+
+
+# With real processes.
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_the_whole_way_with_commands_run_as_programs(tmp_path: Path, client: str) -> None:
+    host = on_default_branch(tmp_path, client, processes=True)
+
+    host.setup()
+    assert (host.code, host.commands) == (0, SWITCH[client]), host.err
+    host.origin["tags"].append("v0.11.0")
+    host.origin["unreadable"] = 1
+    host.setup()
+    assert host.commands == [line.replace("v0.10.0", "v0.11.0") for line in REFRESH[client]]
+    assert host.content() == host.recorded() == "v0.11.0"
+    host.set_channel("default-branch")
+    host.setup()
+
+    assert (host.code, host.commands) == (0, SWITCH_BACK[client])
+    assert host.content() == "head"
+    assert list((tmp_path / "tmp").iterdir()) == []

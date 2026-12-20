@@ -1,0 +1,269 @@
+"""Every state a client can be in when a plugin's channel is set, and every step of the way to that channel failing.
+
+The matrix: the channel that is wanted, where the plugin's marketplace is registered (for Antigravity, what gardenia
+recorded), the installed copy, and the step that fails. Each cell runs the real command line against fake clients.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import release_fakes
+from release_host import PLUGIN, PLUGIN_ID, REPOSITORY, ReleaseHost
+
+OLD, NEW = "v0.9.0", "v0.10.0"
+OTHER_REPOSITORY = "another-owner/demo"
+
+# Where the marketplace is registered before the run. The last four are gardenia's own directory, and each of those
+# states is reached by running gardenia.
+ELSEWHERE = ("unregistered", "default-branch", "pinned-tag", "other-directory", "returned")
+OURS = ("old-release", "new-release", "no-release", "other-repository")
+
+COPIES: dict[str, dict[str, Any] | None] = {
+    "absent": None,
+    "older": {"version": "0.9.0", "content": OLD},
+    "at-release": {"version": "0.10.0", "content": NEW},
+    # The default branch often carries the version number of the last release.
+    "unreleased": {"version": "0.10.0", "content": "head"},
+    "newer": {"version": "0.11.0", "content": "head"},
+    "disabled": {"version": "0.9.0", "content": OLD, "enabled": False},
+    "no-version": {"version": None, "content": OLD},
+}
+# Copies that setup does not manage, by client. "beside" comes with a managed copy, "instead" without one.
+UNMANAGED = {
+    "claude": {
+        "project-instead": [{"id": PLUGIN_ID, "scope": "project", "projectPath": "/srv/work"}],
+        "project-beside": [{"id": PLUGIN_ID, "scope": "project", "projectPath": "/srv/work"}],
+        "marketplace-instead": [{"id": f"{PLUGIN}@other", "scope": "user"}],
+        "marketplace-beside": [{"id": f"{PLUGIN}@other", "scope": "user"}],
+        "neighbour-beside": [{"id": f"helper@{PLUGIN}", "scope": "user"}],
+    },
+    "codex": {"marketplace-beside": [f"{PLUGIN}@other"], "neighbour-beside": [f"helper@{PLUGIN}"]},
+    "agy": {},
+}
+
+
+def place(host: ReleaseHost, registration: str, copy: str) -> None:
+    """Bring the fake host into a state of the matrix."""
+
+    client = host.client
+    if registration in (*OURS, "returned"):
+        host.set_channel("release")
+        host.origin["tags"] = [OLD] if registration in ("old-release", "returned") else [OLD, NEW]
+        if registration == "other-repository":
+            host.add_origin(OTHER_REPOSITORY, PLUGIN, (OLD, NEW))
+            host.entry = f'source = "{OTHER_REPOSITORY}"'
+            host.write_config()
+        if registration == "no-release":
+            host.fail("agy plugin install" if client == "agy" else f"{client} plugin {'install' if client == 'claude' else 'add'}")
+        host.setup()
+        assert host.code == (1 if registration == "no-release" else 0), host.log
+        if registration == "returned":
+            host.set_channel("default-branch")
+            host.setup()
+            assert host.code == 0, host.log
+        host.entry = f'source = "{REPOSITORY}"'
+        host.write_config()
+    elif client != "agy" and registration != "unregistered":
+        known = {
+            "default-branch": {"url": REPOSITORY},
+            "pinned-tag": {"url": REPOSITORY, "ref": OLD},
+            "other-directory": {"path": str(host.root / "elsewhere")},
+        }[registration]
+        host.state[client]["marketplaces"][PLUGIN] = known
+        for name in (release_fakes.CLAUDE_FILE, release_fakes.CODEX_FILE):
+            path = host.root / "elsewhere" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            plugin = f'{{"name": "{PLUGIN}", "source": "./", "policy": {{}}, "category": "x"}}'
+            helper = plugin.replace(PLUGIN, "helper")
+            path.write_text(f'{{"name": "{PLUGIN}", "owner": {{"name": "x"}}, "plugins": [{plugin}, {helper}]}}', encoding="utf-8")
+    host.origin["tags"] = [OLD, NEW]
+    set_copy(host, copy)
+
+
+def set_copy(host: ReleaseHost, copy: str) -> None:
+    managed = COPIES.get(copy) if copy in COPIES else (None if copy.endswith("instead") else COPIES["older"])
+    others = UNMANAGED[host.client].get(copy, [])
+    mine = host.state[host.client]
+    if host.client == "claude":
+        mine["plugins"] = [{**other, "version": "0.1.0", "enabled": True, "content": "unmanaged"} for other in others]
+        mine["saved"] = {}
+        if managed is not None:
+            mine["plugins"].append({"id": PLUGIN_ID, "scope": "user", "enabled": True, **managed})
+            mine["saved"][PLUGIN_ID] = "options and data"
+        return
+    mine["plugins"] = {other: {"version": "0.1.0", "enabled": True, "content": "unmanaged"} for other in others}
+    if f"{PLUGIN}@other" in others:
+        mine["marketplaces"]["other"] = {"url": "another-owner/other"}
+    if managed is not None:
+        mine["plugins"][PLUGIN if host.client == "agy" else PLUGIN_ID] = {"enabled": True, **managed}
+
+
+def unmanaged(host: ReleaseHost) -> list[Any]:
+    plugins = host.state[host.client]["plugins"]
+    return [copy for copy in (plugins if host.client == "claude" else plugins.values()) if copy["content"] == "unmanaged"]
+
+
+def listed(client: str, registration: str, copy: str) -> bool:
+    """Whether the client lists a copy that setup manages. Codex leaves out one that no marketplace offers."""
+
+    if copy == "absent" or copy.endswith("instead"):
+        return False
+    return client != "codex" or registration not in ("unregistered", "no-release")
+
+
+def move(client: str, channel: str, registration: str, copy: str) -> str:
+    """What the ticket asks of setup in this state: nothing, an install, a refresh, or a switch, and "blocked" for a skip."""
+
+    installed, ours = listed(client, registration, copy), registration in OURS
+    if client == "agy" and registration == "no-release":
+        ours = False  # Nothing was ever installed from a release.
+    if copy.endswith("instead"):
+        return "blocked" if channel == "release" or ours else "nothing"
+    if channel == "default-branch":
+        step = "switch" if ours else "today"
+        if client == "agy" and ours and not installed:
+            step = "install"
+    elif not ours:
+        registered = client != "agy" and registration != "unregistered"
+        step = "switch" if installed or registered else "install"
+    elif not installed:
+        step = "install"
+    elif registration == "other-repository":
+        step = "switch"
+    elif registration == "new-release" and copy in ("at-release", "unreleased", "no-version"):
+        step = "nothing"
+    else:
+        step = "refresh"
+    if step == "switch" and (copy == "project-beside" or (copy == "neighbour-beside" and not (client == "codex" and ours))):
+        return "blocked"  # Codex lists no neighbour that gardenia's marketplace does not offer.
+    if client == "codex" and installed and copy == "disabled" and step in ("switch", "refresh"):
+        return "blocked"
+    return step
+
+
+def cells() -> list[Any]:
+    rows = []
+    for client in ("claude", "codex", "agy"):
+        for channel in ("release", "default-branch"):
+            for registration in (*ELSEWHERE, *OURS):
+                if client == "agy" and registration in ("pinned-tag", "other-directory", "default-branch"):
+                    continue  # Antigravity registers no marketplaces.
+                if channel == "default-branch" and registration not in (*OURS, "returned"):
+                    continue  # The release channel has no part in these: see test_release_channel.py.
+                for copy in (*COPIES, *UNMANAGED[client]):
+                    if client == "claude" and registration in OURS and copy == "unreleased":
+                        continue  # A copy goes with its marketplace, so one from the default branch is never left there.
+                    if client == "codex" and channel == "default-branch" and (registration, copy) == ("no-release", "disabled"):
+                        continue  # Codex does not list the copy, so whether it is disabled is not known until the switch.
+                    rows.append(pytest.param(client, channel, registration, copy, id=f"{client}-{channel}-{registration}-{copy}"))
+    return rows
+
+
+@pytest.mark.parametrize("client, channel, registration, copy", cells())
+def test_every_state_reaches_its_channel_whichever_step_fails(
+    tmp_path: Path, client: str, channel: str, registration: str, copy: str
+) -> None:
+    host = ReleaseHost(tmp_path, client)
+    place(host, registration, copy)
+    host.set_channel(channel)
+    step = move(client, channel, registration, copy)
+    start, others = host.snapshot(), unmanaged(host)
+    had_options = host.state["claude"]["saved"] != {}
+    disabled = copy == "disabled" and listed(client, registration, copy)
+
+    reported = [finding["message"] for finding in host.findings(host.check())]
+    assert host.commands == []
+    # The check reports what setup would change. An install and a disabled copy have findings of their own.
+    channel_reports = [text for text in reported if "is not installed for" not in text and "installed but disabled" not in text]
+    assert bool(channel_reports) == (step in ("switch", "refresh", "blocked")), (step, reported)
+
+    plan = host.setup("--dry-run")
+    assert host.commands == [] and host.snapshot() == start
+    result = host.setup()
+    assert host.code == 0, result
+    assert host.commands == host.planned(plan)
+    done, commands = host.snapshot(), list(host.commands)
+
+    removed = [line for line in commands if " remove " in line or " uninstall " in line]
+    if step in ("nothing", "blocked"):
+        assert [line for line in commands if " enable " not in line] == []
+        assert host.state[client] | {"plugins": None} == start[0][client] | {"plugins": None}
+        assert [action["status"] for action in host.actions(result)][:1] == ["skipped"]
+    if step in ("install", "refresh"):
+        assert removed == []
+    if step == "switch" and client != "agy":
+        assert len(removed) == 1
+        # Nothing but a switch loses what Claude Code saved, and both the plan and the check say so.
+        told = [action["description"] for action in host.actions(plan) if "saved options and data" in action["description"]]
+        assert len(told) == int(client == "claude" and had_options)
+    if step not in ("switch", "today") and client == "claude":
+        assert host.state["claude"]["saved"] == start[0]["claude"]["saved"]
+    if step in ("install", "refresh", "switch"):
+        assert host.content() == (NEW if channel == "release" else "head")
+        assert host.copy()["enabled"] is not (disabled and step == "switch")
+        if client != "agy":
+            assert host.marketplace() == ({"path": str(host.directory)} if channel == "release" else {"url": REPOSITORY})
+    if channel == "release" and step not in ("nothing", "blocked"):
+        assert host.recorded() == NEW
+    if channel == "release":
+        assert "head" not in {found["content"] for found in _copies(host)} - {found["content"] for found in _copies_of(start, client)}
+    assert unmanaged(host) == others
+
+    # A second run changes nothing, except that setup enables a disabled copy on the clients where it always has.
+    host.setup()
+    enable = [line for line in host.commands if " enable " in line]
+    assert host.commands == enable and bool(enable) == (disabled and step == "switch" and client != "codex")
+
+    # Whichever step fails, before or after it took effect, the next run ends where an undisturbed one does.
+    for line in commands:
+        for mode in ("fail", "fail-after"):
+            host.restore(start)
+            host.fail(line.partition(" <")[0], mode)
+            result = host.setup()
+            failed = next(action for action in result["actions"] if action["status"] == "failed")
+            assert host.code == 1 and host.plain(" ".join(failed["command"])) == line
+            ran = host.commands[: host.commands.index(line)]
+            gone = any(earlier in ran for earlier in removed)
+            assert bool(failed.get("recovery")) == gone
+            if not gone and host.content() != NEW:
+                # The copy is still the one that was there, so gardenia's file must not name the release.
+                assert host.recorded() == _recorded_in(start, host)
+            stopped = host.snapshot()
+            if gone:
+                unfinished = [finding["message"] for finding in host.findings(host.check())]
+                assert any("because a switch of its channel stopped" in text for text in unfinished), unfinished
+                # The commands that the error names finish the switch on their own.
+                for command in failed["recovery"]:
+                    release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
+                assert host.snapshot()[0] == done[0]
+                host.restore(stopped)
+            host.setup()
+            assert host.code == 0
+            assert settled(host.snapshot()) == settled(done)
+
+
+def settled(snapshot: tuple[Any, dict[str, str]]) -> tuple[Any, dict[str, str]]:
+    """A snapshot without the records that are empty, which say the same as no record."""
+
+    return snapshot[0], {name: text for name, text in snapshot[1].items() if text != "{}\n"}
+
+
+def _copies(host: ReleaseHost) -> list[dict[str, Any]]:
+    return _copies_of(host.snapshot(), host.client)
+
+
+def _copies_of(snapshot: tuple[Any, dict[str, str]], client: str) -> list[dict[str, Any]]:
+    plugins = snapshot[0][client]["plugins"]
+    return plugins if client == "claude" else list(plugins.values())
+
+
+def _recorded_in(snapshot: tuple[Any, dict[str, str]], host: ReleaseHost) -> str | None:
+    now = host.snapshot()
+    host.restore(snapshot)
+    recorded = host.recorded()
+    host.restore(now)
+    return recorded

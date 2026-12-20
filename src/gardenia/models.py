@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import math
 import os
+from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Any, Literal, Mapping
 
 Scope = Literal["host", "repo"]
@@ -26,6 +28,12 @@ SUPPORTED_CLIENTS: tuple[str, ...] = ("codex", "claude", "agy")
 PLUGIN_SNIPPET_FILENAME = "AGENTS.snippet.md"
 PLUGIN_MANIFEST_FILENAME = "gardenia.plugin.toml"
 AGCOORD_CONFIG_FILENAME = "agcoord.toml"
+# Where a plugin comes from: the default branch of its repository, or its newest release tag. A plugin whose source is
+# a local path has neither, so its channel is reported as local and cannot be configured.
+DEFAULT_BRANCH_CHANNEL = "default-branch"
+RELEASE_CHANNEL = "release"
+LOCAL_CHANNEL = "local"
+PLUGIN_CHANNELS: tuple[str, ...] = (DEFAULT_BRANCH_CHANNEL, RELEASE_CHANNEL)
 # Tool and plugin names double as path components and ``<!-- <name>:begin -->`` markers.
 ENTRY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 RESERVED_ENTRY_NAMES = frozenset({"gardenia"})
@@ -62,6 +70,7 @@ class PluginSpec:
     cli: str | None = None
     # The plugin's hooks run ``cli``, so it is skipped wherever that CLI is skipped as platform-unsupported.
     requires_cli: bool = False
+    channel: str = DEFAULT_BRANCH_CHANNEL
 
 
 @dataclass(frozen=True)
@@ -150,9 +159,17 @@ class PlannedAction:
     returncode: int | None = None
     stdout: str | None = None
     stderr: str | None = None
+    # The commands that finish a plugin's switch to another channel, on the step that stopped it half-way.
+    recovery: list[str] | None = None
+    # What a write_file step of a plugin writes. It is not reported.
+    text: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        del data["text"]
+        if self.recovery is None:
+            del data["recovery"]
+        return data
 
 
 @dataclass(frozen=True)
@@ -233,8 +250,12 @@ def run_cmd(
     cwd: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     env: Mapping[str, str] | None = None,
+    errors: str = "strict",
 ) -> CommandResult:
-    """Execute a subprocess with bounded timeout and normalized error capture."""
+    """Execute a subprocess with bounded timeout and normalized error capture.
+
+    Output that is not valid text raises UnicodeDecodeError, unless ``errors`` names another way to decode it.
+    """
 
     effective_env = dict(os.environ if env is None else env)
     try:
@@ -244,6 +265,7 @@ def run_cmd(
             env=effective_env,
             capture_output=True,
             text=True,
+            errors=errors,
             timeout=timeout,
             check=False,
         )
@@ -277,6 +299,34 @@ def run_cmd(
         timed_out=False,
         missing=False,
     )
+
+
+def write_text_atomically(path: Path, text: str) -> None:
+    """Replace a file through a sibling temporary file, so a reader sees the old text or the new, never a part."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 LOCAL_PREFIXES = ("/", "./", "../", "~/")

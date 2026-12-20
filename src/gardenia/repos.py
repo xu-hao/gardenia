@@ -34,6 +34,7 @@ from gardenia.models import (
     compute_ok,
     is_finite_number,
     run_cmd,
+    write_text_atomically,
 )
 from gardenia.repo import (
     BUILTIN_SIBLING_TOOLS,
@@ -206,35 +207,11 @@ def save_repos_registry(
     *,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Atomically write canonical sorted ``repos.toml`` via sibling temp file + ``os.replace``."""
+    """Atomically write canonical sorted ``repos.toml``."""
 
     path = effective_repos_config_path(env)
     canonical = _canonicalize_repos(repos)
-    content = render_repos_registry_toml(canonical)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    write_text_atomically(path, render_repos_registry_toml(canonical))
 
     return {
         "path": str(path),
