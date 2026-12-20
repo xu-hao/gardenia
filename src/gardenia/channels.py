@@ -258,7 +258,7 @@ class ClientChannels:
         at = self.placements.get(plugin.name)
         stopped = self._stopped(at, wanted) if at is not None else None
         due = self.adapter.due(stopped) if stopped is not None else None
-        if stopped is None or stopped.release is None or due is None or not due.why or due.blocker:
+        if stopped is None or stopped.release is None or due is None or not due.why:
             return ""
         commands = self._commands(stopped)
         return f"{due.why} To finish the switch with {stopped.release.tag}, run: {commands}" if commands else ""

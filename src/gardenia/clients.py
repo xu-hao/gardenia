@@ -1269,11 +1269,13 @@ class AgyAdapter(ClientAdapter):
             return Due("switch", f"{self._subject(at)} has no record of a release, so it may not be {at.release.tag}.")
         if not same_repository(recorded.url, at.release.url):
             return Due("switch", f"{self._subject(at)} is a release of {recorded.url}, not of {at.release.url}.")
-        gap = self._release_gap(at, recorded)
-        if not gap and stopped:
-            why = f"may not be at its release {at.release.tag}, because an install of it stopped."
-            return Due("switch" if stopped == "switch" else "refresh", f"{self._subject(at)} {why}")
-        return Due("refresh", gap) if gap else Due("keep")
+        why = self._release_gap(at, recorded)
+        if stopped and not why:
+            why = f"{self._subject(at)} may not be at its release {at.release.tag}, because an install of it stopped."
+        if not why:
+            return Due("keep")
+        # Going back on a switch that stopped is a switch too, which keeps a disabled plugin disabled.
+        return Due("switch" if stopped == "switch" else "refresh", why)
 
     def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
         pkg = at.plugin.name
@@ -1604,7 +1606,7 @@ class CodexAdapter(MarketplaceAdapter):
         else:
             switching = due.move == "switch"
             if switching or self._may_hide_copy(at):
-                # A disabled plugin never gets here, because the install would enable it.
+                # A plugin that Codex lists as disabled never gets here, because the install would enable it.
                 self._start_switch(steps, at, disabled=False)
             self._add_marketplace_file(steps, at)
             if switching and at.registration is not None:

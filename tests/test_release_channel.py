@@ -20,7 +20,7 @@ import pytest
 
 import release_fakes
 from conftest import make_isolated_env
-from release_host import CLIENTS, GIT, PLUGIN, PLUGIN_ID, REPOSITORY, URL, WRITE_ERROR, ReleaseHost
+from release_host import CLIENTS, GIT, PLUGIN, PLUGIN_ID, REPOSITORY, URL, WRITE_ERROR, ReleaseHost, settled
 
 import gardenia
 from gardenia import releases
@@ -75,6 +75,19 @@ def by_user(host: ReleaseHost, *lines: str) -> None:
 
     for command in " && ".join(lines).split(" && "):
         assert release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))[0] == 0, command
+
+
+def checkout(path: Path) -> str:
+    """Make a local copy of the plugin's repository, which is a marketplace for both clients, and return its path."""
+
+    for name in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json", "plugin.json"):
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        plugin = {"name": PLUGIN, "source": "./", "policy": {}, "category": "x"}
+        text = {"name": PLUGIN, "version": "0.1.0"} if name == "plugin.json" else {
+            "name": PLUGIN, "owner": {"name": "x"}, "plugins": [plugin]
+        }
+        (path / name).write_text(json.dumps(text), encoding="utf-8")
+    return str(path)
 
 
 def set_in_project(host: ReleaseHost, *, enabled: bool) -> Path:
@@ -223,15 +236,7 @@ def test_any_other_channel_is_a_configuration_error_before_anything_runs(tmp_pat
 @pytest.mark.parametrize("client", CLIENTS)
 @pytest.mark.parametrize("entry, code", [("", 0), ('channel = "default-branch"', 0), ('channel = "release"', 2)])
 def test_a_local_plugin_keeps_its_path_and_has_no_release(tmp_path: Path, client: str, entry: str, code: int) -> None:
-    checkout = tmp_path / "checkout"
-    for name in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json", "plugin.json"):
-        (checkout / name).parent.mkdir(parents=True, exist_ok=True)
-        plugin = {"name": PLUGIN, "source": "./", "policy": {}, "category": "x"}
-        text = {"name": PLUGIN, "version": "0.1.0"} if name == "plugin.json" else {
-            "name": PLUGIN, "owner": {"name": "x"}, "plugins": [plugin]
-        }
-        (checkout / name).write_text(json.dumps(text), encoding="utf-8")
-    host = ReleaseHost(tmp_path, client, entry=f'source = "{checkout}"\n{entry}')
+    host = ReleaseHost(tmp_path, client, entry=f'source = "{checkout(tmp_path / "checkout")}"\n{entry}')
 
     host.run("host", "setup", "--clients", client)
 
@@ -807,6 +812,18 @@ def test_both_checks_agree_in_a_project_that_disables_the_plugin(tmp_path: Path)
         assert host.findings(json.loads(host.run(*args, "--clients", "claude", "--json"))) == [], args
 
 
+@pytest.mark.parametrize("args", [("repo", "check"), ("check", "--clients", "claude")])
+def test_a_repository_check_names_setup_for_a_missing_plugin_on_the_channel(tmp_path: Path, args: tuple[str, ...]) -> None:
+    host = ReleaseHost(tmp_path)
+    subprocess.run([GIT, "init", "-q", str(host.cwd)], check=True, env=host.env)
+    (host.cwd / "gardenia.toml").write_text(f'tools = ["{PLUGIN}"]\n', encoding="utf-8")
+
+    findings = host.findings(json.loads(host.run(*args, "--json")))
+
+    assert [finding["remediation"] for finding in findings] == ["gardenia host setup"]
+    assert "is not installed for client 'claude'" in findings[0]["message"]
+
+
 def test_a_relative_client_home_still_means_the_same_directory(tmp_path: Path) -> None:
     host = ReleaseHost(tmp_path)
     host.env["CLAUDE_CONFIG_DIR"] = "claude-home"
@@ -849,6 +866,28 @@ def test_a_failed_switch_names_the_commands_that_finish_it(tmp_path: Path) -> No
     host.setup()
 
     assert host.code == 0 and host.content() == "v0.10.0" and host.copy()["enabled"] is False
+
+
+@pytest.mark.parametrize("client", ["claude", "codex"])
+def test_a_failed_removal_took_nothing_away_as_far_as_an_unreadable_list_tells(tmp_path: Path, client: str) -> None:
+    host = on_default_branch(tmp_path, client)
+    host.fail(f"{client} plugin marketplace remove")
+    answer = host._answer
+
+    def unreadable_after_the_removal(argv: list[str], **options: Any) -> Any:
+        result = answer(argv, **options)
+        if argv[1:4] == ["plugin", "marketplace", "remove"]:
+            host.fail(f"{client} plugin list", times=2)
+        return result
+
+    with mock.patch.object(host, "_answer", unreadable_after_the_removal):
+        failed = next(action for action in host.actions(host.setup()) if action["status"] == "failed")
+
+    # The old copy may still be there, so gardenia's file must not name the release.
+    assert host.code == 1 and "recovery" not in failed and host.recorded() is None
+    host.state["faults"] = []
+    host.setup()
+    assert host.code == 0 and host.content() == host.recorded() == "v0.10.0"
 
 
 @pytest.mark.parametrize("channel", ["release", "default-branch"])
@@ -1036,25 +1075,31 @@ def test_a_switch_that_never_removed_the_plugin_leaves_nothing_to_finish(tmp_pat
     assert host.commands == [] and [action["kind"] for action in host.actions(host.setup())] == ["skip"]
 
 
+@pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("client", ["claude", "codex"])
-def test_a_switch_that_stopped_at_the_wrong_source_is_finished_with_the_right_one(tmp_path: Path, client: str) -> None:
+def test_a_switch_that_stopped_at_the_wrong_source_is_finished_with_the_right_one(tmp_path: Path, client: str, local: bool) -> None:
     host = ReleaseHost(tmp_path, client)
     host.setup()
     host.add_origin("wrong-owner/demo", PLUGIN, ())
-    host.entry = 'source = "wrong-owner/demo"'
+    wrong, right = (checkout(tmp_path / name) for name in ("wrong", "right")) if local else ("wrong-owner/demo", REPOSITORY)
+    install = "claude plugin install" if client == "claude" else "codex plugin add"
+    host.entry = f'source = "{wrong}"'
     host.set_channel("default-branch")
-    host.fail("claude plugin install" if client == "claude" else "codex plugin add")
+    host.fail(install)
     host.setup()
-    assert host.code == 1 and host.marketplace() == {"url": "wrong-owner/demo"}
+    assert host.code == 1 and host.marketplace() == {"path" if local else "url": wrong}
 
-    host.entry = f'source = "{REPOSITORY}"'
+    host.entry = f'source = "{right}"'
     host.write_config()
     message = host.findings(host.check())[-1]["message"]
+    host.fail(install)
     host.setup()
 
-    assert message == f"Plugin '{PLUGIN}' in client '{client}' is registered to wrong-owner/demo, not to {REPOSITORY}."
-    assert (host.code, host.commands) == (0, SWITCH_BACK[client])
-    assert host.content() == "head" and host.findings(host.check()) == []
+    assert message == f"Plugin '{PLUGIN}' in client '{client}' is registered to {wrong}, not to {right}."
+    assert (host.code, host.commands) == (1, [line.replace(REPOSITORY, right) for line in SWITCH_BACK[client]])
+    host.setup()
+    assert host.code == 0 and not any(" remove " in line for line in host.commands)
+    assert host.content() == ("local" if local else "head") and host.findings(host.check()) == []
 
 
 @pytest.mark.parametrize("moved", ["channel", "source"])
@@ -1141,6 +1186,22 @@ def test_an_error_says_when_gardenias_file_could_not_be_put_back(tmp_path: Path)
     assert host.code == 0 and host.content() == "v0.10.0"
 
 
+def test_a_marketplace_file_that_cannot_be_written_stops_the_refresh_once(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, tags=("v0.9.0",))
+    host.setup()
+    host.origin["tags"].append("v0.10.0")
+    closed = host.directory / ".claude-plugin"
+    closed.chmod(0o500)
+    try:
+        failed = host.actions(host.setup())[0]
+    finally:
+        closed.chmod(0o700)
+
+    assert host.code == 1 and host.commands == [] and host.recorded() == host.content() == "v0.9.0"
+    # Nothing was written, so there is nothing to put back either.
+    assert "Permission denied" in failed["stderr"] and "Could not restore" not in failed["stderr"]
+
+
 def test_a_marketplace_file_that_is_not_text_is_replaced(tmp_path: Path) -> None:
     host = ReleaseHost(tmp_path)
     host.setup()
@@ -1191,6 +1252,41 @@ def test_an_interrupted_refresh_does_not_leave_the_file_naming_the_new_release(t
         host.setup()
 
     assert host.content() == host.recorded() == "v0.9.0"
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+@pytest.mark.parametrize("move", ["install", "refresh", "switch", "switch-back"])
+def test_a_run_that_was_killed_is_finished_by_the_next_one(tmp_path: Path, client: str, move: str) -> None:
+    host = ReleaseHost(tmp_path, client, tags=("v0.9.0",))
+    if move != "install":
+        host.setup()
+    if move == "switch":
+        # gardenia's file stays, and names the release that was installed before.
+        host.set_channel("default-branch")
+        host.setup()
+    if move != "switch-back":
+        host.origin["tags"].append("v0.10.0")
+    former = host.channel
+    host.set_channel("default-branch" if move == "switch-back" else "release")
+
+    states = host.killed_before_each_command()
+    done = host.snapshot()
+    assert host.code == 0 and len(states) == len(host.commands) > 0
+
+    for state in states:
+        host.restore(state)
+        assert host.findings(host.check()) != []
+        host.setup()
+        assert host.code == 0 and settled(host.snapshot()) == settled(done)
+        host.setup()
+        assert host.commands == [] and host.findings(host.check()) == []
+    if move in ("switch", "switch-back") and client != "agy":
+        # Nothing was taken away before the first command, so nothing is left to finish for a user who changes their mind.
+        host.restore(states[0])
+        host.set_channel(former)
+        assert host.findings(host.check()) == []
+        host.setup()
+        assert host.commands == [] and host.snapshot()[0] == states[0][0]
 
 
 def test_one_client_that_fails_does_not_undo_what_another_was_given(tmp_path: Path) -> None:

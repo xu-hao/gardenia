@@ -2282,7 +2282,7 @@ class HostInventory:
             if path is None and adapter.needs_binary:
                 plugins, error = {}, "not-on-path"
             else:
-                # As in the host check, the settings of the project that gardenia runs in do not change what is read.
+                # Once the release channel has a part in one of these plugins, the list is read outside projects.
                 channel = self.channels[client] = ClientChannels(
                     client, specs, root=effective_marketplaces_root(self.env), env=self.env
                 )

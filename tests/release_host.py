@@ -36,10 +36,17 @@ PLUGIN_ID = f"{PLUGIN}@{PLUGIN}"
 GIT = shutil.which("git") or "git"
 WRITE_ERROR = "the test made this write fail"
 READ_ONLY = (" --version", " plugin list", " plugin marketplace list", "git ls-remote", "uv tool list", "agc --json", "agcoord-broker")
+Snapshot = tuple[Any, dict[str, str]]
 
 
 # Building the parser takes longer than most runs, and a test can make a hundred of them.
 _parser = functools.cache(cli.build_parser)
+
+
+def settled(snapshot: Snapshot) -> Snapshot:
+    """A snapshot without the records that are empty, which say the same as no record."""
+
+    return snapshot[0], {name: text for name, text in snapshot[1].items() if text != "{}\n"}
 
 
 class ReleaseHost:
@@ -226,11 +233,31 @@ class ReleaseHost:
     def check(self, *args: str) -> dict[str, Any]:
         return json.loads(self.run("host", "check", "--clients", self.client, "--json", *args))
 
+    def killed_before_each_command(self) -> list[Snapshot]:
+        """Run host setup to its end, and return what it would have left if it was killed just before each command.
+
+        A killed process puts nothing back, so that is what the host looks like when the command starts.
+        """
+
+        states, answer = [], self._answer
+
+        def keep(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+            if self._changes(" ".join([os.path.basename(argv[0]), *argv[1:]])):
+                states.append(self.snapshot())
+            return answer(argv, **options)
+
+        with mock.patch.object(self, "_answer", keep):
+            self.setup()
+        return states
+
     @property
     def commands(self) -> list[str]:
         """The commands of the last run that change something, with the changing parts of their arguments named."""
 
-        return [self.plain(entry["line"]) for entry in self.log if not any(text in entry["line"] for text in READ_ONLY)]
+        return [self.plain(entry["line"]) for entry in self.log if self._changes(entry["line"])]
+
+    def _changes(self, line: str) -> bool:
+        return not any(text in line for text in READ_ONLY)
 
     def plain(self, line: str) -> str:
         words = ["<checkout>" if word.startswith(str(self.root / "tmp")) else word for word in line.split(" ")]
@@ -249,13 +276,13 @@ class ReleaseHost:
         wanted = component or f"{self.client}:{PLUGIN}"
         return [finding for finding in result["findings"] if finding["component"] == wanted]
 
-    def snapshot(self) -> tuple[Any, dict[str, str]]:
+    def snapshot(self) -> Snapshot:
         """The clients' state and gardenia's files, to compare or to go back to."""
 
         files = {str(p.relative_to(self.root)): p.read_text(encoding="utf-8") for p in (self.root / "data").rglob("*") if p.is_file()}
         return copy.deepcopy({key: self.state[key] for key in CLIENTS}), files
 
-    def restore(self, snapshot: tuple[Any, dict[str, str]]) -> None:
+    def restore(self, snapshot: Snapshot) -> None:
         state, files = snapshot
         self.state.update(copy.deepcopy(state), faults=[])
         self.failing_write = 0

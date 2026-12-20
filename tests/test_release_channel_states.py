@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 import release_fakes
-from release_host import PLUGIN, PLUGIN_ID, REPOSITORY, WRITE_ERROR, ReleaseHost
+from release_host import PLUGIN, PLUGIN_ID, REPOSITORY, WRITE_ERROR, ReleaseHost, Snapshot, settled
 
 OLD, NEW = "v0.9.0", "v0.10.0"
 OTHER_REPOSITORY = "another-owner/demo"
@@ -293,7 +293,7 @@ def _by_hand(host: ReleaseHost, commands: list[str]) -> None:
         release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
 
 
-def _finish_without_tags(host: ReleaseHost, done: tuple[Any, dict[str, str]]) -> None:
+def _finish_without_tags(host: ReleaseHost, done: Snapshot) -> None:
     """After a switch that stopped, let the tags be unreadable: setup waits, and its skip has the commands that finish."""
 
     stopped = host.snapshot()
@@ -310,7 +310,7 @@ def _finish_without_tags(host: ReleaseHost, done: tuple[Any, dict[str, str]]) ->
     assert host.snapshot()[0] == done[0]
 
 
-def _give_up(host: ReleaseHost, channel: str, start: tuple[Any, dict[str, str]], disabled: bool) -> None:
+def _give_up(host: ReleaseHost, channel: str, start: Snapshot, disabled: bool) -> None:
     """After a switch that stopped, set the channel back, and expect setup to bring the plugin back to where it was."""
 
     # Antigravity registers nothing. There, gardenia notes an install just before it.
@@ -321,19 +321,13 @@ def _give_up(host: ReleaseHost, channel: str, start: tuple[Any, dict[str, str]],
     assert host.code == 0
     if moved:
         assert host.content() == ("head" if channel == "release" else NEW)
+        assert host.copy()["enabled"] is not disabled
     if moved and host.client != "agy":
         assert host.marketplace() == ({"url": REPOSITORY} if channel == "release" else {"path": str(host.directory)})
-        assert host.copy()["enabled"] is not disabled
     assert _reports(host, host.check()) == []
     host.setup()
     assert [line for line in host.commands if " enable " not in line] == []
     host.set_channel(channel)
-
-
-def settled(snapshot: tuple[Any, dict[str, str]]) -> tuple[Any, dict[str, str]]:
-    """A snapshot without the records that are empty, which say the same as no record."""
-
-    return snapshot[0], {name: text for name, text in snapshot[1].items() if text != "{}\n"}
 
 
 def _reports(host: ReleaseHost, report: dict[str, Any]) -> list[str]:
@@ -343,7 +337,7 @@ def _reports(host: ReleaseHost, report: dict[str, Any]) -> list[str]:
     return [message for message in messages if "is installed but disabled" not in message]
 
 
-def _marketplace_in(snapshot: tuple[Any, dict[str, str]], host: ReleaseHost) -> dict[str, Any] | None:
+def _marketplace_in(snapshot: Snapshot, host: ReleaseHost) -> dict[str, Any] | None:
     known = snapshot[0][host.client]["marketplaces"].get(PLUGIN)
     return {key: value for key, value in known.items() if key != "seen"} if known is not None else None
 
@@ -352,12 +346,12 @@ def _copies(host: ReleaseHost) -> list[dict[str, Any]]:
     return _copies_of(host.snapshot(), host.client)
 
 
-def _copies_of(snapshot: tuple[Any, dict[str, str]], client: str) -> list[dict[str, Any]]:
+def _copies_of(snapshot: Snapshot, client: str) -> list[dict[str, Any]]:
     plugins = snapshot[0][client]["plugins"]
     return plugins if client == "claude" else list(plugins.values())
 
 
-def _recorded_in(snapshot: tuple[Any, dict[str, str]], host: ReleaseHost) -> str | None:
+def _recorded_in(snapshot: Snapshot, host: ReleaseHost) -> str | None:
     now = host.snapshot()
     host.restore(snapshot)
     recorded = host.recorded()
