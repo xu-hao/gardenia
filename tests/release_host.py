@@ -136,7 +136,7 @@ class ReleaseHost:
             return None
         if (client or self.client) == "agy":
             return payload.get("tag")
-        return payload["plugins"][0]["source"]["ref"] if payload["plugins"] else None
+        return payload["plugins"][0]["source"].get("ref") if payload["plugins"] else None
 
     def copy(self, client: str | None = None) -> dict[str, Any] | None:
         """The copy of the plugin that setup manages on the client."""

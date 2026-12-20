@@ -66,6 +66,8 @@ class Call:
             raise Refused(f"plugin '{name}' not found in marketplace '{name}'")
         if plugin["source"] == "./":
             return read_json(os.path.join(marketplace["path"], "plugin.json"))["version"], "local"
+        if plugin.get("policy", {}).get("installation") == "NOT_AVAILABLE":
+            raise Refused(f"plugin `{name}` is not available for install in marketplace `{name}`")
         assert plugin["source"]["source"] == "url", plugin
         return self.content_at(plugin["source"]["url"], plugin["source"]["ref"])
 
@@ -128,6 +130,17 @@ def marketplace_in(client, directory):
     return payload
 
 
+def is_broken(client, marketplace):
+    """Whether a registered marketplace is a local directory that holds no valid one."""
+
+    try:
+        if "path" in marketplace:
+            marketplace_in(client, marketplace["path"])
+    except Refused:
+        return True
+    return False
+
+
 def git(call):
     args = call.args
     if args[:2] == ["ls-remote", "--tags"] and len(args) == 3:
@@ -160,6 +173,9 @@ def claude(call):
         listed = []
         for copy in mine["plugins"]:
             shown = {key: value for key, value in copy.items() if key != "content"}
+            name = copy["id"].partition("@")[2]
+            if is_broken("claude", mine["marketplaces"].get(name, {})):
+                shown["errors"] = [f"Marketplace {name} failed to load: cache-miss"]
             listed.append({**shown, "enabled": overrides.get(copy["id"], copy["enabled"])})
         call.say(json.dumps(listed))
     elif args == ["plugin", "marketplace", "list", "--json"]:
@@ -242,13 +258,11 @@ def codex(call):
         call.registered("codex", args[3])
         del mine["marketplaces"][args[3]]
         return
-    broken = []
-    for name, known in mine["marketplaces"].items():
-        try:
-            "path" in known and marketplace_in("codex", known["path"])
-        except Refused:
-            path = os.path.realpath(known["path"])
-            broken.append(f"- `{name}` at {path}: marketplace root does not contain a supported manifest")
+    broken = [
+        f"- `{name}` at {os.path.realpath(known['path'])}: marketplace root does not contain a supported manifest"
+        for name, known in mine["marketplaces"].items()
+        if is_broken("codex", known)
+    ]
     if broken:
         raise Refused("\n".join(["Error: failed to load configured marketplace snapshot(s):", *broken]))
     if args == ["plugin", "list", "--json"]:
@@ -260,6 +274,7 @@ def codex(call):
                 "version": copy["version"],
                 "installed": True,
                 "enabled": copy["enabled"],
+                "marketplaceSource": codex_source(mine["marketplaces"][identifier.partition("@")[2]]),
             }
             for identifier, copy in mine["plugins"].items()
             if codex_offers(mine["marketplaces"].get(identifier.partition("@")[2]), identifier.partition("@")[0])
@@ -268,10 +283,7 @@ def codex(call):
     elif args == ["plugin", "marketplace", "list", "--json"]:
         listed = []
         for name, known in mine["marketplaces"].items():
-            if "path" in known:
-                source = {"sourceType": "local", "source": os.path.realpath(known["path"])}
-            else:
-                source = {"sourceType": "git", "source": known["url"]}
+            source = codex_source(known)
             listed.append({"name": name, "root": source["source"], "marketplaceSource": source})
         call.say(json.dumps({"marketplaces": listed}))
     elif args[:3] == ["plugin", "marketplace", "add"] and len(args) == 4:
@@ -287,6 +299,12 @@ def codex(call):
         mine["plugins"][args[2]] = {"version": version, "enabled": True, "content": content}
     else:
         call.unexpected()
+
+
+def codex_source(marketplace):
+    if "path" in marketplace:
+        return {"sourceType": "local", "source": os.path.realpath(marketplace["path"])}
+    return {"sourceType": "git", "source": marketplace["url"]}
 
 
 def codex_offers(marketplace, name):

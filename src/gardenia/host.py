@@ -19,7 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from gardenia import __version__
 from gardenia.channels import ClientChannels
-from gardenia.clients import ADAPTERS, PluginListings, Steps, read_json
+from gardenia.clients import ADAPTERS, MARKETPLACES, PluginListings, Steps, read_json
 from gardenia.models import PACKAGE_TARGET_RE, SCP_SOURCE_RE, classify_source
 from gardenia.models import (
     BUILTIN_PLUGINS,
@@ -146,7 +146,7 @@ def effective_marketplaces_root(env: Mapping[str, str] | None = None) -> Path:
     xdg = _expand_user(effective_env.get("XDG_DATA_HOME", "").strip(), effective_env)
     # The XDG Base Directory Specification has a relative path ignored.
     data_home = xdg if xdg.is_absolute() else _effective_home(effective_env) / ".local" / "share"
-    return Path(os.path.abspath(data_home)) / "gardenia" / "marketplaces"
+    return Path(os.path.abspath(data_home)) / MARKETPLACES
 
 
 def _resolve_local_source(value: str, *, config_dir: Path, env: Mapping[str, str]) -> str:
@@ -894,25 +894,6 @@ def _evaluate_client_plugins(
                 )
 
 
-def _inspect_client_plugins(
-    client: str,
-    path: str,
-    *,
-    home: Path,
-    env: Mapping[str, str],
-    findings: list[Finding],
-    specs: tuple[PluginSpec, ...],
-    listings: PluginListings | None = None,
-    cwd: str | None = None,
-) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Read specs from one client's plugins (read-only) through its adapter, returning (plugins, error)."""
-
-    return ADAPTERS[client].inspect_plugins(
-        path, env=env, home=home, findings=findings, specs=specs, listings=listings, cwd=cwd
-    )
-
-
-
 def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux: bool, with_agcoord: bool) -> bool:
     """Whether ``plugin`` is skipped because its hooks run a CLI that is skipped as platform-unsupported."""
 
@@ -1525,16 +1506,7 @@ def check_host(
         specs = config.plugins_for(client)
         expected = tuple(spec for spec in specs if spec.name not in unsupported)
         channel = channels[client] = ClientChannels(client, expected, root=marketplaces_root, env=effective_env)
-        plugins, err = _inspect_client_plugins(
-            client,
-            path,
-            home=home,
-            env=channel.env,
-            findings=findings,
-            specs=specs,
-            listings=listings,
-            cwd=channel.cwd,
-        )
+        plugins, err = channel.inspect(path, specs=specs, home=home, findings=findings, listings=listings)
         for pkg in unsupported & plugins.keys():
             plugins[pkg] = {**plugins[pkg], "status": "skipped", "reason": "platform-unsupported"}
         for info in plugins.values():
@@ -1734,10 +1706,12 @@ def _run_action(
 
     for clone, install, pkg in steps.staged:
         if action is clone:
-            tmp = staging_dirs.enter_context(
-                tempfile.TemporaryDirectory(prefix=f"gardenia-agy-{pkg}-", dir=env.get("TMPDIR") or None)
-            )
-            stage = str(Path(tmp) / "repo")
+            try:
+                checkout = tempfile.TemporaryDirectory(prefix=f"gardenia-agy-{pkg}-", dir=env.get("TMPDIR") or None)
+            except OSError as exc:
+                action.status, action.stderr = "failed", str(exc)
+                return False
+            stage = str(Path(staging_dirs.enter_context(checkout)) / "repo")
             assert clone.command is not None and install.command is not None
             clone.command[-1] = stage
             install.command[-1] = stage
@@ -2300,8 +2274,10 @@ class HostInventory:
             if path is None and adapter.needs_binary:
                 plugins, error = {}, "not-on-path"
             else:
-                plugins, error = adapter.inspect_plugins(
-                    path, env=self.env, home=_effective_home(self.env), findings=findings, specs=specs
+                # The host check reads the list in the same way, so both report the same state.
+                channel = ClientChannels(client, specs, root=effective_marketplaces_root(self.env), env=self.env)
+                plugins, error = channel.inspect(
+                    path, specs=specs, home=_effective_home(self.env), findings=findings, listings={}
                 )
             self._clients[client] = (plugins, error, findings)
         return self._clients[client]

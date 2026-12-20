@@ -17,9 +17,9 @@ from release_host import PLUGIN, PLUGIN_ID, REPOSITORY, ReleaseHost
 OLD, NEW = "v0.9.0", "v0.10.0"
 OTHER_REPOSITORY = "another-owner/demo"
 
-# Where the marketplace is registered before the run. The last four are gardenia's own directory, and each of those
-# states is reached by running gardenia.
-ELSEWHERE = ("unregistered", "default-branch", "pinned-tag", "other-directory", "returned")
+# Where the marketplace is registered before the run. The second group is gardenia's own directory, and each of those
+# states is reached by running gardenia. So is "former-directory", which is that directory under another XDG_DATA_HOME.
+ELSEWHERE = ("unregistered", "default-branch", "pinned-tag", "other-directory", "returned", "former-directory")
 OURS = ("old-release", "new-release", "no-release", "other-repository")
 
 COPIES: dict[str, dict[str, Any] | None] = {
@@ -50,7 +50,13 @@ def place(host: ReleaseHost, registration: str, copy: str) -> None:
     """Bring the fake host into a state of the matrix."""
 
     client = host.client
-    if registration in (*OURS, "returned"):
+    if registration == "former-directory":
+        host.set_channel("release")
+        data, host.env["XDG_DATA_HOME"] = host.env["XDG_DATA_HOME"], str(host.root / "former")
+        host.setup()
+        assert host.code == 0, host.log
+        host.env["XDG_DATA_HOME"] = data
+    elif registration in (*OURS, "returned"):
         host.set_channel("release")
         host.origin["tags"] = [OLD] if registration in ("old-release", "returned") else [OLD, NEW]
         if registration == "other-repository":
@@ -113,20 +119,21 @@ def listed(client: str, registration: str, copy: str) -> bool:
 
     if copy == "absent" or copy.endswith("instead"):
         return False
-    return client != "codex" or registration not in ("unregistered", "no-release")
+    return client != "codex" or registration != "unregistered"
 
 
 def move(client: str, channel: str, registration: str, copy: str) -> str:
     """What the ticket asks of setup in this state: nothing, an install, a refresh, or a switch, and "blocked" for a skip."""
 
     installed, ours = listed(client, registration, copy), registration in OURS
+    released = ours or registration == "former-directory"
     if client == "agy" and registration == "no-release":
-        ours = False  # Nothing was ever installed from a release.
+        ours = False  # gardenia has noted that it was installing a release, and not which one it installed.
     if copy.endswith("instead"):
         return "blocked" if channel == "release" or ours else "nothing"
     if channel == "default-branch":
-        step = "switch" if ours else "today"
-        if client == "agy" and ours and not installed:
+        step = "switch" if released else "today"
+        if client == "agy" and released and not installed:
             step = "install"
     elif not ours:
         registered = client != "agy" and registration != "unregistered"
@@ -139,7 +146,7 @@ def move(client: str, channel: str, registration: str, copy: str) -> str:
         step = "nothing"
     else:
         step = "refresh"
-    if step == "switch" and (copy == "project-beside" or (copy == "neighbour-beside" and not (client == "codex" and ours))):
+    if step == "switch" and (copy == "project-beside" or (copy == "neighbour-beside" and not (client == "codex" and released))):
         return "blocked"  # Codex lists no neighbour that gardenia's marketplace does not offer.
     if client == "codex" and installed and copy == "disabled" and step in ("switch", "refresh"):
         return "blocked"
@@ -151,15 +158,18 @@ def cells() -> list[Any]:
     for client in ("claude", "codex", "agy"):
         for channel in ("release", "default-branch"):
             for registration in (*ELSEWHERE, *OURS):
-                if client == "agy" and registration in ("pinned-tag", "other-directory", "default-branch"):
+                if client == "agy" and registration in ("pinned-tag", "other-directory", "default-branch", "former-directory"):
                     continue  # Antigravity registers no marketplaces.
-                if channel == "default-branch" and registration not in (*OURS, "returned"):
+                if channel == "default-branch" and registration not in (*OURS, "returned", "former-directory"):
                     continue  # The release channel has no part in these: see test_release_channel.py.
                 for copy in (*COPIES, *UNMANAGED[client]):
-                    if client == "claude" and registration in OURS and copy == "unreleased":
+                    if client == "claude" and registration in (*OURS, "former-directory") and copy == "unreleased":
                         continue  # A copy goes with its marketplace, so one from the default branch is never left there.
-                    if client == "codex" and channel == "default-branch" and (registration, copy) == ("no-release", "disabled"):
-                        continue  # Codex does not list the copy, so whether it is disabled is not known until the switch.
+                    if channel == "default-branch" and registration == "former-directory":
+                        if client != "codex" or not listed(client, registration, copy):
+                            continue  # Only Codex's plugin list says where a plugin comes from.
+                    if client == "codex" and (registration, copy) == ("unregistered", "disabled"):
+                        continue  # Codex does not list the copy, so that it is disabled shows only during the install.
                     rows.append(pytest.param(client, channel, registration, copy, id=f"{client}-{channel}-{registration}-{copy}"))
     return rows
 
@@ -242,23 +252,43 @@ def test_every_state_reaches_its_channel_whichever_step_fails(
                     release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
                 assert host.snapshot()[0] == done[0]
                 host.restore(stopped)
+                if channel == "release" and copy in ("older", "disabled"):
+                    _finish_without_tags(host, done)
+                    host.restore(stopped)
             host.setup()
             assert host.code == 0
             assert settled(host.snapshot()) == settled(done)
-            if step == "switch" and client != "agy" and copy in ("older", "disabled"):
+            if step == "switch" and copy in ("older", "disabled"):
                 host.restore(stopped)
                 _give_up(host, channel, start, disabled)
+
+
+def _finish_without_tags(host: ReleaseHost, done: tuple[Any, dict[str, str]]) -> None:
+    """After a switch that stopped, let the tags be unreadable: setup waits, and its skip has the commands that finish."""
+
+    stopped = host.snapshot()
+    host.origin["unreadable"] = 6  # The attempts of one check and one setup.
+    reported = [finding for finding in host.findings(host.check()) if "stopped" in finding["message"]]
+    skip = host.actions(host.setup())[0]
+    assert host.code == 0 and host.commands == [] and host.snapshot() == stopped and skip["status"] == "skipped"
+    assert bool(reported) == (host.client == "codex" or stopped[0] != done[0])
+    for finding in reported:
+        assert f"{finding['message']} To finish the switch with {NEW}, run: {finding['remediation']}." in skip["description"]
+        for command in finding["remediation"].split(" && "):
+            release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
+    assert host.snapshot()[0] == done[0]
 
 
 def _give_up(host: ReleaseHost, channel: str, start: tuple[Any, dict[str, str]], disabled: bool) -> None:
     """After a switch that stopped, set the channel back, and expect setup to bring the plugin back to where it was."""
 
-    registered = host.marketplace()
+    moved = host.client == "agy" or host.marketplace() != _marketplace_in(start, host)
     host.set_channel("release" if channel == "default-branch" else "default-branch")
     host.setup()
     assert host.code == 0
-    if registered != _marketplace_in(start, host):
+    if moved:
         assert host.content() == ("head" if channel == "release" else NEW)
+    if moved and host.client != "agy":
         assert host.marketplace() == ({"url": REPOSITORY} if channel == "release" else {"path": str(host.directory)})
         assert host.copy()["enabled"] is not disabled
     assert _reports(host, host.check()) == []

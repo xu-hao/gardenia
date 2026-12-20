@@ -12,8 +12,9 @@ import os
 import re
 import shlex
 import shutil
+import threading
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from gardenia.models import SCP_SOURCE_RE, PluginSpec, classify_source, parse_version, run_cmd
@@ -77,21 +78,27 @@ def _repository_key(url: str) -> tuple[str, str]:
     if scp is not None:
         host, path = scp["host"], scp["path"]
     else:
-        parts = urlsplit(url)
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return "", url
         host, path = parts.hostname or "", parts.path
     return host.casefold(), path.strip("/").removesuffix(".git").casefold()
 
 
-def read_release_tags(url: str, env: Mapping[str, str]) -> TagRead:
-    """Read a repository's stable release tags, trying a failed read again a few times. Git never prompts."""
+def read_release_tags(url: str, env: Mapping[str, str], *, pause: Callable[[float], Any] = time.sleep) -> TagRead:
+    """Read a repository's stable release tags, trying a failed read again a few times. Git never prompts.
+
+    pause waits the given seconds before another attempt, and returns True when there must be none.
+    """
 
     if shutil.which("git", path=env.get("PATH")) is None:
         return TagRead(problem="git was not found on PATH", remedy="Install git.")
     command = ["git", "ls-remote", "--tags", url]
     attempts = len(TAG_READ_PAUSES_SECONDS) + 1
     for attempt in range(attempts):
-        if attempt:
-            time.sleep(TAG_READ_PAUSES_SECONDS[attempt - 1])
+        if attempt and pause(TAG_READ_PAUSES_SECONDS[attempt - 1]):
+            break
         # Outside any repository, so that the settings of the one gardenia runs in do not redirect the address.
         result = run_cmd(
             command,
@@ -113,9 +120,15 @@ def read_plugin_tags(plugins: Sequence[PluginSpec], env: Mapping[str, str]) -> d
 
     if not plugins:
         return {}
+    stop = threading.Event()
     with ThreadPoolExecutor(max_workers=len(plugins)) as pool:
-        reads = pool.map(partial(read_release_tags, env=env), [release_url(plugin.source) for plugin in plugins])
-        return {plugin.name: read for plugin, read in zip(plugins, reads)}
+        try:
+            read = partial(read_release_tags, env=env, pause=stop.wait)
+            reads = pool.map(read, [release_url(plugin.source) for plugin in plugins])
+            return {plugin.name: tags for plugin, tags in zip(plugins, reads)}
+        finally:
+            # The pool waits for its threads, so an interrupt has to end their retries.
+            stop.set()
 
 
 def newest_release_tag(tags: Iterable[str], ceiling: Version | None = None) -> str | None:
