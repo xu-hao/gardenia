@@ -7,6 +7,7 @@ isolated home, as far as gardenia depends on it. Git is the real one, and every 
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import io
 import json
@@ -29,6 +30,8 @@ SOURCE = "example-owner/demo"
 PLUGIN_ID = "demo@demo"
 CLAUDE_FILE, CODEX_FILE = ".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"
 READS = ("--version", "list", "agc --json", "agcoord-broker")
+# The variables that name a client's directories: the one for everything, and one for the plugins alone.
+STATE = {"claude": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR"), "codex": ("CODEX_HOME",)}
 
 # Building the parser takes longer than most runs here.
 _parser = functools.cache(cli.build_parser)
@@ -127,8 +130,13 @@ class ReleaseHost:
         self.marketplaces: dict[str, dict[str, Any]] = {}
         self.copies: list[dict[str, Any]] = []
         self.saved: dict[str, str] = {}
-        # The number of failures that each start of a command line still has.
+        # The number of failures that each start of a command line still has, and the same for the clients in trials.
         self.faults: dict[str, int] = {}
+        self.trial_faults: dict[str, int] = {}
+        # The clients that the last run started away from the user's directories, by their own one.
+        self.trials: dict[Path, ReleaseHost] = {}
+        # The variables that a wrapper sets, whatever the client gets from gardenia.
+        self.wrapper: dict[str, str] = {}
         # What the last run of gardenia started, and where the commands of the client and of uv ran.
         self.log: list[str] = []
         self.git_log: list[str] = []
@@ -209,7 +217,7 @@ class ReleaseHost:
 
         out, err = io.StringIO(), io.StringIO()
         self.log, self.git_log, self.directories = [], [], set()
-        self.plugin_directories = []
+        self.plugin_directories, self.trials = [], {}
         stand_in = SimpleNamespace(run=self._run, TimeoutExpired=subprocess.TimeoutExpired)
         with (
             mock.patch("gardenia.models.subprocess", stand_in),
@@ -249,29 +257,56 @@ class ReleaseHost:
     def _run(self, argv: list[str], *, cwd: str | None, env: dict[str, str], **options: Any) -> subprocess.CompletedProcess[str]:
         name, arguments = os.path.basename(argv[0]), argv[1:]
         line = shlex.join([name, *arguments])
-        fault = next((start for start, times in self.faults.items() if line.startswith(start) and times > 0), None)
+        client = self._client_in(name, env, Path(cwd or os.getcwd()))
+        fault = next((start for start, times in client.faults.items() if line.startswith(start) and times > 0), None)
         if fault is not None:
-            self.faults[fault] -= 1
+            client.faults[fault] -= 1
         if name == "git":
             self.git_log.append(line)
             if fault is None:
                 return subprocess.run(argv, cwd=cwd, env=env, **options)
         else:
-            self.log.append(line)
+            client.log.append(line)
             if arguments[:1] == ["plugin"]:
                 self.plugin_directories.append((line, str(cwd or os.getcwd())))
             self.directories.add(str(cwd or os.getcwd()))
             homes = [env[variable] for variable in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if variable in env]
-            self.client_homes.update(os.path.join(cwd or os.getcwd(), home) for home in homes)
+            client.client_homes.update(os.path.join(cwd or os.getcwd(), home) for home in homes)
         if fault is not None:
             return subprocess.CompletedProcess(argv, 1, "", "the test made this command fail\n")
         if shutil.which(name, path=self.env["PATH"]) is None:
             raise FileNotFoundError(name)
         try:
-            answer = getattr(self, f"_{name}", self._linked_cli)
+            answer = getattr(client, f"_{name}", self._linked_cli)
             return subprocess.CompletedProcess(argv, 0, answer([name, *arguments], Path(cwd or os.getcwd())) or "", "")
         except Refused as refusal:
             return subprocess.CompletedProcess(argv, 1, "", f"{refusal}\n")
+
+    def _places(self, name: str, env: dict[str, str], cwd: Path) -> list[Path]:
+        """The directories where a client keeps its settings and its plugins."""
+
+        env = {**env, **self.wrapper}
+        main, *others = STATE[name]
+        place = cwd / (env.get(main) or self.home / f".{name}")
+        return [place, *(cwd / (env.get(variable) or place / "plugins") for variable in others)]
+
+    def _client_in(self, name: str, env: dict[str, str], cwd: Path) -> ReleaseHost:
+        """The host as a client sees it. Away from all of the user's directories, the client starts with nothing."""
+
+        if name not in STATE:
+            return self
+        own, places = self._places(name, self.env, self.cwd), self._places(name, env, cwd)
+        new = [place for place in places if place not in own]
+        if len(new) == len(places) and places[0] not in self.trials:
+            assert not any(place.exists() and os.listdir(place) for place in places)
+            trial = copy.copy(self)
+            trial.client, trial.home, trial.faults = name, places[0], self.trial_faults
+            trial.marketplaces, trial.copies, trial.saved, trial.log, trial.client_homes = {}, [], {}, [], set()
+            self.trials[places[0]] = trial
+        for place in new:
+            place.mkdir(exist_ok=True)
+            (place / "state").touch()
+        return self.trials[places[0]] if len(new) == len(places) else self
 
     # What Claude Code and Codex share: a marketplace is a directory that names its plugins.
 
@@ -283,12 +318,11 @@ class ReleaseHost:
         if found is None:
             raise Refused(f"no marketplace file in {directory}")
         catalog = json.loads(found.read_text(encoding="utf-8"))
-        if self.client == "claude" and "owner" not in catalog:
-            raise Refused("owner: Invalid input: expected object, received undefined")
         if self.client == "claude":
-            root = catalog.get("metadata", {}).get("pluginRoot")
-            if root is not None and (not root or root.startswith("/")):
-                raise Refused("metadata.pluginRoot must be a nonempty relative path")
+            owner = catalog.get("owner")
+            named = isinstance(owner, dict) and isinstance(owner.get("name"), str) and owner["name"] != ""
+            if not named or not isinstance(owner.get("email", ""), str):
+                raise Refused(f"Invalid schema: {found} owner: Invalid input")
         return catalog
 
     def _clone(self, source: str, ref: str | None = None) -> Path:
@@ -314,21 +348,30 @@ class ReleaseHost:
             raise Refused(f"marketplace '{name}' is not configured")
         return self.marketplaces[name]
 
+    def _entry(self, identifier: str) -> dict[str, Any]:
+        name, _, marketplace_name = identifier.partition("@")
+        catalog = self._catalog(self._marketplace(marketplace_name)["directory"])
+        entry = next((item for item in catalog["plugins"] if item["name"] == name), None)
+        if entry is None:
+            raise Refused(f"plugin '{name}' was not found in marketplace '{marketplace_name}'")
+        return entry
+
     def _offered(self, identifier: str) -> Path:
         """The directory that a marketplace entry leads to. The client follows it out of the marketplace too."""
 
-        name, _, marketplace_name = identifier.partition("@")
-        directory = self._marketplace(marketplace_name)["directory"]
-        catalog = self._catalog(directory)
-        source = next((item["source"] for item in catalog["plugins"] if item["name"] == name), None)
-        if source is None:
-            raise Refused(f"plugin '{name}' was not found in marketplace '{marketplace_name}'")
+        source = self._entry(identifier)["source"]
         if isinstance(source, dict) and source["source"] != "local":
             return self._clone(source["url"])
         path = source if isinstance(source, str) else source["path"]
         if {".", ".."} & {*path.split("/")[1:]}:
-            raise Refused(f"the path of plugin '{name}' does not stay inside marketplace '{marketplace_name}'")
-        return directory / ("" if path.startswith(".") else catalog["metadata"]["pluginRoot"]) / path
+            raise Refused(f"the path of plugin '{identifier}' does not stay inside its marketplace")
+        directory = self._marketplace(identifier.partition("@")[2])["directory"]
+        if path.startswith("."):
+            return directory / path
+        root = self._catalog(directory)["metadata"]["pluginRoot"]
+        if not root or root.startswith("/"):
+            raise Refused("a bare name needs a relative metadata.pluginRoot")
+        return directory / root / path
 
     def _loaded_from(self, copy: dict[str, Any]) -> Path:
         """The directory that the client loads a plugin from. Claude Code reads a local marketplace in place."""
@@ -338,13 +381,16 @@ class ReleaseHost:
             return self._offered(copy["id"])
         return copy["path"]
 
-    def _install(self, identifier: str, files: Path, enabled: bool, *, keep_old_files: bool = False) -> None:
-        version = json.loads((files / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
+    def _install(self, identifier: str, files: Path, enabled: bool, *, update: bool = False) -> None:
+        manifest = json.loads((files / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
         name, _, marketplace_name = identifier.partition("@")
+        if not isinstance(manifest, dict) and not update:
+            raise Refused(f"plugin '{name}' has an invalid manifest file")
+        version = manifest["version"] if isinstance(manifest, dict) else "unknown"
         path = self.home / ".codex/plugins/cache" / marketplace_name / name / version
-        if not (keep_old_files and path.exists()):
+        if not (update and path.exists()):
             shutil.rmtree(path, ignore_errors=True)
-            shutil.copytree(files, path)
+            shutil.copytree(files, path, symlinks=True)
         self.copies = [copy for copy in self.copies if (copy["id"], copy["scope"]) != (identifier, "user")]
         self.copies.append({"id": identifier, "scope": "user", "version": version, "enabled": enabled, "path": path})
 
@@ -353,6 +399,15 @@ class ReleaseHost:
         if copy is None:
             raise Refused(f"plugin '{identifier}' is not installed")
         return copy
+
+    def _find_dependencies(self, dependencies: Any) -> None:
+        """Claude Code installs a plugin only when it finds those that its entry depends on, also in other marketplaces."""
+
+        for item in dependencies if isinstance(dependencies, list) else [None]:
+            name, place = (item["name"], item["marketplace"]) if isinstance(item, dict) else (item, self.plugin)
+            if not isinstance(name, str) or not isinstance(place, str):
+                raise Refused("dependencies: Invalid input")
+            self._entry(name if "@" in name else f"{name}@{place}")
 
     def _claude(self, command: list[str], cwd: Path) -> str | None:
         # The settings of the project that a command runs in can disable a plugin, and lose a marketplace that is removed.
@@ -395,11 +450,12 @@ class ReleaseHost:
                     settings_path.write_text(json.dumps(settings), encoding="utf-8")
             case ["plugin", "install", identifier, "--scope", "user"]:
                 files = self._offered(identifier)
+                self._find_dependencies(self._entry(identifier).get("dependencies", []))
                 if all((copy["id"], copy["scope"]) != (identifier, "user") for copy in self.copies):
                     self._install(identifier, files, True)
             case ["plugin", "update", identifier, "--scope", "user"]:
                 copy, files = self._named(identifier), self._offered(identifier)
-                self._install(identifier, files, copy["enabled"], keep_old_files=True)
+                self._install(identifier, files, copy["enabled"], update=True)
             case ["plugin", ("enable" | "disable") as verb, identifier, "--scope", "user"]:
                 copy = self._named(identifier)
                 if copy["enabled"] == (verb == "enable"):
@@ -445,6 +501,8 @@ class ReleaseHost:
                 self._marketplace(name)
                 del self.marketplaces[name]
             case ["plugin", "add", identifier]:
+                if self._entry(identifier).get("policy", {}).get("installation") == "NOT_AVAILABLE":
+                    raise Refused(f"plugin '{identifier}' is not available for install")
                 self._install(identifier, self._offered(identifier), True)
             case ["plugin", "remove", identifier]:
                 self.copies = [copy for copy in self.copies if copy["id"] != identifier]
