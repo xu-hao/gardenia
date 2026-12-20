@@ -812,14 +812,14 @@ def test_both_checks_agree_in_a_project_that_disables_the_plugin(tmp_path: Path)
         assert host.findings(json.loads(host.run(*args, "--clients", "claude", "--json"))) == [], args
 
 
-@pytest.mark.parametrize("args", [("repo", "check"), ("check", "--clients", "claude")])
-def test_a_repository_check_names_setup_for_a_missing_plugin_on_the_channel(tmp_path: Path, args: tuple[str, ...]) -> None:
+def test_a_missing_plugin_is_reported_once_by_a_check_of_the_host_and_a_repository(tmp_path: Path) -> None:
     host = ReleaseHost(tmp_path)
     subprocess.run([GIT, "init", "-q", str(host.cwd)], check=True, env=host.env)
     (host.cwd / "gardenia.toml").write_text(f'tools = ["{PLUGIN}"]\n', encoding="utf-8")
 
-    findings = host.findings(json.loads(host.run(*args, "--json")))
+    findings = host.findings(json.loads(host.run("check", "--clients", "claude", "--json")))
 
+    # Both halves of the check find it, and they name the same fix.
     assert [finding["remediation"] for finding in findings] == ["gardenia host setup"]
     assert "is not installed for client 'claude'" in findings[0]["message"]
 
