@@ -51,6 +51,7 @@ NAME_AT_MARKETPLACE = re.compile(r"[^\s@]+@[^\s@]+")
 # A bare plugin name (Antigravity name) has no whitespace and no @.
 BARE_NAME = re.compile(r"[^\s@]+")
 
+
 def _name_part(identifier: str) -> str:
     """Return the plugin name of an identifier: the part before the @, or the whole identifier when there is none."""
 
@@ -172,6 +173,7 @@ class ClientAdapter:
     # The variables that name the directories where the client keeps its marketplaces and plugins. A client without them
     # keeps an installed plugin when it refuses another copy, and has no marketplaces that setup could lose.
     state_variables: tuple[str, ...] = ()
+    # Whether the client refuses such a file when it does not name an owner.
     marketplace_needs_owner = False
 
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
@@ -419,12 +421,14 @@ class ClientAdapter:
 
         if not self.state_variables:
             return None
+        verdict = None
         try:
             # Codex warns about a home in the system's directory for temporary files.
-            with tempfile.TemporaryDirectory(prefix=".trial-", dir=Path(plugin.source).parent) as trial:
-                return self._refusal_in(Path(trial), plugin, env)
+            with tempfile.TemporaryDirectory(prefix=".trial-", dir=Path(plugin.source).parent, ignore_cleanup_errors=True) as trial:
+                verdict = self._refusal_in(Path(trial), plugin, env)
         except OSError:
-            return None
+            pass
+        return verdict
 
     def _refusal_in(self, trial: Path, plugin: PluginSpec, env: Mapping[str, str]) -> str | None:
         places = [trial / variable for variable in self.state_variables]
@@ -597,11 +601,11 @@ class ClaudeAdapter(ClientAdapter):
     def _trial_commands(self, plugin: PluginSpec) -> list[list[str]]:
         commands = super()._trial_commands(plugin)
         marketplace = json.loads(Path(plugin.source, self.marketplace_files[0]).read_text(encoding="utf-8"))
-        documents = [marketplace, *(path for path in Path(plugin.source).rglob(".claude-plugin/plugin.json"))]
+        documents = [marketplace]
+        for path in Path(plugin.source).rglob(".claude-plugin/plugin.json"):
+            with contextlib.suppress(OSError, ValueError):
+                documents.append(json.loads(path.read_text(encoding="utf-8")))
         for document in documents:
-            if isinstance(document, Path):
-                with contextlib.suppress(OSError, ValueError):
-                    document = json.loads(document.read_text(encoding="utf-8"))
             entries = [document] if isinstance(document, dict) else []
             if entries and isinstance(document.get("plugins"), list):
                 entries.extend(document["plugins"])

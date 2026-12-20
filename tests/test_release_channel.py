@@ -1376,3 +1376,22 @@ def test_external_dependency_in_manifest_is_not_tried_in_empty_home(new_host: Ne
     publish(host, {"plugins/demo/.claude-plugin/plugin.json": manifest})
     host.setup()
     assert host.content == "v0.11.0"
+
+
+def test_cleanup_error_does_not_erase_a_client_refusal(new_host: NewHost) -> None:
+    host = on_release(new_host())
+    before = (host.content, dict(host.saved), (host.checkout / ".git/gardenia-release").read_text())
+    publish(host, {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": "x", "email": 5})})
+    original = tempfile.TemporaryDirectory._rmtree
+
+    def cleanup(name: str, **kwargs: Any) -> None:
+        original(name, **kwargs)
+        if Path(name).name.startswith(".trial-"):
+            raise OSError("Directory not empty")
+
+    with mock.patch.object(tempfile.TemporaryDirectory, "_rmtree", side_effect=cleanup):
+        action = host.setup()[-1]
+
+    assert action["kind"] == "skip" and "owner" in action["description"]
+    assert host.changes == []
+    assert (host.content, host.saved, (host.checkout / ".git/gardenia-release").read_text()) == before
