@@ -57,6 +57,8 @@ class WantedRelease:
     release: Release | None = None
     problem: str = ""
     remedy: str = ""
+    # Whether a switch that an earlier run began may still be finished with the release that it was for.
+    resumable: bool = True
 
 
 def release_url(source: str) -> str:
@@ -174,5 +176,6 @@ def wanted_release(
         return WantedRelease(
             problem=f"every release is above {limit}",
             remedy="Run 'gardenia host setup --upgrade' to upgrade the CLI.",
+            resumable=False,
         )
     return WantedRelease(Release(release_url(plugin.source), tag))

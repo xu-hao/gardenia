@@ -20,7 +20,7 @@ import pytest
 
 import release_fakes
 from conftest import make_isolated_env
-from release_host import CLIENTS, GIT, PLUGIN, PLUGIN_ID, REPOSITORY, URL, ReleaseHost
+from release_host import CLIENTS, GIT, PLUGIN, PLUGIN_ID, REPOSITORY, URL, WRITE_ERROR, ReleaseHost
 
 import gardenia
 from gardenia import releases
@@ -68,6 +68,13 @@ def on_default_branch(tmp_path: Path, client: str, **options: Any) -> ReleaseHos
     assert host.code == 0 and host.content() == "head"
     host.set_channel("release")
     return host
+
+
+def by_user(host: ReleaseHost, *lines: str) -> None:
+    """Run commands that gardenia printed, and expect that they work."""
+
+    for command in " && ".join(lines).split(" && "):
+        assert release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))[0] == 0, command
 
 
 def set_in_project(host: ReleaseHost, *, enabled: bool) -> Path:
@@ -142,12 +149,23 @@ def test_a_marketplace_that_is_gone_changes_nothing_without_the_release_channel(
     plan = host.setup("--dry-run", "--upgrade")
 
     # Claude Code reports a load error for the plugin, and gardenia looks whether the directory was one of its own.
-    reads = [entry for entry in host.log if entry["line"].startswith("claude plugin marketplace")]
-    assert [entry["line"] for entry in reads] == ["claude plugin marketplace list --json"]
+    reads = [(entry["line"], entry["cwd"]) for entry in host.log if entry["line"].startswith("claude plugin marketplace")]
+    assert reads == [("claude plugin marketplace list --json", "/")]
     assert host.findings(report) == host.findings(report, "claude") == []
     assert report["host"]["clients"]["claude"]["plugins"][PLUGIN]["registered_channel"] is None
     assert host.planned(plan)[-2:] == TODAY["claude"]["upgrade"]
     assert host.state["claude"]["plugins"] == [copy]
+
+
+def test_a_load_error_of_another_plugin_reads_nothing_more(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, channel=None)
+    host.setup()
+    host.state["claude"]["marketplaces"]["other"] = {"path": str(tmp_path / "gone")}
+    host.state["claude"]["plugins"].append({"id": "other@other", "scope": "user", "version": "1.0.0", "enabled": True, "content": "x"})
+
+    host.check()
+
+    assert not any("marketplace" in entry["line"] for entry in host.log)
 
 
 # The setting.
@@ -414,14 +432,13 @@ def test_an_unreadable_tag_leaves_the_plugin_as_it_is(
     assert [entry["line"] for entry in host.log].count(command) == (0 if cause == "no-git" else 3)
     assert not any(PLUGIN in line for line in host.commands)
     assert host.snapshot() == before
+    left = "Setup leaves the plugin as it is." if installed else "Setup does not install it."
     assert [(action["status"], action["description"]) for action in host.actions(result)] == [
-        (
-            "skipped",
-            f"Skipping {client} plugin '{PLUGIN}': the release of {REPOSITORY} is unknown, because {reason}. "
-            f"Setup leaves the plugin as it is. {remedy}",
-        )
+        ("skipped", f"Skipping {client} plugin '{PLUGIN}': the release of {REPOSITORY} is unknown, because {reason}. {left} {remedy}")
     ]
     report = host.check()
+    # Setup cannot install a plugin whose release is unknown, so the check does not send the user there.
+    assert [finding["remediation"] for finding in host.findings(report)] == ([] if installed else [remedy])
     plugin = report["host"]["plugins"][PLUGIN]
     assert (plugin["wanted_tag"], plugin["status"], plugin["reason"]) == (None, "unknown", reason)
     assert host.findings(report, f"plugin:{PLUGIN}") == [
@@ -634,8 +651,9 @@ def test_the_plan_says_what_claude_code_deletes_in_a_switch(tmp_path: Path) -> N
     reported = host.findings(host.check())
     assert [(finding["message"], finding["remediation"]) for finding in reported] == [
         (
-            f"Plugin '{PLUGIN}' in client 'claude' is registered to {REPOSITORY}, not to its release v0.10.0.",
-            "gardenia host setup  # Claude Code deletes the plugin's saved options and data in this switch",
+            f"Plugin '{PLUGIN}' in client 'claude' is registered to {REPOSITORY}, not to its release v0.10.0. "
+            "The switch deletes the plugin's saved options and data.",
+            "gardenia host setup",
         )
     ]
 
@@ -677,6 +695,20 @@ def test_a_switch_that_would_remove_another_copy_is_skipped_with_the_steps_that_
     assert finding["remediation"] == f"{step[0].upper()}{step[1:]}, then run: gardenia host setup"
 
 
+def test_a_copy_in_a_project_does_not_hold_back_a_plugin_whose_marketplace_is_gone(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    host.setup()
+    other = {"id": PLUGIN_ID, "scope": "project", "projectPath": "/srv/work", "version": "0.1.0", "enabled": True, "content": "x"}
+    host.state["claude"]["plugins"].append(other)
+    del host.state["claude"]["marketplaces"][PLUGIN]
+
+    host.setup()
+
+    # Nothing is left to remove that would take the other copy along.
+    assert host.code == 0 and host.commands == [f"claude plugin uninstall {PLUGIN_ID} --scope user", *INSTALL["claude"]]
+    assert host.content() == "v0.10.0" and other in host.state["claude"]["plugins"]
+
+
 def test_a_disabled_codex_plugin_is_not_moved_because_that_would_enable_it(tmp_path: Path) -> None:
     host = on_default_branch(tmp_path, "codex")
     host.copy()["enabled"] = False
@@ -696,8 +728,16 @@ def test_a_disabled_codex_plugin_is_not_moved_because_that_would_enable_it(tmp_p
     [
         ("claude", f"ssh://git@git.example.com/{REPOSITORY}.git", True),
         ("claude", f"file:///srv/git/{REPOSITORY}.git", True),
+        # Claude Code takes an https address for that of a marketplace.json file, unless it knows that it can clone it.
+        ("claude", f"https://git.example.com/{REPOSITORY}", True),
+        ("claude", f"git+https://git.example.com/{REPOSITORY}", True),
+        ("claude", f"https://git.example.com/{REPOSITORY}.git", False),
+        ("claude", f"https://git.example.com/_git/{REPOSITORY}", False),
+        ("claude", f"https://github.com/{REPOSITORY}", False),
+        ("claude", f"https://reader@gitlab.com/group/{REPOSITORY}", False),
         ("claude", f"git@git.example.com:{REPOSITORY}.git", False),
         ("codex", f"file:///srv/git/{REPOSITORY}.git", True),
+        ("codex", f"https://git.example.com/{REPOSITORY}", False),
         ("codex", f"ssh://git@git.example.com/{REPOSITORY}.git", False),
     ],
 )
@@ -712,7 +752,18 @@ def test_a_source_the_client_cannot_register_is_not_switched_back_to(
 
     assert host.code == 0
     assert host.content() == ("v0.10.0" if refused else "head")
-    assert (f"cannot register '{source}' as a marketplace" in host.actions(result)[0]["description"]) == refused
+    refusal = f"cannot register '{source.removeprefix('git+')}' as a marketplace"
+    assert (refusal in host.actions(result)[0]["description"]) == refused
+
+
+def test_a_release_comes_from_a_source_that_claude_code_cannot_register(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    host.entry = f'source = "ssh://git@git.example.com/{REPOSITORY}.git"'
+    host.write_config()
+
+    host.setup()
+
+    assert (host.code, host.commands, host.content()) == (0, SWITCH["claude"], "v0.10.0")
 
 
 @pytest.mark.parametrize("client", ["claude", "codex"])
@@ -793,7 +844,7 @@ def test_a_failed_switch_names_the_commands_that_finish_it(tmp_path: Path) -> No
         f"    $ claude plugin disable {PLUGIN_ID} --scope user\n"
     ) in text
     messages = [finding["message"] for finding in host.findings(host.check())]
-    assert f"Plugin '{PLUGIN}' in client 'claude' is not installed again yet, because a switch of its channel stopped." in messages
+    assert f"Plugin '{PLUGIN}' in client 'claude' is not installed, because an earlier switch stopped halfway." in messages
 
     host.setup()
 
@@ -813,10 +864,63 @@ def test_a_plugin_that_a_stopped_switch_left_enabled_is_reported_and_disabled_ag
     reported = [(finding["message"], finding["remediation"]) for finding in host.findings(host.check())]
     host.setup()
 
-    why = "is enabled, but was disabled before a switch of its channel that stopped."
+    why = "is enabled, but was disabled before a switch that stopped halfway."
     assert reported == [(f"Plugin '{PLUGIN}' in client 'claude' {why}", "gardenia host setup")]
     assert host.code == 0 and host.commands == [f"claude plugin disable {PLUGIN_ID} --scope user"]
     assert host.copy()["enabled"] is False
+
+
+def test_a_disabled_plugin_stays_disabled_after_the_user_finishes_its_switch(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    host.copy()["enabled"] = False
+    host.fail("claude plugin install")
+    failed = next(action for action in host.actions(host.setup()) if action["status"] == "failed")
+    by_user(host, *failed["recovery"])
+    assert host.copy()["enabled"] is False
+
+    # While the note of the switch is there, the next setup would turn off again what the user turns on.
+    assert {finding["remediation"] for finding in host.findings(host.check())} == {"gardenia host setup"}
+    host.setup()
+    assert host.commands == [] and host.copy()["enabled"] is False
+
+    disabled = host.findings(host.check())
+    assert len(disabled) == 1 and "is installed but disabled" in disabled[0]["message"]
+    by_user(host, disabled[0]["remediation"])
+    host.setup()
+    assert host.commands == [] and host.copy()["enabled"] is True and host.findings(host.check()) == []
+
+
+@pytest.mark.parametrize("channel", ["release", "default-branch"])
+def test_a_disabled_plugin_stays_disabled_when_its_switch_stops_twice(tmp_path: Path, channel: str) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    host.copy()["enabled"] = False
+    host.fail("claude plugin install" if channel == "release" else "claude plugin marketplace add")
+    host.setup()
+    assert host.code == 1
+
+    host.set_channel(channel)
+    host.fail("claude plugin disable")
+    host.setup()
+    assert host.code == 1 and host.copy()["enabled"] is True
+    host.setup()
+
+    assert host.code == 0 and host.commands == [f"claude plugin disable {PLUGIN_ID} --scope user"]
+    assert host.content() == ("v0.10.0" if channel == "release" else "head")
+
+
+def test_a_new_release_is_installed_where_a_stopped_switch_left_the_plugin_enabled(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    host.copy()["enabled"] = False
+    host.fail("claude plugin disable")
+    host.setup()
+    host.origin["tags"].append("v0.11.0")
+
+    messages = [finding["message"] for finding in host.findings(host.check())]
+    host.setup()
+
+    assert messages == [f"Plugin '{PLUGIN}' in client 'claude' is 0.10.0, older than its release v0.11.0."]
+    assert host.commands == [*REFRESH["claude"], f"claude plugin disable {PLUGIN_ID} --scope user"]
+    assert (host.content(), host.copy()["enabled"]) == ("v0.11.0", False)
 
 
 @pytest.mark.parametrize("channel, content", [("release", "v0.10.0"), ("default-branch", "head")])
@@ -860,16 +964,56 @@ def test_a_stopped_switch_is_not_hidden_by_a_release_that_became_unknown(
     result = host.setup()
 
     assert host.code == 0 and host.commands == [] and host.snapshot() == stopped
-    assert "a switch of its channel" in finding["message"] and "stopped" in finding["message"]
+    assert "a switch that stopped halfway" in finding["message"] or "an earlier switch stopped halfway" in finding["message"]
     commands = finding["remediation"].split(" && ")
     assert [host.plain(command) for command in commands] == by_hand
     skip = host.actions(result)[0]["description"]
     assert "the release of example-owner/demo is unknown, because 'git ls-remote" in skip
     assert "Setup leaves the plugin as it is" not in skip
-    assert f"{finding['message']} To finish the switch with v0.10.0, run: {finding['remediation']}." in skip
-    for command in commands:
-        assert release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))[0] == 0
+    assert skip.endswith(f"{finding['message']} To finish the switch with v0.10.0, run: {finding['remediation']}")
+    by_user(host, finding["remediation"])
     assert host.content() == "v0.10.0"
+
+
+@pytest.mark.parametrize("change", ["another-source", "older-cli"])
+def test_a_stopped_switch_is_not_finished_with_a_release_that_is_not_wanted_any_more(tmp_path: Path, change: str) -> None:
+    host = ReleaseHost(tmp_path, channel=None)
+    with_cli(host, "0.10.0")
+    host.setup()
+    host.set_channel("release")
+    host.fail("claude plugin install")
+    host.setup()
+    assert host.code == 1 and host.recorded() == "v0.10.0"
+    if change == "another-source":
+        host.add_origin("another-owner/demo", PLUGIN, ("v0.10.0",))["unreadable"] = 100
+        host.entry = f'source = "another-owner/demo"\ncli = "{PLUGIN}"'
+    else:
+        host.state["clis"][PLUGIN] = "0.8.0"
+    host.write_config()
+
+    report, result = host.check(), host.setup()
+
+    assert host.code == 0 and host.commands == []
+    assert "To finish the switch" not in host.actions(result)[0]["description"]
+    assert not any("claude plugin" in finding["remediation"] for finding in host.findings(report))
+
+
+def test_a_codex_plugin_that_was_disabled_after_a_stopped_switch_stays_disabled(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "codex")
+    host.fail("codex plugin add")
+    host.setup()
+    assert host.code == 1
+    host.copy()["enabled"] = False  # Codex lists the old copy again, and the user turns it off.
+
+    for unreadable in (0, 100):
+        host.origin["unreadable"] = unreadable
+        fixes = [finding["remediation"] for finding in host.findings(host.check())]
+        skip = host.actions(host.setup())[0]["description"]
+
+        assert host.code == 0 and host.commands == [] and host.copy()["enabled"] is False
+        assert len(fixes) == 2 and all(fix.startswith("Set enabled = true under ") for fix in fixes)
+        assert "codex plugin add demo@demo" not in skip.partition(" To go on, ")[2]
+        assert "To finish the switch" not in skip
 
 
 @pytest.mark.parametrize("channel", ["release", None])
@@ -968,7 +1112,7 @@ def test_a_temporary_directory_that_cannot_be_used_is_a_failed_step(tmp_path: Pa
 
 
 @pytest.mark.parametrize("client", ["claude", "codex"])
-def test_a_marketplace_file_that_cannot_be_written_stops_the_switch_before_the_removal(tmp_path: Path, client: str) -> None:
+def test_a_data_directory_that_cannot_be_used_stops_the_switch_before_the_removal(tmp_path: Path, client: str) -> None:
     host = on_default_branch(tmp_path, client)
     before = host.snapshot()[0]
     (tmp_path / "data").write_text("not a directory", encoding="utf-8")
@@ -979,6 +1123,37 @@ def test_a_marketplace_file_that_cannot_be_written_stops_the_switch_before_the_r
     failed = host.actions(result)[0]
     assert (failed["kind"], failed["status"]) == ("write_file", "failed")
     assert "Not a directory" in failed["stderr"] or "File exists" in failed["stderr"]
+
+
+def test_an_error_says_when_gardenias_file_could_not_be_put_back(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, tags=("v0.9.0",))
+    host.setup()
+    host.origin["tags"].append("v0.10.0")
+    host.fail("claude plugin update")
+    host.failing_write = 2  # The first one points the file at v0.10.0.
+
+    failed = host.actions(host.setup())[-1]
+
+    assert host.code == 1 and host.recorded() == "v0.10.0"
+    path = host.directory / ".claude-plugin" / "marketplace.json"
+    assert failed["stderr"] == f"claude: the test made this command fail\nCould not restore {path}: {WRITE_ERROR}"
+    host.setup()
+    assert host.code == 0 and host.content() == "v0.10.0"
+
+
+def test_a_marketplace_file_that_is_not_text_is_replaced(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    host.setup()
+    path = host.directory / ".claude-plugin" / "marketplace.json"
+    path.write_bytes(b"\xff")
+    host.fail("claude plugin marketplace update")
+
+    host.setup()
+
+    # What was there cannot be put back, so the file names no release until one is installed.
+    assert host.code == 1 and json.loads(path.read_text(encoding="utf-8"))["plugins"] == []
+    host.setup()
+    assert host.code == 0 and host.recorded() == "v0.10.0" and host.findings(host.check()) == []
 
 
 @pytest.mark.parametrize("stopped_at", ["plugin marketplace add", "plugin install"])
@@ -1054,6 +1229,21 @@ def test_an_unreadable_marketplace_list_changes_nothing(tmp_path: Path, client: 
     assert report["host"]["clients"][client]["plugins"][PLUGIN]["registered_channel"] is None
 
 
+def test_an_unreadable_marketplace_list_holds_back_only_the_plugins_on_the_channel(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, channel=None, entry=f'source = "{REPOSITORY}"\nchannel = "release"')
+    host.builtins["howhard"] = f'source = "{REPOSITORY}"\nclients = ["claude"]'
+    host.write_config()
+    host.fail("claude plugin marketplace list", times=100)
+
+    fixes = {finding["component"]: finding["remediation"] for finding in host.check()["findings"]}
+    plan = host.setup("--dry-run")
+
+    assert fixes[f"claude:{PLUGIN}"] == "claude plugin marketplace list --json"
+    assert fixes["claude:howhard"] == f"claude plugin marketplace add {REPOSITORY} && claude plugin install howhard@howhard --scope user"
+    assert [action["kind"] for action in host.actions(plan)] == ["skip"]
+    assert [action["kind"] for action in host.actions(plan, "howhard")] == ["command", "command"]
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
 @pytest.mark.parametrize("client", CLIENTS)
 def test_a_closed_data_directory_is_no_obstacle_without_the_setting(tmp_path: Path, client: str) -> None:
@@ -1099,22 +1289,32 @@ def test_no_tag_is_read_for_a_client_that_is_not_on_path(tmp_path: Path, client:
     assert host.code == 2 and host.commands == []
 
 
-def test_codex_is_repaired_when_gardenias_directory_is_gone(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linked", [False, True])
+def test_codex_is_repaired_when_gardenias_directory_is_gone(tmp_path: Path, linked: bool) -> None:
     host = ReleaseHost(tmp_path, "codex")
+    directory = host.directory
+    if linked:
+        # Codex reports directories with symbolic links resolved.
+        directory = tmp_path / "kept elsewhere" / "marketplaces" / PLUGIN
+        (tmp_path / "kept elsewhere").mkdir()
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "gardenia").symlink_to(tmp_path / "kept elsewhere")
     host.setup()
-    shutil.rmtree(tmp_path / "data")
+    shutil.rmtree(directory.parent)
 
     finding = host.findings(host.check())[0]
     assert finding["severity"] == "error" and finding["remediation"] == "gardenia host setup"
     assert finding["message"] == (
-        f"Codex cannot list any plugin, because gardenia's marketplace for '{PLUGIN}' at {host.directory} is missing or invalid."
+        f"Codex cannot list any plugin, because gardenia's marketplace for '{PLUGIN}' at {directory} is missing or invalid."
     )
     host.run("init", "--clients", "codex", "--no-default-reserves")
-    assert host.code == 2 and "Run 'gardenia host setup' to restore it." in host.err
+    assert host.code == 2 and "To read them again, run 'gardenia host setup'." in host.err
 
     result = host.setup()
     assert host.code == 0 and host.commands == [] and host.recorded() is None
     assert [action["kind"] for action in host.actions(result)] == ["write_file", "skip"]
+    # The restored file keeps the plugin listed, and offers nothing to install until a release is chosen.
+    assert release_fakes.answer(host.state, "codex", ["plugin", "add", PLUGIN_ID], "/", str(host.bin))[0] == 1
 
     host.setup()
     assert host.code == 0 and host.content() == host.recorded() == "v0.10.0"
@@ -1132,6 +1332,51 @@ def test_a_disabled_codex_plugin_stays_disabled_when_gardenias_directory_is_rest
 
     assert host.code == 0 and host.commands == []
     assert (host.copy()["enabled"], host.content()) == (False, "v0.10.0")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to every directory")
+def test_a_codex_directory_that_cannot_be_restored_holds_back_only_codex(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, "codex")
+    host.add_command("claude")
+    former, host.env["XDG_DATA_HOME"] = host.env["XDG_DATA_HOME"], str(tmp_path / "former")
+    host.setup()
+    shutil.rmtree(tmp_path / "former" / "gardenia")
+    host.env["XDG_DATA_HOME"] = former
+    (tmp_path / "former").chmod(0o500)
+    command = f"codex plugin marketplace remove {PLUGIN}"
+    try:
+        finding = host.findings(host.check())[0]
+        host.run("init", "--clients", "codex", "--no-default-reserves")
+        assert host.code == 2 and f"To read them again, run '{command}'." in host.err
+        result = json.loads(host.run("host", "setup", "--clients", "codex,claude", "--json"))
+    finally:
+        (tmp_path / "former").chmod(0o700)
+
+    assert "Codex cannot list any plugin" in finding["message"] and finding["remediation"] == command
+    assert host.code == 0 and host.content("claude") == "v0.10.0"
+    assert f"setup cannot write there. To go on, run '{command}', then run 'gardenia host setup' again." in (
+        host.actions(result)[0]["description"]
+    )
+    by_user(host, finding["remediation"])
+    host.setup()
+    assert host.code == 0 and host.content() == "v0.10.0" and host.findings(host.check()) == []
+
+
+def test_codex_gets_the_default_branch_although_it_still_holds_the_release(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path, "codex")
+    host.origin["head"] = "0.10.0"
+    host.setup()
+    by_user(host, f"codex plugin marketplace remove {PLUGIN}")
+    host.set_channel("default-branch")
+    host.fail("codex plugin add")
+    host.setup()
+    # The marketplace is the right one by now, and Codex lists the release that it kept.
+    assert host.code == 1 and host.marketplace() == {"url": REPOSITORY} and host.content() == "v0.10.0"
+
+    host.setup()
+
+    assert (host.code, host.commands, host.content()) == (0, [f"codex plugin add {PLUGIN_ID}"], "head")
+    assert host.findings(host.check()) == []
 
 
 @pytest.mark.parametrize("channel, content", [("release", "v0.10.0"), ("default-branch", "head")])
@@ -1173,22 +1418,31 @@ def test_opting_out_after_gardenias_directory_is_gone(tmp_path: Path, client: st
     host.setup()
 
     why = f"is still registered to gardenia's release marketplace, not to {REPOSITORY}."
-    assert finding["message"] == f"Plugin '{PLUGIN}' in client '{client}' {why}"
+    loss = " The switch deletes the plugin's saved options and data." if client == "claude" else ""
+    assert finding["message"] == f"Plugin '{PLUGIN}' in client '{client}' {why}{loss}"
     assert (host.code, host.commands) == (0, SWITCH_BACK[client])
     assert host.content() == "head" and host.findings(host.check()) == []
 
 
-def test_opting_out_after_the_directory_is_gone_reads_the_users_own_settings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stops", [False, True])
+def test_opting_out_after_the_directory_is_gone_reads_the_users_own_settings(tmp_path: Path, stops: bool) -> None:
     host = ReleaseHost(tmp_path)
     host.setup()
     host.copy()["enabled"] = False
     shutil.rmtree(tmp_path / "data")
     host.set_channel("default-branch")
     set_in_project(host, enabled=True)  # Only here does Claude Code load the plugin, and report that it cannot.
+    expected = SWITCH_BACK["claude"]
+    if stops:
+        host.fail("claude plugin install")
+        host.setup()
+        # Only the note of the switch is left to tell that the plugin was on the release channel, and disabled.
+        assert host.code == 1 and [path.name for path in host.directory.iterdir()] == ["claude.json"]
+        expected = [f"claude plugin marketplace update {PLUGIN}", SWITCH_BACK["claude"][-1]]
 
     host.setup()
 
-    assert host.commands == [*SWITCH_BACK["claude"], f"claude plugin disable {PLUGIN_ID} --scope user"]
+    assert host.commands == [*expected, f"claude plugin disable {PLUGIN_ID} --scope user"]
     assert (host.content(), host.copy()["enabled"]) == ("head", False)
 
 
@@ -1245,6 +1499,24 @@ def test_a_released_plugin_is_compared_with_its_release_and_not_with_its_cli(tmp
     for args in (["host", "check"], ["check"]):
         report = json.loads(host.run(*args, "--clients", "claude", "--json"))
         assert bool(host.findings(report)) == (channel == "default-branch"), args
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_every_fix_of_the_check_is_the_switch_while_one_is_due(tmp_path: Path, client: str) -> None:
+    host = ReleaseHost(tmp_path, client)
+    with_cli(host, "0.10.7")
+    host.setup()
+    host.copy()["enabled"] = client == "codex"  # Codex plugins that are disabled stay where they are.
+    host.set_channel("default-branch")
+
+    findings = host.findings(host.check())
+
+    # The client's own commands would refresh the plugin from gardenia's marketplace, or enable it before it moves.
+    assert any("Version drift" in finding["message"] for finding in findings)
+    assert len(findings) == (2 if client == "codex" else 3)
+    assert {finding["remediation"] for finding in findings} == {"gardenia host setup"}
+    host.setup()
+    assert host.code == 0 and host.content() == "head"
 
 
 # The CLI that agrein left behind.

@@ -24,7 +24,8 @@ from unittest import mock
 import release_fakes
 from conftest import make_isolated_env
 
-from gardenia import cli, releases
+from gardenia import cli, host as gardenia_host, releases
+from gardenia.models import write_text_atomically
 
 CLIENTS = ("codex", "claude", "agy")
 # The plugin most tests follow. It is not a built-in one, so a test sets its source and its linked CLI freely.
@@ -33,6 +34,7 @@ REPOSITORY = "example-owner/demo"
 URL = f"https://github.com/{REPOSITORY}.git"
 PLUGIN_ID = f"{PLUGIN}@{PLUGIN}"
 GIT = shutil.which("git") or "git"
+WRITE_ERROR = "the test made this write fail"
 READ_ONLY = (" --version", " plugin list", " plugin marketplace list", "git ls-remote", "uv tool list", "agc --json", "agcoord-broker")
 
 
@@ -83,6 +85,8 @@ class ReleaseHost:
         self.builtins = {name: f'clients = ["{elsewhere}"]' for name in ("agrein", "agcoord", "howhard", "agroute", "portula")}
         self.tools = ""
         self.entry = entry
+        # The number of the file write of the next run that fails, when one does.
+        self.failing_write = 0
         self.set_channel(channel)
 
     # What the host looks like.
@@ -161,6 +165,12 @@ class ReleaseHost:
 
     # Running gardenia.
 
+    def _write(self, path: Path, text: str) -> None:
+        self.failing_write -= 1
+        if self.failing_write == 0:
+            raise OSError(WRITE_ERROR)
+        write_text_atomically(path, text)
+
     def _answer(self, argv: list[str], *, cwd: Any = None, timeout: float = 0, **_: Any) -> subprocess.CompletedProcess[str]:
         name = os.path.basename(argv[0])
         if shutil.which(argv[0], path=self.env["PATH"]) is None:
@@ -198,6 +208,7 @@ class ReleaseHost:
             mock.patch.dict(os.environ, self.env, clear=True),
             mock.patch.object(sys, "platform", self.platform),
             mock.patch.object(releases, "TAG_READ_PAUSES_SECONDS", (0.0, 0.0)),
+            mock.patch.object(gardenia_host, "write_text_atomically", self._write),
             contextlib.chdir(self.cwd),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
@@ -247,6 +258,7 @@ class ReleaseHost:
     def restore(self, snapshot: tuple[Any, dict[str, str]]) -> None:
         state, files = snapshot
         self.state.update(copy.deepcopy(state), faults=[])
+        self.failing_write = 0
         shutil.rmtree(self.root / "data", ignore_errors=True)
         for name, text in files.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)

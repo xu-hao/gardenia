@@ -846,14 +846,13 @@ def _evaluate_client_plugins(
     cli_versions: dict[str, str | None],
     findings: list[Finding],
     specs: tuple[PluginSpec, ...],
+    channel: ClientChannels,
 ) -> None:
     for spec in specs:
         pkg = spec.name
         info = plugins.get(pkg)
         if info is None:
             continue
-        # The client's own commands would install the default branch, so only setup installs a release.
-        on_release = spec.channel == RELEASE_CHANNEL
         if not info.get("installed"):
             findings.append(
                 Finding(
@@ -861,7 +860,7 @@ def _evaluate_client_plugins(
                     severity="error",
                     component=f"{client}:{pkg}",
                     message=f"User-scoped plugin '{pkg}' is not installed for client '{client}'.",
-                    remediation="gardenia host setup" if on_release else ADAPTERS[client].install_remediation(spec),
+                    remediation=channel.remedy(pkg) or ADAPTERS[client].install_remediation(spec),
                 )
             )
             continue
@@ -872,11 +871,11 @@ def _evaluate_client_plugins(
                     severity="warning",
                     component=f"{client}:{pkg}",
                     message=f"User-scoped plugin '{pkg}' is installed but disabled in client '{client}'.",
-                    remediation=ADAPTERS[client].enable_remediation(pkg, info),
+                    remediation=channel.remedies.get(pkg) or ADAPTERS[client].enable_remediation(pkg, info),
                 )
             )
         # A plugin on the release channel is compared with its release, which follows the CLI.
-        if spec.cli is not None and not on_release:
+        if spec.cli is not None and spec.channel != RELEASE_CHANNEL:
             cli_ver = cli_versions.get(spec.cli)
             plugin_ver = info.get("version")
             if cli_ver and plugin_ver and cli_ver != plugin_ver:
@@ -889,7 +888,7 @@ def _evaluate_client_plugins(
                             f"Version drift in client '{client}' for '{pkg}': "
                             f"plugin is {plugin_ver} while host CLI is {cli_ver}."
                         ),
-                        remediation=ADAPTERS[client].upgrade_remediation(spec),
+                        remediation=channel.remedy(pkg) or ADAPTERS[client].upgrade_remediation(spec),
                     )
                 )
 
@@ -1513,8 +1512,10 @@ def check_host(
             info["registered_channel"] = None
 
         if err is None:
-            _evaluate_client_plugins(client, plugins, cli_versions, findings, expected)
-            channel.assess(path, listings[(client, path)][0], plugins, releases, findings)
+            moves: list[Finding] = []
+            channel.assess(listings[(client, path)][0], plugins, releases, moves)
+            _evaluate_client_plugins(client, plugins, cli_versions, findings, expected, channel)
+            findings += moves
         else:
             channel.find_broken(err, findings)
 
@@ -1654,7 +1655,8 @@ def _run_steps(steps: Steps, run: Callable[[PlannedAction], bool]) -> bool:
 
     When the group stops before its install, gardenia's marketplace file goes back to what it was, so that it never names
     a release that was not installed. Once the installed copy is gone, the file stays and the failed step lists the
-    commands that finish the group, because then only they, or another run, bring the plugin back.
+    commands that finish the group, because then only they, or another run, bring the plugin back. That counts too when
+    the step that takes the copy away did so and then reported a failure.
     """
 
     marketplace, previous = steps.marketplace or (None, "")
@@ -1672,6 +1674,8 @@ def _run_steps(steps: Steps, run: Callable[[PlannedAction], bool]) -> bool:
             if not run(action):
                 failed = action
                 rewritten = rewritten and not rewrites
+                if action is steps.removal and steps.is_removed():
+                    number, removed, rewritten = number + 1, True, False
                 if removed:
                     commands = [shlex.join(later.command) for later in steps.actions[number:] if later.command]
                     action.recovery = commands or None
@@ -1798,7 +1802,9 @@ def setup_host(
             )
 
         if validate_existing_config and state["clients"][client]["error"]:
-            repair = " Run 'gardenia host setup' to restore it." if report["_channels"][client].broken else ""
+            inspected: ClientChannels = report["_channels"][client]
+            fixes = " and ".join(sorted({f"'{inspected.broken_fix(name)}'" for name in inspected.broken}))
+            repair = f" To read them again, run {fixes}." if fixes else ""
             raise GardeniaError(f"Cannot inspect {client} plugins: {state['clients'][client]['error']}{repair}")
 
     # Validate broker preconditions upfront before any mutation.
@@ -2261,6 +2267,8 @@ class HostInventory:
         self.platform = sys.platform if platform is None else platform
         self.config = load_host_config(self.env)
         self._clients: dict[str, tuple[dict[str, dict[str, Any]], str | None, list[Finding]]] = {}
+        # What the release channel has a part in, for each client whose plugins were read.
+        self.channels: dict[str, ClientChannels] = {}
         self._clis: dict[tuple[str, bool], tuple[dict[str, Any], list[Finding]]] = {}
 
     def client_plugins(self, client: str) -> tuple[dict[str, dict[str, Any]], str | None, list[Finding]]:
@@ -2274,8 +2282,10 @@ class HostInventory:
             if path is None and adapter.needs_binary:
                 plugins, error = {}, "not-on-path"
             else:
-                # The host check reads the list in the same way, so both report the same state.
-                channel = ClientChannels(client, specs, root=effective_marketplaces_root(self.env), env=self.env)
+                # As in the host check, the settings of the project that gardenia runs in do not change what is read.
+                channel = self.channels[client] = ClientChannels(
+                    client, specs, root=effective_marketplaces_root(self.env), env=self.env
+                )
                 plugins, error = channel.inspect(
                     path, specs=specs, home=_effective_home(self.env), findings=findings, listings={}
                 )
@@ -2553,7 +2563,7 @@ def verify_repo_tools(
             findings.extend(client_findings)
             if error is None:
                 versions = {spec.name: cli_version} if spec is not None else {}
-                _evaluate_client_plugins(client, plugins, versions, findings, (plugin,))
+                _evaluate_client_plugins(client, plugins, versions, findings, (plugin,), inventory.channels[client])
 
         if not stealth:
             findings.extend(_sibling_drift_findings(name, inventory, agents_text, (params or {}).get(name, {})))

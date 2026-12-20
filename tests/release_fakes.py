@@ -77,6 +77,8 @@ class Call:
             name, marketplace = payload["name"], {"path": source}
         elif source.startswith(refused_prefixes):
             raise Refused("invalid marketplace source format")
+        elif client == "claude" and source.startswith("https://") and not claude_clones(source):
+            raise Refused(f"failed to fetch marketplace from {source}: not a marketplace.json file")
         else:
             pinned = re.fullmatch(r"([\w-]+/[\w.-]+)@(.+)", source)
             url, ref = pinned.groups() if pinned else (source, None)
@@ -128,6 +130,13 @@ def marketplace_in(client, directory):
     if not valid:
         raise Refused(f"marketplace file not found in {directory}")
     return payload
+
+
+def claude_clones(address):
+    """Whether Claude Code clones an https address. It fetches any other one as a marketplace.json file."""
+
+    host = address.split("/")[2].rpartition("@")[2]
+    return host in ("github.com", "gitlab.com") or address.endswith(".git") or "/_git/" in address
 
 
 def is_broken(client, marketplace):

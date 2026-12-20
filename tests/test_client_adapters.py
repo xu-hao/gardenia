@@ -706,6 +706,26 @@ def test_codex_output_that_is_not_json_is_not_retried_with_the_plain_list(tmp_pa
     assert plugin_list_calls(log_path, "codex") == [CODEX_FLAG_ARGS]
 
 
+def test_codex_names_each_of_gardenias_directories_that_it_cannot_read(tmp_path: Path) -> None:
+    codex = ADAPTERS["codex"]
+    root, former = tmp_path / "data: one" / "gardenia" / "marketplaces", Path("/srv/old data/gardenia/marketplaces")
+    broken = {"demo": root / "demo", "demo.": root / "demo.", "demo_": former / "demo_", "kit-2": root / "kit-2"}
+    # Codex can also refuse a file that is as gardenia writes it. Writing it once more would not help.
+    intact = codex.plan_repair("intact", root / "intact")
+    assert intact.path is not None and intact.text is not None
+    Path(intact.path).parent.mkdir(parents=True)
+    Path(intact.path).write_text(intact.text, encoding="utf-8")
+    directories = {**broken, "intact": root / "intact", "other": Path("/srv/other")}
+    error = "\n".join(
+        [
+            "Error: failed to load configured marketplace snapshot(s):",
+            *(f"- `{name}` at {path}: marketplace root does not contain a supported manifest" for name, path in directories.items()),
+        ]
+    )
+
+    assert codex.broken_releases(error, root) == broken
+
+
 @pytest.mark.parametrize("client", SUPPORTED_CLIENTS)
 def test_plugin_lists_get_thirty_seconds_and_the_other_probes_keep_five(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: str

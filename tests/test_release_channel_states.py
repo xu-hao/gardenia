@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 import release_fakes
-from release_host import PLUGIN, PLUGIN_ID, REPOSITORY, ReleaseHost
+from release_host import PLUGIN, PLUGIN_ID, REPOSITORY, WRITE_ERROR, ReleaseHost
 
 OLD, NEW = "v0.9.0", "v0.10.0"
 OTHER_REPOSITORY = "another-owner/demo"
@@ -146,8 +146,10 @@ def move(client: str, channel: str, registration: str, copy: str) -> str:
         step = "nothing"
     else:
         step = "refresh"
-    if step == "switch" and (copy == "project-beside" or (copy == "neighbour-beside" and not (client == "codex" and released))):
-        return "blocked"  # Codex lists no neighbour that gardenia's marketplace does not offer.
+    # Removing the marketplace would take these along. Codex lists no neighbour that gardenia's marketplace does not offer.
+    beside = copy == "project-beside" or (copy == "neighbour-beside" and not (client == "codex" and released))
+    if step == "switch" and beside and registration != "unregistered":
+        return "blocked"
     if client == "codex" and installed and copy == "disabled" and step in ("switch", "refresh"):
         return "blocked"
     return step
@@ -186,11 +188,17 @@ def test_every_state_reaches_its_channel_whichever_step_fails(
     had_options = host.state["claude"]["saved"] != {}
     disabled = copy == "disabled" and listed(client, registration, copy)
 
-    reported = _reports(host, host.check())
+    report = host.check()
+    reported, fixes = _reports(host, report), {finding["remediation"] for finding in host.findings(report)}
     assert host.commands == []
     # The check reports what setup would change. An install has a finding of its own.
     channel_reports = [text for text in reported if "is not installed for" not in text]
     assert bool(channel_reports) == (step in ("switch", "refresh", "blocked")), (step, reported)
+    # Whatever it reports about the plugin, the fix is the one that works.
+    if step in ("install", "switch", "refresh"):
+        assert fixes == {"gardenia host setup"}
+    if step == "blocked":
+        assert len(fixes) == 1 and fixes.pop().endswith(", then run: gardenia host setup")
 
     plan = host.setup("--dry-run")
     assert host.commands == [] and host.snapshot() == start
@@ -209,8 +217,8 @@ def test_every_state_reaches_its_channel_whichever_step_fails(
     if step == "switch" and client != "agy":
         assert len(removed) == 1
         # Nothing but a switch loses what Claude Code saved, and both the plan and the check say so.
-        told = [action["description"] for action in host.actions(plan) if "saved options and data" in action["description"]]
-        assert len(told) == int(client == "claude" and had_options)
+        for told in ([action["description"] for action in host.actions(plan)], reported):
+            assert sum("saved options and data" in text for text in told) == int(client == "claude" and had_options)
     if step not in ("switch", "today") and client == "claude":
         assert host.state["claude"]["saved"] == start[0]["claude"]["saved"]
     if step in ("install", "refresh", "switch"):
@@ -230,37 +238,59 @@ def test_every_state_reaches_its_channel_whichever_step_fails(
     assert host.commands == enable and bool(enable) == (disabled and step == "switch" and client != "codex")
 
     # Whichever step fails, before or after it took effect, the next run ends where an undisturbed one does.
-    for line in commands:
-        for mode in ("fail", "fail-after"):
-            host.restore(start)
-            host.fail(line.partition(" <")[0], mode)
-            result = host.setup()
-            failed = next(action for action in result["actions"] if action["status"] == "failed")
-            assert host.code == 1 and host.plain(" ".join(failed["command"])) == line
-            ran = host.commands[: host.commands.index(line)]
-            gone = any(earlier in ran for earlier in removed)
-            assert bool(failed.get("recovery")) == gone
-            if not gone and host.content() != NEW:
-                # The copy is still the one that was there, so gardenia's file must not name the release.
-                assert host.recorded() == _recorded_in(start, host)
-            stopped = host.snapshot()
-            if gone:
-                # Codex lists the old copy again, so its check reports the switch until the next run.
-                assert bool(_reports(host, host.check())) == (client == "codex" or stopped[0] != done[0])
-                # The commands that the error names finish the switch on their own.
-                for command in failed["recovery"]:
-                    release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
-                assert host.snapshot()[0] == done[0]
-                host.restore(stopped)
-                if channel == "release" and copy in ("older", "disabled"):
-                    _finish_without_tags(host, done)
-                    host.restore(stopped)
+    writes = [action["path"] for action in plan["actions"] if action["kind"] == "write_file"]
+    faults = [(number, mode) for number in range(len(commands)) for mode in ("fail", "fail-after")]
+    for number, mode in [*faults, *((number, "write") for number in range(len(writes)))]:
+        host.restore(start)
+        if mode == "write":
+            host.failing_write = number + 1
+        else:
+            host.fail(commands[number].partition(" <")[0], mode)
+        result = host.setup()
+        failed = next(action for action in result["actions"] if action["status"] == "failed")
+        assert host.code == 1
+        if mode == "write":
+            assert (failed["path"], failed["stderr"]) == (writes[number], WRITE_ERROR)
+            left = commands[len(host.commands) :]
+        else:
+            assert host.plain(" ".join(failed["command"])) == commands[number] == host.commands[-1]
+            left = commands[number:]
+            if mode == "fail-after" and left[0] in removed and listed(client, registration, copy):
+                left = left[1:]  # The copy is gone, whatever the client says.
+        gone = any(line in removed for line in commands[: len(commands) - len(left)])
+        assert [host.plain(line) for line in failed.get("recovery", [])] == (left if gone else [])
+        if not gone and host.content() != NEW:
+            # The copy is still the one that was there, so gardenia's file must not name the release.
+            assert host.recorded() == _recorded_in(start, host)
+        stopped = host.snapshot()
+        if gone:
+            # Codex lists the old copy again, so its check reports the switch until the next run. So it does for a
+            # disabled plugin in Claude Code, until when enabling it would not last.
+            assert bool(_reports(host, host.check())) == (client == "codex" or disabled or stopped[0] != done[0])
+            # The commands that the error names finish the switch on their own, and the next run has nothing to add.
+            _by_hand(host, failed.get("recovery", []))
+            assert host.snapshot()[0] == done[0]
+            assert bool(_reports(host, host.check())) == (client == "codex" or disabled)
             host.setup()
-            assert host.code == 0
-            assert settled(host.snapshot()) == settled(done)
-            if step == "switch" and copy in ("older", "disabled"):
+            assert host.code == 0 and settled(host.snapshot()) == settled(done)
+            assert host.commands == (commands[-1:] if client == "codex" else [])
+            host.restore(stopped)
+            if channel == "release" and copy in ("older", "disabled"):
+                _finish_without_tags(host, done)
                 host.restore(stopped)
-                _give_up(host, channel, start, disabled)
+        host.setup()
+        assert host.code == 0
+        assert settled(host.snapshot()) == settled(done)
+        if step == "switch" and copy in ("older", "disabled"):
+            host.restore(stopped)
+            _give_up(host, channel, start, disabled)
+
+
+def _by_hand(host: ReleaseHost, commands: list[str]) -> None:
+    """Run commands that gardenia printed, as a user does."""
+
+    for command in commands:
+        release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
 
 
 def _finish_without_tags(host: ReleaseHost, done: tuple[Any, dict[str, str]]) -> None:
@@ -272,10 +302,11 @@ def _finish_without_tags(host: ReleaseHost, done: tuple[Any, dict[str, str]]) ->
     skip = host.actions(host.setup())[0]
     assert host.code == 0 and host.commands == [] and host.snapshot() == stopped and skip["status"] == "skipped"
     assert bool(reported) == (host.client == "codex" or stopped[0] != done[0])
+    assert ("To finish the switch" in skip["description"]) == bool(reported)
     for finding in reported:
-        assert f"{finding['message']} To finish the switch with {NEW}, run: {finding['remediation']}." in skip["description"]
-        for command in finding["remediation"].split(" && "):
-            release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
+        # The commands come last, so that they can be copied as they are.
+        assert skip["description"].endswith(f"{finding['message']} To finish the switch with {NEW}, run: {finding['remediation']}")
+        _by_hand(host, finding["remediation"].split(" && "))
     assert host.snapshot()[0] == done[0]
 
 

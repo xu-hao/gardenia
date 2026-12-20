@@ -59,6 +59,8 @@ class Steps:
     marketplace: tuple[Path, str] | None = None
     # The step that takes the installed copy away. From there the file stays, because the rest of the steps need it.
     removal: PlannedAction | None = None
+    # Says whether that step took the copy away although it reported a failure.
+    is_removed: Callable[[], bool] = lambda: False
     install: PlannedAction | None = None
     # Plans the group again just before it runs, when an earlier group decides what it has to do.
     replan: Callable[[], Steps] | None = None
@@ -119,10 +121,12 @@ def _is_same_directory(registered: str | None, path: str) -> bool:
     return registered is not None and os.path.realpath(registered) == os.path.realpath(path)
 
 
-def _is_release_directory(path: str | None, pkg: str) -> bool:
-    """Whether a path is gardenia's directory for a plugin, whatever data directory it is below."""
+def _is_release_directory(path: str | None, directory: Path) -> bool:
+    """Whether a path is gardenia's directory for a plugin, or the one that it had below another data directory."""
 
-    return path is not None and Path(path).parts[-3:] == (*MARKETPLACES.parts, pkg)
+    if path is None:
+        return False
+    return _is_same_directory(path, str(directory)) or Path(path).parts[-3:] == (*MARKETPLACES.parts, directory.name)
 
 
 def optional_path(value: Any) -> str | None:
@@ -254,7 +258,7 @@ class ClientAdapter:
     list_fallback_args: tuple[str, ...] | None = None
     # The file in gardenia's directory for a plugin that names the release this client was last given.
     release_file = ""
-    # What a check adds to the command that switches a plugin's channel on this client.
+    # What a check says about switching a plugin that is installed in this client.
     switch_warning = ""
 
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
@@ -455,8 +459,8 @@ class ClientAdapter:
 
         return os.path.exists(directory / self.release_file)
 
-    def hints_at_release(self, entries: Any, pkg: str) -> bool:
-        """Whether the plugin list alone suggests that a plugin comes from a directory of gardenia's.
+    def hints_at_release(self, entries: Any, directory: Path) -> bool:
+        """Whether the plugin list alone suggests that a plugin comes from gardenia's directory for it.
 
         It is for a directory that gardenia does not find, because it is gone or the user's data directory has changed.
         """
@@ -475,13 +479,21 @@ class ClientAdapter:
 
         return ()
 
-    def broken_releases(self, error: str) -> dict[str, Path]:
-        """Return the directories of gardenia's, by plugin, that are why the client could not list its plugins."""
+    def broken_releases(self, error: str, root: Path) -> dict[str, Path]:
+        """Return the directories of gardenia's, by plugin, that are why the client could not list its plugins.
+
+        root holds gardenia's directories now. A broken one can also be below another data directory.
+        """
 
         return {}
 
     def plan_repair(self, pkg: str, directory: Path) -> PlannedAction:
         """Plan the file that lets the client list its plugins again, for a plugin that broken_releases names."""
+
+        raise NotImplementedError
+
+    def unregister_command(self, pkg: str) -> str:
+        """Return the command that lets the client list its plugins again when that file cannot be written."""
 
         raise NotImplementedError
 
@@ -494,6 +506,11 @@ class ClientAdapter:
         """Return "release" when the plugin comes from gardenia's directory, "other" when not, None when from nowhere."""
 
         raise NotImplementedError
+
+    def has_copy(self, at: Placement) -> bool:
+        """Whether the client lists the copy that setup manages."""
+
+        return bool(at.state.get("installed"))
 
     def due(self, at: Placement) -> Due | None:
         """Say what brings a placement to its channel. None means the release channel has no part in it."""
@@ -544,8 +561,6 @@ class MarketplaceAdapter(ClientAdapter):
     # The environment variable that moves the client's configuration directory.
     home_variable = ""
     marketplace_list_args = ("plugin", "marketplace", "list", "--json")
-    # How the sources start that the client refuses to register as a marketplace.
-    unregistrable: tuple[str, ...] = ()
     # The file beside the marketplace that notes a switch until it is finished.
     switch_file = ""
 
@@ -610,8 +625,7 @@ class MarketplaceAdapter(ClientAdapter):
     def _is_released(self, at: Placement) -> bool:
         """Whether it is that directory, or the one that gardenia had below another data directory."""
 
-        registered = at.registration.directory if at.registration is not None else None
-        return self._is_ours(at) or _is_release_directory(registered, at.plugin.name)
+        return at.registration is not None and _is_release_directory(at.registration.directory, at.directory)
 
     def _is_own_source(self, at: Placement) -> bool:
         """Whether the registered marketplace is the plugin's own source, as a switch to the default branch leaves it."""
@@ -624,7 +638,7 @@ class MarketplaceAdapter(ClientAdapter):
 
     def due(self, at: Placement) -> Due | None:
         due = self._channel_due(at)
-        if self._unfinished_switch(at) is None or (due is not None and (due.move == "switch" or due.blocker)):
+        if self._unfinished_switch(at) is None or (due is not None and due.move == "switch"):
             return due
         return self._unfinished_due(at, due)
 
@@ -684,12 +698,13 @@ class MarketplaceAdapter(ClientAdapter):
         """Return why the marketplace must not be removed, and what the user can do, or two empty strings."""
 
         source = marketplace_source(at.plugin)
-        if at.release is None and source.startswith(self.unregistrable):
+        if at.release is None and not self._registers(source):
             return (
                 f"Setup does not switch it, because {self.label} cannot register '{source}' as a marketplace.",
-                "give the plugin a 'source' that it can, such as user@host:path",
+                "give the plugin a 'source' that it can, such as user@host:path or an https URL that ends in .git",
             )
-        if at.bystanders:
+        # A marketplace that is gone already takes nothing with it.
+        if at.bystanders and at.registration is not None:
             names = ", ".join(self._copy_label(copy) for copy in at.bystanders)
             steps = " and ".join(self._uninstall_step(copy) for copy in at.bystanders)
             return (
@@ -704,21 +719,21 @@ class MarketplaceAdapter(ClientAdapter):
 
         return "", ""
 
+    def _registers(self, source: str) -> bool:
+        """Whether the client can register a source as a marketplace, as far as the form of the source tells."""
+
+        return not source.startswith("file://")
+
     def _copy_label(self, copy: Mapping[str, Any]) -> str:
         return f"'{copy['id']}'"
 
     def _uninstall_step(self, copy: Mapping[str, Any]) -> str:
         raise NotImplementedError
 
-    def _has_copy(self, at: Placement) -> bool:
-        """Whether the client lists the copy that setup manages."""
-
-        return bool(at.state.get("installed"))
-
     def _origin(self, at: Placement) -> dict[str, Any]:
-        """Say where the plugin comes from now: what is registered, and the release that gardenia's file names."""
+        """Say where the plugin comes from now: what is registered, and the release if that is gardenia's directory."""
 
-        recorded = self.recorded_release(at.directory)
+        recorded = self.recorded_release(at.directory) if self._is_ours(at) else None
         return {
             "source": at.registration.source if at.registration is not None else None,
             "release": [recorded.url, recorded.tag] if recorded is not None else None,
@@ -734,11 +749,11 @@ class MarketplaceAdapter(ClientAdapter):
         """Return the note of a switch that stopped, unless it stopped before it took the plugin away."""
 
         note = self._switch_note(at)
-        untouched = note is not None and self._has_copy(at) and note.get("from") == self._origin(at)
+        untouched = note is not None and self.has_copy(at) and note.get("from") == self._origin(at)
         return None if untouched else note
 
     def _unfinished_why(self, at: Placement) -> str:
-        return f"{self._subject(at)} is not installed again yet, because a switch of its channel stopped."
+        return f"{self._subject(at)} is not installed, because an earlier switch stopped halfway."
 
     def _start_switch(self, steps: Steps, at: Placement, *, disabled: bool) -> None:
         """Note what a switch takes away, for the run that finishes the switch if this one stops.
@@ -749,9 +764,8 @@ class MarketplaceAdapter(ClientAdapter):
 
         pkg = at.plugin.name
         note = {"disabled": disabled, "from": None if self._unfinished_switch(at) is not None else self._origin(at)}
-        if note != self._switch_note(at):
-            what = f"Note that the channel of {self.label} plugin '{pkg}@{pkg}' is being switched."
-            steps.add(_write(f"{self.name}:{pkg}", what, at.directory / self.switch_file, json_text(note)))
+        what = f"Note that {self.label} plugin '{pkg}@{pkg}' is being switched."
+        steps.add(_write(f"{self.name}:{pkg}", what, at.directory / self.switch_file, json_text(note)))
 
     def _end_switch(self, steps: Steps, at: Placement) -> None:
         """Clear the note of a switch, if there is one by now."""
@@ -762,9 +776,9 @@ class MarketplaceAdapter(ClientAdapter):
             steps.add(_write(f"{self.name}:{pkg}", what, path, json_text({})))
 
     def _add_marketplace_file(self, steps: Steps, at: Placement) -> None:
-        """Point gardenia's marketplace at the wanted release, unless it names that release already."""
+        """Point gardenia's marketplace at the wanted release, if one is wanted."""
 
-        if at.release is None or self.recorded_release(at.directory) == at.release:
+        if at.release is None:
             return
         pkg, path = at.plugin.name, at.directory / self.release_file
         steps.marketplace = (path, self._marketplace_text(pkg, None))
@@ -795,6 +809,11 @@ def _preferred_claude_copy(entries: list[Any], pkg: str) -> Mapping[str, Any] | 
     )
 
 
+# The https addresses that Claude Code clones. It takes any other one for the address of a marketplace.json file, as its
+# CLI reference says under plugin marketplace add (https://code.claude.com/docs/en/plugins/cli-reference).
+CLAUDE_CLONED_URL = re.compile(r"https://(?:(?:[^/@]+@)?git(?:hub|lab)\.com/.+|.+\.git(?:#.+)?|.+/_git/.+)")
+
+
 def _at_release(at: Placement) -> str:
     return f" {at.release.tag}" if at.release is not None else ""
 
@@ -820,13 +839,17 @@ class ClaudeAdapter(MarketplaceAdapter):
     entry_expected = "name@marketplace with no whitespace"
     home_variable = "CLAUDE_CONFIG_DIR"
     release_file = ".claude-plugin/marketplace.json"
-    unregistrable = ("ssh://", "file://")
     switch_file = "claude.json"
-    switch_warning = "Claude Code deletes the plugin's saved options and data in this switch"
+    switch_warning = "The switch deletes the plugin's saved options and data."
 
-    def hints_at_release(self, entries: list[Any], pkg: str) -> bool:
+    def hints_at_release(self, entries: list[Any], directory: Path) -> bool:
         # Claude Code reports a load error for a plugin whose marketplace directory is gone, and not which directory.
-        return any(item["id"] == f"{pkg}@{pkg}" and item.get("errors") for item in entries)
+        return any(item["id"] == f"{directory.name}@{directory.name}" and item.get("errors") for item in entries)
+
+    def _registers(self, source: str) -> bool:
+        if source.startswith("https://"):
+            return CLAUDE_CLONED_URL.fullmatch(source) is not None
+        return super()._registers(source) and not source.startswith("ssh://")
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:
         # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
@@ -994,12 +1017,12 @@ class ClaudeAdapter(MarketplaceAdapter):
         note = _claude_copy_note(state, f"{pkg}@{pkg}")
         return Due("keep", note, "It does not follow the plugin's channel.", self._uninstall_step(copy))
 
-    def _has_copy(self, at: Placement) -> bool:
+    def has_copy(self, at: Placement) -> bool:
         return bool(at.state.get("installed")) and self.refreshes(at.state, at.plugin.name)
 
     def _managed(self, at: Placement) -> Placement:
         # An unfinished switch has removed the copy that setup manages, so another copy that is listed now is not it.
-        if not self._has_copy(at) and self._unfinished_switch(at) is not None:
+        if not self.has_copy(at) and self._unfinished_switch(at) is not None:
             return replace(at, state={"installed": False, "enabled": False, "version": None, "scope": None})
         return at
 
@@ -1009,10 +1032,12 @@ class ClaudeAdapter(MarketplaceAdapter):
     def _unfinished_due(self, at: Placement, due: Due | None) -> Due | None:
         if not at.state.get("installed"):
             return Due("install", self._unfinished_why(at))
-        # The plugin went with its marketplace, so a copy that is listed was installed again, which enables it.
+        # The plugin went with its marketplace, so a copy that is listed was installed again, which enables it. (Not if
+        # the run was killed just before the removal. A changed source is the one switch that this can go wrong for.)
         note = self._unfinished_switch(at)
-        if at.state.get("enabled") and note is not None and note["disabled"] and (due is None or not due.why):
-            return Due("keep", f"{self._subject(at)} is enabled, but was disabled before a switch of its channel that stopped.")
+        if note is not None and note["disabled"] and (due is None or not due.why):
+            found = "is enabled, but was disabled" if at.state.get("enabled") else "is disabled, as it was"
+            return Due("keep", f"{self._subject(at)} {found} before a switch that stopped halfway.")
         return due
 
     def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
@@ -1038,7 +1063,7 @@ class ClaudeAdapter(MarketplaceAdapter):
             steps.actions, _staged = self.plan_plugin(at.plugin, state, needs_refresh=needs_refresh)
         else:
             if due.move != "keep":
-                if unfinished is not None or (switching and installed):
+                if unfinished is not None or switching:
                     self._start_switch(steps, at, disabled=stays_disabled)
                 self._add_marketplace_file(steps, at)
             if switching:
@@ -1309,8 +1334,7 @@ class AgyAdapter(ClientAdapter):
 
         pkg, path = at.plugin.name, at.directory / self.release_file
         note = {**self._record(self.recorded_release(at.directory)), "installing": move}
-        if note != read_json(path):
-            steps.add(_write(f"agy:{pkg}", f"Note that Antigravity plugin '{pkg}' is being installed.", path, json_text(note)))
+        steps.add(_write(f"agy:{pkg}", f"Note that Antigravity plugin '{pkg}' is being installed.", path, json_text(note)))
 
 
 class CodexAdapter(MarketplaceAdapter):
@@ -1330,7 +1354,6 @@ class CodexAdapter(MarketplaceAdapter):
     home_variable = "CODEX_HOME"
     release_file = ".agents/plugins/marketplace.json"
     switch_file = "codex.json"
-    unregistrable = ("file://",)
 
     def _entries_of(self, payload: Any) -> Any | None:
         if not isinstance(payload, dict):
@@ -1490,17 +1513,32 @@ class CodexAdapter(MarketplaceAdapter):
         }
         return json_text({"name": pkg, "plugins": [entry]})
 
-    def hints_at_release(self, entries: Any, pkg: str) -> bool:
+    def hints_at_release(self, entries: Any, directory: Path) -> bool:
         # An installed entry names its marketplace in the same form as the marketplace list.
-        return _is_release_directory(self._registration(self._stack_entry(entries, pkg) or {}).directory, pkg)
+        entry = self._stack_entry(entries, directory.name) or {}
+        return _is_release_directory(self._registration(entry).directory, directory)
 
-    def broken_releases(self, error: str) -> dict[str, Path]:
-        # Codex lists no plugin at all while the file of any registered directory is missing or invalid, and its error
-        # names each such directory on a line of its own, after the marketplace name in backticks, with symbolic links
-        # resolved.
-        name = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-        paths = re.findall(rf"(?<!\S)/[^`\n]*?/{re.escape(str(MARKETPLACES))}/{name}", error)
-        return {path.name: path for path in map(Path, paths)}
+    def broken_releases(self, error: str, root: Path) -> dict[str, Path]:
+        # Codex lists no plugin at all while the file of any registered directory is missing or invalid. Its error has a
+        # line for each of them: the marketplace name in backticks, then the directory, with symbolic links resolved.
+        broken: dict[str, Path] = {}
+        for line in error.splitlines():
+            named = re.search(r"`([^`/]+)`", line)
+            found = re.search(rf"(?<!\S)/.*/{re.escape(named[1])}(?=[\s:]|$)", line) if named is not None else None
+            if named is None or found is None or not _is_release_directory(found[0], root / named[1]):
+                continue
+            if not self._is_intact(named[1], Path(found[0])):
+                broken[named[1]] = Path(found[0])
+        return broken
+
+    def _is_intact(self, pkg: str, directory: Path) -> bool:
+        """Whether gardenia's file is as gardenia writes it. Codex then refuses it for a reason that no new file removes."""
+
+        try:
+            text = (directory / self.release_file).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return False
+        return text == self._marketplace_text(pkg, self.recorded_release(directory))
 
     def plan_repair(self, pkg: str, directory: Path) -> PlannedAction:
         return _write(
@@ -1510,6 +1548,9 @@ class CodexAdapter(MarketplaceAdapter):
             directory / self.release_file,
             self._marketplace_text(pkg, None),
         )
+
+    def unregister_command(self, pkg: str) -> str:
+        return f"codex plugin marketplace remove {pkg}"
 
     def bystanders(self, entries: Any, pkg: str) -> tuple[Mapping[str, Any], ...]:
         # Codex keeps the files of a plugin whose marketplace is removed, but no longer lists or loads the plugin.
@@ -1532,12 +1573,21 @@ class CodexAdapter(MarketplaceAdapter):
             f"set enabled = true under [plugins.\"{plugin_id}\"] in $CODEX_HOME/config.toml (~/.codex/config.toml by default)",
         )
 
+    def _may_hide_copy(self, at: Placement) -> bool:
+        """Whether Codex may hold a release that it does not list, because the marketplace was removed by hand."""
+
+        return at.registration is None and self.recorded_release(at.directory) is not None
+
+    def _channel_due(self, at: Placement) -> Due | None:
+        due = super()._channel_due(at)
+        return Due("install") if due is None and self._may_hide_copy(at) else due
+
     def _unfinished_due(self, at: Placement, due: Due | None) -> Due | None:
         if not at.state.get("installed"):
             return Due("install", self._unfinished_why(at))
         # Codex keeps the old copy of a plugin whose marketplace changes, and lists it again once the new one is there.
         # Nothing it reports tells that copy from a new one, so the plugin is installed again.
-        why = f"{self._subject(at)} may still be the copy from before a switch of its channel that stopped."
+        why = f"{self._subject(at)} may still be the copy from before a switch that stopped halfway."
         return Due("refresh", why, *self._refresh_blocker(at))
 
     def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
@@ -1553,7 +1603,7 @@ class CodexAdapter(MarketplaceAdapter):
             steps.add(_skip(component, f"Codex plugin '{plugin_id}' is at its release{_at_release(at)}."))
         else:
             switching = due.move == "switch"
-            if switching or self._unfinished_switch(at) is not None:
+            if switching or self._may_hide_copy(at):
                 # A disabled plugin never gets here, because the install would enable it.
                 self._start_switch(steps, at, disabled=False)
             self._add_marketplace_file(steps, at)

@@ -30,10 +30,12 @@ and Sphinx reads the installed distribution version.
 
 A host on [the release channel](reference.md#the-release-channel) installs a plugin at the newest
 `vMAJOR.MINOR.PATCH` tag of its repository. For a plugin repository, pushing that tag is what
-releases the plugin to those hosts: each one installs it on its next `gardenia host setup`. A host
-on the default branch gets a change as soon as it is merged, and needs no tag. Before pushing a
-plugin's tag, set the version in its manifests to the tag's. A tag can come before the plugin's CLI
-is published, because a host does not install a plugin above its CLI.
+releases the plugin to those hosts. Each one installs it on its next `gardenia host setup`, or, for a
+plugin with a linked CLI, on the `gardenia host setup --upgrade` that upgrades the CLI to that
+version. A host on the default branch needs no tag: `gardenia host setup --upgrade` installs what is
+merged by then. Before pushing a plugin's tag, set the version in its manifests to the tag's. A tag
+can come before the plugin's CLI is published, because a host does not install a plugin above its
+CLI.
 
 ## Release order for plugin-only agrein
 
