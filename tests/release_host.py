@@ -420,7 +420,7 @@ class ReleaseHost:
         """Claude Code installs a plugin only when it finds those that its entry depends on, also in other marketplaces."""
 
         for item in dependencies if isinstance(dependencies, list) else [None]:
-            name, place = (item["name"], item["marketplace"]) if isinstance(item, dict) else (item, self.plugin)
+            name, place = (item.get("name"), item.get("marketplace", self.plugin)) if isinstance(item, dict) else (item, self.plugin)
             if not isinstance(name, str) or not isinstance(place, str):
                 raise Refused("dependencies: Invalid input")
             entry = self._entry(name if "@" in name else f"{name}@{place}")
