@@ -1055,6 +1055,20 @@ def test_a_codex_plugin_that_was_disabled_after_a_stopped_switch_stays_disabled(
         assert "To finish the switch" not in skip
 
 
+def test_a_plugin_that_was_disabled_after_its_switch_was_finished_is_left_alone(tmp_path: Path) -> None:
+    host = on_default_branch(tmp_path, "claude")
+    host.fail("claude plugin install")
+    failed = next(action for action in host.actions(host.setup()) if action["status"] == "failed")
+    by_user(host, *failed["recovery"], f"claude plugin disable {PLUGIN_ID} --scope user")
+    host.origin["unreadable"] = 100
+
+    skip = host.actions(host.setup())[0]["description"]
+
+    # Only gardenia's note of the switch is left, and enabling the plugin would not finish anything.
+    assert host.code == 0 and host.commands == [] and host.copy()["enabled"] is False
+    assert "Setup leaves the plugin as it is." in skip and "To finish the switch" not in skip
+
+
 @pytest.mark.parametrize("channel", ["release", None])
 def test_a_switch_that_never_removed_the_plugin_leaves_nothing_to_finish(tmp_path: Path, channel: str | None) -> None:
     host = on_default_branch(tmp_path, "claude")
