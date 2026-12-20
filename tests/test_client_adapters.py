@@ -273,20 +273,17 @@ def test_claude_fresh_install_registers_the_marketplace_and_installs_the_user_co
     ]
 
 
-def test_claude_refresh_updates_then_enables_the_user_copy() -> None:
+def test_claude_refresh_keeps_the_user_copy_disabled() -> None:
     pinfo = {"installed": True, "id": "agrein@agrein", "enabled": False, "scope": "user", "version": "0.8.0"}
     assert _claude_commands(pinfo, needs_refresh=True) == [
         ["claude", "plugin", "marketplace", "update", "agrein"],
         ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
-        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
     ]
 
 
-def test_claude_enable_names_the_user_scope() -> None:
+def test_claude_enable_remediation_names_the_user_scope() -> None:
     pinfo = {"installed": True, "id": "agrein@agrein", "enabled": False, "scope": "user", "version": "0.9.0"}
-    assert _claude_commands(pinfo, needs_refresh=False) == [
-        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"]
-    ]
+    assert _claude_commands(pinfo, needs_refresh=False) == []
     assert ADAPTERS["claude"].enable_remediation("agrein") == "claude plugin enable agrein@agrein --scope user"
     # Any other copy is named by the id Claude Code lists it with, so the remediation names the copy it reports.
     project = {"id": "agrein@agrein", "scope": "project", "version": "0.9.0", "enabled": False}
@@ -551,13 +548,10 @@ def test_claude_with_both_copies_listed_manages_the_user_copy_and_ignores_the_fo
             ["claude", "plugin", "marketplace", "update", "agrein"],
             ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
         ]
-    if not managed_enabled:
-        expected.append(["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"])
     assert commands == expected
     # The managed copy is planned as usual, and the fork gets neither an action nor a note.
-    up_to_date = (
-        [] if needs_refresh or not managed_enabled else ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
-    )
+    state = "is up to date" if managed_enabled else "is disabled and is left as it is"
+    up_to_date = [] if needs_refresh else [f"Claude Code plugin 'agrein@agrein' (0.9.0) {state}."]
     assert notes == up_to_date
 
 

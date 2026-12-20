@@ -133,6 +133,7 @@ class ReleaseHost:
         self.log: list[str] = []
         self.git_log: list[str] = []
         self.directories: set[str] = set()
+        self.plugin_directories: list[tuple[str, str]] = []
         # The client's own directory, where a test sets one.
         self.client_homes: set[str] = set()
         # The built-in plugins stay on another client, so that a run plans only the plugin under test.
@@ -208,6 +209,7 @@ class ReleaseHost:
 
         out, err = io.StringIO(), io.StringIO()
         self.log, self.git_log, self.directories = [], [], set()
+        self.plugin_directories = []
         stand_in = SimpleNamespace(run=self._run, TimeoutExpired=subprocess.TimeoutExpired)
         with (
             mock.patch("gardenia.models.subprocess", stand_in),
@@ -256,6 +258,8 @@ class ReleaseHost:
                 return subprocess.run(argv, cwd=cwd, env=env, **options)
         else:
             self.log.append(line)
+            if arguments[:1] == ["plugin"]:
+                self.plugin_directories.append((line, str(cwd or os.getcwd())))
             self.directories.add(str(cwd or os.getcwd()))
             homes = [env[variable] for variable in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if variable in env]
             self.client_homes.update(os.path.join(cwd or os.getcwd(), home) for home in homes)
@@ -281,6 +285,10 @@ class ReleaseHost:
         catalog = json.loads(found.read_text(encoding="utf-8"))
         if self.client == "claude" and "owner" not in catalog:
             raise Refused("owner: Invalid input: expected object, received undefined")
+        if self.client == "claude":
+            root = catalog.get("metadata", {}).get("pluginRoot")
+            if root is not None and (not root or root.startswith("/")):
+                raise Refused("metadata.pluginRoot must be a nonempty relative path")
         return catalog
 
     def _clone(self, source: str, ref: str | None = None) -> Path:

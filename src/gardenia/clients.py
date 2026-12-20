@@ -219,16 +219,15 @@ class ClientAdapter:
         env: Mapping[str, str],
         findings: list[Finding],
         listings: PluginListings | None,
-        cwd: str | None = None,
     ) -> tuple[list[Any] | None, str | None, str | None]:
-        """Return (entries, error, command) for the client's plugin list, read once per listings cache."""
+        """Read user plugin state outside projects, once per listings cache; return (entries, error, command)."""
 
         if path is None:
             return None, "not-on-path", None
         key = (self.name, path)
         if listings is not None and key in listings:
             return listings[key]
-        result = self._list_plugins(path, env, findings, cwd)
+        result = self._list_plugins(path, env, findings)
         if listings is not None:
             listings[key] = result
         return result
@@ -246,7 +245,6 @@ class ClientAdapter:
         path: str,
         env: Mapping[str, str],
         findings: list[Finding],
-        cwd: str | None,
     ) -> tuple[list[Any] | None, str | None, str]:
         """Run the client's plugin list once, returning (entries, None, command), or (None, error, command) and a finding.
 
@@ -254,7 +252,7 @@ class ClientAdapter:
         A timeout is not retried, so a list that hangs is unreadable at once.
         """
 
-        payload, error, command = self._read_json(path, env, findings, cwd, self.list_args, self.list_fallback_args)
+        payload, error, command = self._read_json(path, env, findings, os.sep, self.list_args, self.list_fallback_args)
         if error is not None:
             return None, error, command
         entries = self._entries_of(payload)
@@ -514,7 +512,10 @@ class ClaudeAdapter(ClientAdapter):
 
     def _entry_path(self, marketplace: Any, source: Any) -> Any:
         # A name without ./ is a directory under pluginRoot.
-        return source if source.startswith(".") else f"./{marketplace['metadata']['pluginRoot'].removeprefix('./')}/{source}"
+        if source.startswith("."):
+            return source
+        root = marketplace["metadata"]["pluginRoot"]
+        return f"./{root.removeprefix('./')}/{source}" if root and not root.startswith("/") else None
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:
         # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
@@ -566,7 +567,7 @@ class ClaudeAdapter(ClientAdapter):
     def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         if copy is None or self.refreshes(copy, pkg):
             return f"claude plugin enable {pkg}@{pkg} --scope user"
-        # Another copy is enabled under the id Claude Code lists it with. Setup enables only the user-scoped copy.
+        # Another copy is enabled under the id Claude Code lists it with.
         return f"claude plugin enable {copy['id']}"
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
@@ -636,19 +637,18 @@ class ClaudeAdapter(ClientAdapter):
                     ["claude", "plugin", "update", plugin_id, "--scope", "user"],
                 )
             )
-        # Updating a disabled plugin leaves it disabled, so the enable comes after any refresh. A switch installs the
-        # plugin anew, which enables it, and leaves it as it was.
-        if installed and not enabled:
-            verb = "disable" if switch else "enable"
+        # Updating preserves the state; a switch installs anew and must restore it.
+        if switch and installed and not enabled:
             actions.append(
                 _command(
                     component,
-                    f"{verb.capitalize()} Claude Code plugin '{plugin_id}'.",
-                    ["claude", "plugin", verb, plugin_id, "--scope", "user"],
+                    f"Disable Claude Code plugin '{plugin_id}'.",
+                    ["claude", "plugin", "disable", plugin_id, "--scope", "user"],
                 )
             )
         elif installed and not needs_refresh:
-            actions.append(_skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) is up to date."))
+            state = "is up to date" if enabled else "is disabled and is left as it is"
+            actions.append(_skip(component, f"Claude Code plugin '{plugin_id}' ({plugin_ver or 'installed'}) {state}."))
         return actions, []
 
 
@@ -761,12 +761,11 @@ class AgyAdapter(ClientAdapter):
             actions.append(
                 _command(component, f"Reinstall Antigravity plugin '{pkg}' from {url}.", ["agy", "plugin", "install", url])
             )
-        if installed and not enabled and not switch and (released or not needs_refresh):
-            actions.append(_command(component, f"Enable Antigravity plugin '{pkg}'.", ["agy", "plugin", "enable", pkg]))
+        if uninstall and needs_refresh and not enabled:
+            actions.append(_command(component, f"Disable Antigravity plugin '{pkg}'.", ["agy", "plugin", "disable", pkg]))
         elif installed and not needs_refresh:
-            actions.append(
-                _skip(component, f"Antigravity plugin '{pkg}' ({plugin_ver or 'installed'}) is up to date.")
-            )
+            state = "is up to date" if enabled else "is disabled and is left as it is"
+            actions.append(_skip(component, f"Antigravity plugin '{pkg}' ({plugin_ver or 'installed'}) {state}."))
         return actions, staged
 
 
@@ -872,8 +871,8 @@ class CodexAdapter(ClientAdapter):
         }
 
     def refreshes(self, copy: Mapping[str, Any], pkg: str) -> bool:
-        # Setup refreshes the name@name entry, whatever its scope (Codex reports none).
-        return copy["id"] == f"{pkg}@{pkg}"
+        # Disabled Codex copies cannot be refreshed without enabling them.
+        return copy["id"] == f"{pkg}@{pkg}" and bool(copy.get("enabled", True))
 
     def install_remediation(self, plugin: PluginSpec) -> str:
         source = shlex.quote(marketplace_source(plugin))
@@ -884,12 +883,7 @@ class CodexAdapter(ClientAdapter):
         return f"codex plugin marketplace upgrade {pkg} && codex plugin add {pkg}@{pkg}"
 
     def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
-        setting = f'Enable [plugins."{pkg}@{pkg}"] in $CODEX_HOME/config.toml (~/.codex/config.toml by default)'
-        # The command installs what the registered marketplace offers now. Where the release channel has a part, that can
-        # be another version than the wanted one.
-        if copy is not None and copy.get("from_release") is not None:
-            return setting
-        return f"{setting} or run: codex plugin add {pkg}@{pkg}"
+        return f"codex plugin add {pkg}@{pkg}"
 
     def channel_remediation(self, pkg: str, copy: Mapping[str, Any]) -> str:
         # Setup leaves a disabled plugin as it is, because Codex cannot install another copy and keep it disabled.
@@ -917,7 +911,7 @@ class CodexAdapter(ClientAdapter):
         source = marketplace_source(plugin)
         actions: list[PlannedAction] = []
         released = plugin.channel == RELEASE_CHANNEL
-        if installed and not pinfo.get("enabled") and needs_refresh and (switch or released):
+        if installed and not pinfo.get("enabled"):
             note = (
                 f"Codex plugin '{plugin_id}' ({plugin_ver or 'installed'}) is disabled and is left as it is, because Codex "
                 "has no command that installs another copy and keeps the plugin disabled. "
