@@ -718,6 +718,25 @@ def test_a_failed_switch_names_the_commands_that_finish_it(tmp_path: Path) -> No
     assert host.code == 0 and host.content() == "v0.10.0" and host.copy()["enabled"] is False
 
 
+@pytest.mark.parametrize("channel", ["release", "default-branch"])
+def test_a_plugin_that_a_stopped_switch_left_enabled_is_reported_and_disabled_again(tmp_path: Path, channel: str) -> None:
+    host = ReleaseHost(tmp_path, channel="release" if channel == "default-branch" else None)
+    host.setup()
+    host.copy()["enabled"] = False
+    host.set_channel(channel)
+    host.fail("claude plugin disable")
+    host.setup()
+    assert host.code == 1 and host.copy()["enabled"] is True
+
+    reported = [(finding["message"], finding["remediation"]) for finding in host.findings(host.check())]
+    host.setup()
+
+    why = "is enabled, because a switch of its channel stopped before disabling it again."
+    assert reported == [(f"Plugin '{PLUGIN}' in client 'claude' {why}", "gardenia host setup")]
+    assert host.code == 0 and host.commands == [f"claude plugin disable {PLUGIN_ID} --scope user"]
+    assert host.copy()["enabled"] is False
+
+
 @pytest.mark.parametrize("channel, content", [("release", "v0.10.0"), ("default-branch", "head")])
 def test_codex_installs_the_plugin_again_after_a_switch_that_stopped(tmp_path: Path, channel: str, content: str) -> None:
     host = ReleaseHost(tmp_path, "codex", channel="release" if channel == "default-branch" else None)

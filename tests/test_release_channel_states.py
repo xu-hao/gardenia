@@ -80,6 +80,7 @@ def place(host: ReleaseHost, registration: str, copy: str) -> None:
             plugin = f'{{"name": "{PLUGIN}", "source": "./", "policy": {{}}, "category": "x"}}'
             helper = plugin.replace(PLUGIN, "helper")
             path.write_text(f'{{"name": "{PLUGIN}", "owner": {{"name": "x"}}, "plugins": [{plugin}, {helper}]}}', encoding="utf-8")
+        (host.root / "elsewhere" / "plugin.json").write_text(f'{{"name": "{PLUGIN}", "version": "0.9.0"}}', encoding="utf-8")
     host.origin["tags"] = [OLD, NEW]
     set_copy(host, copy)
 
@@ -175,10 +176,10 @@ def test_every_state_reaches_its_channel_whichever_step_fails(
     had_options = host.state["claude"]["saved"] != {}
     disabled = copy == "disabled" and listed(client, registration, copy)
 
-    reported = [finding["message"] for finding in host.findings(host.check())]
+    reported = _reports(host, host.check())
     assert host.commands == []
-    # The check reports what setup would change. An install and a disabled copy have findings of their own.
-    channel_reports = [text for text in reported if "is not installed for" not in text and "installed but disabled" not in text]
+    # The check reports what setup would change. An install has a finding of its own.
+    channel_reports = [text for text in reported if "is not installed for" not in text]
     assert bool(channel_reports) == (step in ("switch", "refresh", "blocked")), (step, reported)
 
     plan = host.setup("--dry-run")
@@ -234,8 +235,8 @@ def test_every_state_reaches_its_channel_whichever_step_fails(
                 assert host.recorded() == _recorded_in(start, host)
             stopped = host.snapshot()
             if gone:
-                unfinished = [finding["message"] for finding in host.findings(host.check())]
-                assert any("because a switch of its channel stopped" in text for text in unfinished), unfinished
+                # Codex lists the old copy again, so its check reports the switch until the next run.
+                assert bool(_reports(host, host.check())) == (client == "codex" or stopped[0] != done[0])
                 # The commands that the error names finish the switch on their own.
                 for command in failed["recovery"]:
                     release_fakes.answer(host.state, command.split()[0], command.split()[1:], "/", str(host.bin))
@@ -244,12 +245,44 @@ def test_every_state_reaches_its_channel_whichever_step_fails(
             host.setup()
             assert host.code == 0
             assert settled(host.snapshot()) == settled(done)
+            if step == "switch" and client != "agy" and copy in ("older", "disabled"):
+                host.restore(stopped)
+                _give_up(host, channel, start, disabled)
+
+
+def _give_up(host: ReleaseHost, channel: str, start: tuple[Any, dict[str, str]], disabled: bool) -> None:
+    """After a switch that stopped, set the channel back, and expect setup to bring the plugin back to where it was."""
+
+    registered = host.marketplace()
+    host.set_channel("release" if channel == "default-branch" else "default-branch")
+    host.setup()
+    assert host.code == 0
+    if registered != _marketplace_in(start, host):
+        assert host.content() == ("head" if channel == "release" else NEW)
+        assert host.marketplace() == ({"url": REPOSITORY} if channel == "release" else {"path": str(host.directory)})
+        assert host.copy()["enabled"] is not disabled
+    assert _reports(host, host.check()) == []
+    host.setup()
+    assert [line for line in host.commands if " enable " not in line] == []
+    host.set_channel(channel)
 
 
 def settled(snapshot: tuple[Any, dict[str, str]]) -> tuple[Any, dict[str, str]]:
     """A snapshot without the records that are empty, which say the same as no record."""
 
     return snapshot[0], {name: text for name, text in snapshot[1].items() if text != "{}\n"}
+
+
+def _reports(host: ReleaseHost, report: dict[str, Any]) -> list[str]:
+    """What the check says about the plugin, apart from a copy that is disabled."""
+
+    messages = [finding["message"] for finding in host.findings(report)]
+    return [message for message in messages if "is installed but disabled" not in message]
+
+
+def _marketplace_in(snapshot: tuple[Any, dict[str, str]], host: ReleaseHost) -> dict[str, Any] | None:
+    known = snapshot[0][host.client]["marketplaces"].get(PLUGIN)
+    return {key: value for key, value in known.items() if key != "seen"} if known is not None else None
 
 
 def _copies(host: ReleaseHost) -> list[dict[str, Any]]:

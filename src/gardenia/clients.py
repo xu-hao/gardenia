@@ -913,8 +913,14 @@ class ClaudeAdapter(MarketplaceAdapter):
         return super().due(self._managed(at))
 
     def _unfinished_due(self, at: Placement, due: Due | None) -> Due | None:
-        # The plugin went with its marketplace, so a copy that is listed was installed again.
-        return due if at.state.get("installed") else Due("install", self._unfinished_why(at))
+        if not at.state.get("installed"):
+            return Due("install", self._unfinished_why(at))
+        # The plugin went with its marketplace, so a copy that is listed was installed again, which enables it.
+        note = self._unfinished_switch(at)
+        if at.state.get("enabled") and note is not None and note["disabled"] and (due is None or not due.why):
+            why = f"{self._subject(at)} is enabled, because a switch of its channel stopped before disabling it again."
+            return Due("keep", why)
+        return due
 
     def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
         at = self._managed(at)
@@ -927,13 +933,15 @@ class ClaudeAdapter(MarketplaceAdapter):
         enabled = bool(at.state.get("enabled"))
         switching = due is not None and due.move == "switch"
         # A switch removes the plugin, and with it the disabled state. Both are noted first, for the run that finishes a
-        # switch that stopped.
+        # switch that stopped. A copy that such a switch installed is enabled, whatever the plugin was before it.
         note = self._unfinished_switch(at)
-        if switching and installed:
-            note = {"disabled": not enabled}
         stays_disabled = note is not None and note["disabled"]
+        if switching and installed:
+            stays_disabled = stays_disabled or not enabled
+            note = {"disabled": stays_disabled}
         steps = Steps()
-        if due is None:
+        if due is None or (due.move == "keep" and at.release is None):
+            # The release channel has no part in the plugin, apart from what an unfinished switch left to do.
             state = {**at.state, "enabled": enabled or stays_disabled}
             steps.actions, _staged = self.plan_plugin(at.plugin, state, needs_refresh=needs_refresh)
         else:
