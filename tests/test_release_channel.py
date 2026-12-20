@@ -93,7 +93,7 @@ def on_release(host: ReleaseHost, tag: str = "v0.10.0") -> ReleaseHost:
 
 
 def settle(host: ReleaseHost) -> None:
-    """Run setup until nothing is left. A run can leave a plugin disabled, which the next one enables as always."""
+    """Run setup until nothing is left."""
 
     for _ in range(3):
         host.setup()
@@ -104,13 +104,13 @@ def settle(host: ReleaseHost) -> None:
 # Without the setting.
 
 UNCHANGED = {
-    "claude": ("claude plugin list --json", REFRESH["claude"], [f"claude plugin enable {PLUGIN_ID} --scope user"]),
+    "claude": ("claude plugin list --json", REFRESH["claude"], []),
     "codex": (
         "codex plugin list --json --disable remote_plugin",
         ["codex plugin marketplace upgrade demo", f"codex plugin add {PLUGIN_ID}"],
         [],
     ),
-    "agy": ("agy plugin list --json", ["agy plugin uninstall demo", f"agy plugin install {URL}"], ["agy plugin enable demo"]),
+    "agy": ("agy plugin list --json", ["agy plugin uninstall demo", f"agy plugin install {URL}"], []),
 }
 
 
@@ -132,7 +132,7 @@ def test_without_the_release_channel_nothing_changes(new_host: NewHost, client: 
             host.copy["enabled"] = enabled
         host.setup(*arguments)
         assert (host.code, [host.plain(line) for line in host.log]) == (0, reads + steps)
-        assert (host.git_log, host.directories) == ([], {str(host.cwd)})
+        assert (host.git_log, {directory for _, directory in host.plugin_directories}) == ([], {"/"})
     assert host.content == "main"
     assert not host.checkout.parent.exists()
 
@@ -396,7 +396,7 @@ def test_opting_in_new_releases_and_opting_out(new_host: NewHost, client: str, e
     # Without the checkout, which no client uses now, the host is like one that never opted in.
     shutil.rmtree(host.checkout)
     host.setup()
-    assert (host.code, host.changes, host.directories) == (0, [], {str(host.cwd)})
+    assert (host.code, host.changes, {directory for _, directory in host.plugin_directories}) == (0, [], {"/"})
     assert not any("marketplace" in line for line in host.log)
 
 
@@ -414,7 +414,7 @@ def test_a_first_install_and_a_downgrade(new_host: NewHost, client: str) -> None
 
 
 @pytest.mark.parametrize("client", CLIENTS)
-def test_a_disabled_plugin_at_its_release_is_treated_as_always(new_host: NewHost, client: str) -> None:
+def test_a_disabled_plugin_at_its_release_stays_disabled(new_host: NewHost, client: str) -> None:
     host = on_release(new_host(client))
     host.copy["enabled"] = False
 
@@ -425,12 +425,8 @@ def test_a_disabled_plugin_at_its_release_is_treated_as_always(new_host: NewHost
     assert [finding["message"] for finding in findings] == [
         f"User-scoped plugin 'demo' is installed but disabled in client '{client}'."
     ]
-    if client == "codex":
-        assert "codex plugin add" not in findings[0]["remediation"]
-    else:
-        host.copy["enabled"] = False
-        host.by_hand(findings[0]["remediation"])
-        assert host.check()["findings"] == []
+    host.by_hand(findings[0]["remediation"])
+    assert host.check()["findings"] == []
 
 
 @pytest.mark.parametrize("client", CLIENTS)
@@ -450,7 +446,7 @@ def test_a_new_release_of_a_disabled_plugin(new_host: NewHost, client: str) -> N
     else:
         assert old["remediation"] == "gardenia host setup"
         assert (host.code, host.changes) == (0, [*REFRESH[client], *UNCHANGED[client][2]])
-        assert (host.content, host.copy["enabled"]) == ("v0.10.0", True)
+        assert (host.content, host.copy["enabled"]) == ("v0.10.0", False)
 
 
 @pytest.mark.parametrize("installed", [True, False])
@@ -600,17 +596,27 @@ def test_a_relative_client_home_stays_the_same_directory(new_host: NewHost, clie
     assert (host.code, host.content, host.client_homes) == (0, "v0.10.0", {str(host.cwd / "settings")})
 
 
-def test_a_project_neither_changes_the_plan_nor_gets_edited(new_host: NewHost) -> None:
+@pytest.mark.parametrize("channel", [None, "release"])
+def test_a_project_neither_changes_the_plan_nor_gets_edited(new_host: NewHost, channel: str | None) -> None:
     host = on_default_branch(new_host())
     project = host.cwd / ".claude/settings.json"
     project.parent.mkdir()
     settings = json.dumps({"enabledPlugins": {PLUGIN_ID: False}, "extraKnownMarketplaces": {"demo": {}}})
     project.write_text(settings, encoding="utf-8")
 
+    host.configure(channel)
+    assert not any("disabled" in item["message"] for item in host.check()["findings"])
+    host.setup("--dry-run")
+    assert host.changes == []
     host.setup()
 
-    assert (host.code, host.changes) == (0, [*REMOVE["claude"], *install("claude")])
+    expected = [*REMOVE["claude"], *install("claude")] if channel == "release" else []
+    assert (host.code, host.changes) == (0, expected)
     assert (host.copy["enabled"], project.read_text(encoding="utf-8")) == (True, settings)
+    host.setup("--upgrade")  # Commands as well as reads must leave the project alone.
+    assert host.code == 0
+    assert project.read_text(encoding="utf-8") == settings
+    assert {directory for line, directory in host.plugin_directories} == {"/"}
 
 
 # Steps that cannot run, or that fail.
@@ -725,6 +731,8 @@ def publish(host: ReleaseHost, files: dict[str, Any]) -> None:
     (host.repository / "links").mkdir()
     (host.repository / "links/demo").symlink_to(outside)
     (host.repository / "links/loop").symlink_to("loop")
+    (host.repository / "demo").mkdir()
+    (host.repository / "demo/CONTENT").write_text("present", encoding="utf-8")
     commit(host.repository, "0.11.0", "v0.11.0", tag="v0.11.0", folder="plugins/demo", files=files)
 
 
@@ -747,6 +755,8 @@ def no_directory(name: str) -> str:
         ("claude", {CLAUDE_FILE: marketplace(ELSEWHERE)}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace({"source": "local", "path": "./plugins/demo"})}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("demo")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: bare_name("")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: bare_name("/plugins")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: bare_name("./links")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./links/demo")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./links/loop")}, no_directory(CLAUDE_FILE)),
@@ -1081,3 +1091,67 @@ def test_the_plan_says_what_claude_code_deletes(new_host: NewHost) -> None:
 
     assert "uninstalls the plugin and deletes its saved options and data" in planned
     assert (host.changes, host.content, host.checkout.exists()) == ([], "main", False)
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+@pytest.mark.parametrize("channel", [None, "release"])
+@pytest.mark.parametrize("due", [False, True], ids=["current", "due"])
+@pytest.mark.parametrize("upgrade", [False, True], ids=["normal", "upgrade"])
+def test_setup_keeps_a_disabled_plugin_disabled(new_host: NewHost, client: str, channel: str | None, due: bool, upgrade: bool) -> None:
+    host = new_host(client, channel=channel)
+    if channel == "release":
+        on_release(host, "v0.9.0" if due else "v0.10.0")
+    else:
+        host.link_cli("0.10.0", channel=None)
+        host.setup()
+        if due:
+            host.copy["version"] = "0.9.0"
+    host.copy["enabled"] = False
+    arguments = ["--upgrade"] if upgrade else []
+    refresh = due or upgrade
+    before = host.content
+
+    planned = host.setup("--dry-run", *arguments)
+    assert host.changes == []
+    assert host.copy["enabled"] is False
+    assert not any("enable" in (action["command"] or []) for action in planned)
+    actions = host.setup(*arguments)
+    assert host.code == 0, host.err
+    assert host.copy["enabled"] is False
+    commands = [host.plain(" ".join(action["command"])) for action in actions if action["kind"] == "command"]
+    if client == "codex" or not refresh:
+        skips = [action for action in actions if action["component"] == f"{client}:demo"]
+        assert len(skips) == 1 and skips[0]["kind"] == "skip"
+        assert "disabled" in skips[0]["description"] and "left" in skips[0]["description"]
+        assert commands == []
+        assert host.content == before
+        if client == "codex" and refresh:
+            assert "codex plugin add demo@demo" in skips[0]["description"]
+            assert "keeps the plugin disabled" in skips[0]["description"]
+    else:
+        expected = REFRESH[client] if channel == "release" else UNCHANGED[client][1]
+        if client == "agy" and channel is None:
+            expected = [*expected, "agy plugin disable demo"]
+        assert commands == expected
+    host.setup()  # Once settled, a normal second run leaves the copy and its state alone.
+    assert (host.code, host.changes, host.copy["enabled"]) == (0, [], False)
+    warning = next(item for item in host.check()["findings"] if "disabled" in item["message"])
+    assert warning["remediation"] == {
+        "claude": "claude plugin enable demo@demo --scope user",
+        "agy": "agy plugin enable demo",
+        "codex": "codex plugin add demo@demo",
+    }[client]
+    host.by_hand(warning["remediation"])
+    assert host.copy["enabled"] is True
+
+
+def test_a_failed_disable_after_antigravity_refresh_names_the_command(new_host: NewHost) -> None:
+    host = new_host("agy", channel=None)
+    host.setup()
+    host.copy["enabled"] = False
+    host.faults["agy plugin disable demo"] = 1
+    failed = next(action for action in host.setup("--upgrade") if action["status"] == "failed")
+    assert (host.code, failed["recovery"]) == (1, ["agy plugin disable demo"])
+    host.by_hand(failed["recovery"][0])
+    host.setup()
+    assert (host.changes, host.copy["enabled"]) == ([], False)

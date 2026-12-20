@@ -524,7 +524,7 @@ def test_host_setup_refreshes_installed_plugins_when_linked_cli_changes(
     assert [c for c in _read_logged_commands(log_path) if c in planned_cmds] == planned_cmds
 
 
-def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_path: Path) -> None:
+def test_host_setup_keeps_disabled_claude_plugin_disabled_when_linked_cli_changes(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_path = tmp_path / "calls.jsonl"
     _install_logging_installer(bin_dir, "uv", log_path)
@@ -550,14 +550,12 @@ def test_host_setup_enables_disabled_claude_plugin_when_linked_cli_changes(tmp_p
     assert plugin_cmds == [
         ["claude", "plugin", "marketplace", "update", "portula"],
         ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
-        ["claude", "plugin", "enable", "portula@portula", "--scope", "user"],
     ]
 
 
-_DISABLED_PORTULA_REFRESH_AND_ENABLE = [
+_DISABLED_PORTULA_REFRESH = [
     ["claude", "plugin", "marketplace", "update", "portula"],
     ["claude", "plugin", "update", "portula@portula", "--scope", "user"],
-    ["claude", "plugin", "enable", "portula@portula", "--scope", "user"],
 ]
 
 
@@ -570,7 +568,7 @@ _DISABLED_PORTULA_REFRESH_AND_ENABLE = [
         pytest.param("0.1.0", [], id="version-drift"),
     ],
 )
-def test_host_setup_enables_disabled_claude_plugin_after_refresh(
+def test_host_setup_keeps_disabled_claude_plugin_disabled_after_refresh(
     tmp_path: Path, plugin_ver: str, extra_args: list[str]
 ) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
@@ -596,14 +594,14 @@ def test_host_setup_enables_disabled_claude_plugin_after_refresh(
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
     assert planned.returncode == 0, planned.stderr
     planned_cmds = [a["command"] for a in json.loads(planned.stdout)["actions"] if a["kind"] == "command"]
-    # The dry run plans the refresh followed by the re-enable, and executes none of it.
-    assert portula_plugin_cmds(planned_cmds) == _DISABLED_PORTULA_REFRESH_AND_ENABLE
+    # The dry run plans the refresh and executes none of it.
+    assert portula_plugin_cmds(planned_cmds) == _DISABLED_PORTULA_REFRESH
     assert not any(c in planned_cmds for c in _read_logged_commands(log_path))
 
     log_path.unlink()
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stderr
-    assert portula_plugin_cmds(_read_logged_commands(log_path)) == _DISABLED_PORTULA_REFRESH_AND_ENABLE
+    assert portula_plugin_cmds(_read_logged_commands(log_path)) == _DISABLED_PORTULA_REFRESH
 
 
 _AGREIN_REFRESH_COMMANDS = [
@@ -801,7 +799,6 @@ def test_host_setup_removes_leftover_agrein_cli_in_the_run_that_refreshes_the_le
         ["codex", "plugin", "add", "agrein@agrein"],
         ["claude", "plugin", "marketplace", "update", "agrein"],
         ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
-        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
@@ -1237,10 +1234,10 @@ def test_host_setup_plans_no_claude_command_for_an_agrein_copy_outside_the_user_
     assert (_UNINSTALL_AGREIN in logged) is not cli_stays
 
 
-def test_host_setup_still_enables_a_disabled_user_scoped_claude_agrein_plugin_beside_a_project_copy(
+def test_host_setup_leaves_a_disabled_user_scoped_claude_agrein_plugin_beside_a_project_copy(
     tmp_path: Path,
 ) -> None:
-    # The user-scoped copy is the one setup manages, so a project copy next to it does not stop the enable.
+    # The user-scoped copy stays disabled beside a project copy.
     env, _bin_dir, log_path = _leftover_agrein_host(
         tmp_path,
         installers={"uv": {"agrein": "0.8.0"}},
@@ -1255,14 +1252,12 @@ def test_host_setup_still_enables_a_disabled_user_scoped_claude_agrein_plugin_be
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
     assert planned.returncode == 0, planned.stdout + planned.stderr
     assert _agrein_commands(_planned_commands(planned.stdout)) == [
-        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == [
-        ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"],
         _UNINSTALL_AGREIN,
     ]
 
@@ -2309,11 +2304,10 @@ def test_host_setup_on_claude_with_both_copies_manages_the_user_copy_and_ignores
             ["claude", "plugin", "marketplace", "update", "agrein"],
             ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"],
         ]
-    if not managed_enabled:
-        expected.append(["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"])
     assert commands == expected
     # The managed copy is planned as usual. The fork gets neither an action nor a note beside it.
-    up_to_date = [] if upgrade or not managed_enabled else ["Claude Code plugin 'agrein@agrein' (0.9.0) is up to date."]
+    state = "is up to date" if managed_enabled else "is disabled and is left as it is"
+    up_to_date = [] if upgrade else [f"Claude Code plugin 'agrein@agrein' (0.9.0) {state}."]
     assert [a["description"] for a in claude if a["kind"] == "skip"] == up_to_date
 
 
@@ -2329,5 +2323,22 @@ def test_host_setup_on_claude_never_runs_a_command_on_the_fork_copy(tmp_path: Pa
     assert live.returncode == 0, live.stdout + live.stderr
     logged = [c for c in _read_logged_commands(log_path) if c[:2] == ["claude", "plugin"]]
     assert ["claude", "plugin", "update", "agrein@agrein", "--scope", "user"] in logged
-    assert ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"] in logged
+    assert ["claude", "plugin", "enable", "agrein@agrein", "--scope", "user"] not in logged
     assert not any("agrein@fork" in c for c in logged)
+
+
+def test_host_setup_keeps_retired_cli_for_a_disabled_codex_copy(tmp_path: Path) -> None:
+    env, bin_dir, log_path = _leftover_agrein_host(
+        tmp_path,
+        installers={"uv": {"agrein": "0.8.0"}},
+        agrein_client_vers={"agy": "0.9.0", "claude": "0.9.0"},
+        agrein_disabled=("codex",),
+    )
+    args = ["host", "setup", "--clients", "codex", "--upgrade", "--json"]
+    planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert _UNINSTALL_AGREIN not in _planned_commands(planned.stdout)
+    live = run_cli(args, cwd=tmp_path, env=env)
+    assert live.returncode == 0, live.stdout + live.stderr
+    assert _agrein_commands(_read_logged_commands(log_path)) == []
+    assert (bin_dir / "agrein").exists()
