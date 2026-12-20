@@ -513,7 +513,10 @@ def _format_actions_human(title: str, actions: list[dict[str, Any]], *, dry_run:
             line += f" ({action['path']})"
         lines.append(line)
         if action.get("recovery"):
-            lines.append("    This step failed. Run 'gardenia host setup' again, or run what is left:")
+            instruction = "Run 'gardenia host setup' again, or run what is left:"
+            if any(shlex.split(command)[1:3] == ["plugin", "disable"] for command in action["recovery"]):
+                instruction = "Run what is left; another setup run would leave the plugin enabled:"
+            lines.append(f"    This step failed. {instruction}")
             lines.extend(f"    $ {command}" for command in action["recovery"])
     return lines
 

@@ -2274,7 +2274,7 @@ def setup_host(
                         action.command,
                         timeout=SETUP_COMMAND_TIMEOUT_SECONDS,
                         env=effective_env,
-                        cwd=os.sep,
+                        cwd=os.sep if ":" in action.component else None,
                     )
                     action.returncode = res.returncode
                     action.stdout = res.stdout.strip()
