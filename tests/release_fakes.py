@@ -173,10 +173,11 @@ def claude(call):
         listed = []
         for copy in mine["plugins"]:
             shown = {key: value for key, value in copy.items() if key != "content"}
+            shown["enabled"] = overrides.get(copy["id"], copy["enabled"])
             name = copy["id"].partition("@")[2]
-            if is_broken("claude", mine["marketplaces"].get(name, {})):
+            if shown["enabled"] and is_broken("claude", mine["marketplaces"].get(name, {})):
                 shown["errors"] = [f"Marketplace {name} failed to load: cache-miss"]
-            listed.append({**shown, "enabled": overrides.get(copy["id"], copy["enabled"])})
+            listed.append(shown)
         call.say(json.dumps(listed))
     elif args == ["plugin", "marketplace", "list", "--json"]:
         listed = []

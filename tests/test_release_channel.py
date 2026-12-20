@@ -70,13 +70,13 @@ def on_default_branch(tmp_path: Path, client: str, **options: Any) -> ReleaseHos
     return host
 
 
-def disable_in_project(host: ReleaseHost) -> Path:
-    """Disable the plugin in the Claude Code settings of the project that gardenia runs in, and return their path."""
+def set_in_project(host: ReleaseHost, *, enabled: bool) -> Path:
+    """Enable or disable the plugin in the Claude Code settings of the project that gardenia runs in: return their path."""
 
     settings = host.cwd / ".claude" / "settings.json"
     settings.parent.mkdir()
     known = {PLUGIN: {"source": REPOSITORY}}
-    text = json.dumps({"enabledPlugins": {PLUGIN_ID: False}, "extraKnownMarketplaces": known})
+    text = json.dumps({"enabledPlugins": {PLUGIN_ID: enabled}, "extraKnownMarketplaces": known})
     settings.write_text(text, encoding="utf-8")
     return settings
 
@@ -733,7 +733,7 @@ def test_a_marketplace_registered_at_a_fixed_tag_is_switched(tmp_path: Path, cli
 
 def test_a_project_neither_decides_the_plan_nor_is_changed_by_it(tmp_path: Path) -> None:
     host = on_default_branch(tmp_path, "claude")
-    settings = disable_in_project(host)
+    settings = set_in_project(host, enabled=False)
     text = settings.read_text(encoding="utf-8")
 
     host.setup()
@@ -750,7 +750,7 @@ def test_both_checks_agree_in_a_project_that_disables_the_plugin(tmp_path: Path)
     host.setup()
     subprocess.run([GIT, "init", "-q", str(host.cwd)], check=True, env=host.env)
     (host.cwd / "gardenia.toml").write_text(f'tools = ["{PLUGIN}"]\n', encoding="utf-8")
-    disable_in_project(host)
+    set_in_project(host, enabled=False)
 
     for args in (["host", "check"], ["check"]):
         assert host.findings(json.loads(host.run(*args, "--clients", "claude", "--json"))) == [], args
@@ -1140,7 +1140,6 @@ def test_opting_out_after_gardenias_directory_is_gone(tmp_path: Path, client: st
     host.setup()
     shutil.rmtree(tmp_path / "data")
     host.set_channel("default-branch")
-    disable_in_project(host)  # Which must not read as a plugin that the user disabled.
     if client == "codex":
         host.setup()  # Restores the file, without which Codex lists nothing.
 
@@ -1151,6 +1150,20 @@ def test_opting_out_after_gardenias_directory_is_gone(tmp_path: Path, client: st
     assert finding["message"] == f"Plugin '{PLUGIN}' in client '{client}' {why}"
     assert (host.code, host.commands) == (0, SWITCH_BACK[client])
     assert host.content() == "head" and host.findings(host.check()) == []
+
+
+def test_opting_out_after_the_directory_is_gone_reads_the_users_own_settings(tmp_path: Path) -> None:
+    host = ReleaseHost(tmp_path)
+    host.setup()
+    host.copy()["enabled"] = False
+    shutil.rmtree(tmp_path / "data")
+    host.set_channel("default-branch")
+    set_in_project(host, enabled=True)  # Only here does Claude Code load the plugin, and report that it cannot.
+
+    host.setup()
+
+    assert host.commands == [*SWITCH_BACK["claude"], f"claude plugin disable {PLUGIN_ID} --scope user"]
+    assert (host.content(), host.copy()["enabled"]) == ("head", False)
 
 
 def test_a_directory_that_is_gone_is_written_again_for_claude_code(tmp_path: Path) -> None:

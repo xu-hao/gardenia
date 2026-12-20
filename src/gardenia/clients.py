@@ -1484,9 +1484,10 @@ class CodexAdapter(MarketplaceAdapter):
 
     def broken_releases(self, error: str) -> dict[str, Path]:
         # Codex lists no plugin at all while the file of any registered directory is missing or invalid, and its error
-        # names each such directory on a line of its own, with symbolic links resolved.
+        # names each such directory on a line of its own, after the marketplace name in backticks, with symbolic links
+        # resolved.
         name = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-        paths = re.findall(rf"(?<!\S)/.*?/{re.escape(str(MARKETPLACES))}/{name}", error)
+        paths = re.findall(rf"(?<!\S)/[^`\n]*?/{re.escape(str(MARKETPLACES))}/{name}", error)
         return {path.name: path for path in map(Path, paths)}
 
     def plan_repair(self, pkg: str, directory: Path) -> PlannedAction:
