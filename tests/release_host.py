@@ -278,7 +278,10 @@ class ReleaseHost:
         found = next((directory / name for name in names if (directory / name).is_file()), None)
         if found is None:
             raise Refused(f"no marketplace file in {directory}")
-        return json.loads(found.read_text(encoding="utf-8"))
+        catalog = json.loads(found.read_text(encoding="utf-8"))
+        if self.client == "claude" and "owner" not in catalog:
+            raise Refused("owner: Invalid input: expected object, received undefined")
+        return catalog
 
     def _clone(self, source: str, ref: str | None = None) -> Path:
         target = self.root / "clones" / str(len(list((self.root / "clones").glob("*"))))

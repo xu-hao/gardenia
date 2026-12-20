@@ -714,6 +714,8 @@ def test_a_release_that_cannot_be_fetched_leaves_the_old_copy(new_host: NewHost,
 
 
 ELSEWHERE = {"source": "url", "url": "https://git.example.com/team/demo.git"}
+WITHOUT_OWNER = {"name": "demo", "plugins": [{"name": "demo", "source": "./plugins/demo"}]}
+NO_OWNER = f"its {CLAUDE_FILE} has no 'owner' with a 'name'"
 
 
 def publish(host: ReleaseHost, files: dict[str, Any]) -> None:
@@ -754,6 +756,9 @@ def no_directory(name: str) -> str:
         ("claude", {CLAUDE_FILE: marketplace("./missing")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", name="other")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", plugin="other")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: WITHOUT_OWNER}, NO_OWNER),
+        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner="team")}, NO_OWNER),
+        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": ""})}, NO_OWNER),
         ("codex", {CODEX_FILE: None, CLAUDE_FILE: None}, f"it has no {CODEX_FILE}"),
         ("codex", {CODEX_FILE: marketplace(ELSEWHERE)}, no_directory(CODEX_FILE)),
         ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "./links/demo"})}, no_directory(CODEX_FILE)),
@@ -792,6 +797,7 @@ def test_a_release_that_a_client_cannot_use_changes_nothing(
         ("claude", {CLAUDE_FILE: marketplace(".")}, "main"),  # What the root of the repository has.
         ("codex", {CODEX_FILE: marketplace("./plugins/demo")}, "v0.11.0"),
         ("codex", {CODEX_FILE: None}, "v0.11.0"),
+        ("codex", {CODEX_FILE: None, CLAUDE_FILE: WITHOUT_OWNER}, "v0.11.0"),  # Only Claude Code asks for an owner.
     ],
 )
 def test_a_release_can_name_its_directory_in_every_documented_form(
@@ -834,6 +840,23 @@ def test_a_release_has_to_serve_every_client_that_gets_the_plugin(new_host: NewH
     actions = host.setup("--upgrade")
     assert {action["kind"] for action in actions} == {"skip"}
     assert all(f"release v0.11.0 of {URL} {reason}" in action["description"] for action in actions)
+
+
+def test_a_marketplace_file_that_cannot_be_looked_up_is_missing(new_host: NewHost) -> None:
+    host = new_host("codex")
+    commit(host.repository, "0.11.0", "v0.11.0", folder="plugins/demo", files={CLAUDE_FILE: None})
+    (host.repository / CLAUDE_FILE).symlink_to("x" * 300)
+    git(host.repository, "add", "-A")
+    git(host.repository, "commit", "-qm", "a link to a name that is too long")
+    git(host.repository, "tag", "v0.11.0")
+    host.setup()
+    assert (host.code, host.content) == (0, "v0.11.0")
+
+    host.add_command("claude")
+    action = host.setup("--upgrade")[-1]
+
+    assert (host.code, action["kind"], host.content) == (0, "skip", "v0.11.0")
+    assert f"cannot be installed in Claude Code (it has no {CLAUDE_FILE})" in action["description"]
 
 
 @pytest.mark.parametrize("local", [True, False])

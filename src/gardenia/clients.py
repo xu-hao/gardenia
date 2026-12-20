@@ -168,6 +168,8 @@ class ClientAdapter:
     # The files in which the client looks for a marketplace in a directory. The first one that is there counts. A client
     # without marketplaces has none.
     marketplace_files: tuple[str, ...] = ()
+    # Whether the client refuses such a file when it does not name an owner.
+    marketplace_needs_owner = False
 
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
         try:
@@ -380,12 +382,17 @@ class ClientAdapter:
         The marketplace file has to name a directory of the checkout. Any other source has content of its own.
         """
 
-        name = next((name for name in self.marketplace_files if (directory / name).is_file()), None)
+        # Unlike Path.is_file, this raises no error for a link whose target is too long.
+        name = next((name for name in self.marketplace_files if os.path.isfile(directory / name)), None)
         if name is None:
             return f"it has no {self.marketplace_files[0]}" if self.marketplace_files else None
         # Before Python 3.13, links that lead in a circle are a RuntimeError.
         with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError):
             marketplace = json.loads((directory / name).read_text(encoding="utf-8"))
+            owner = marketplace.get("owner")
+            named = isinstance(owner, dict) and isinstance(owner.get("name"), str) and owner["name"] != ""
+            if self.marketplace_needs_owner and not named:
+                return f"its {name} has no 'owner' with a 'name'"
             [source] = [entry["source"] for entry in marketplace["plugins"] if entry["name"] == pkg]
             path = self._entry_path(marketplace, source)
             start, *steps = path.split("/")
@@ -500,6 +507,7 @@ class ClaudeAdapter(ClientAdapter):
     entry_shape = NAME_AT_MARKETPLACE
     entry_expected = "name@marketplace with no whitespace"
     marketplace_files = (".claude-plugin/marketplace.json",)
+    marketplace_needs_owner = True
 
     def _marketplaces(self, payload: Any) -> dict[str, Any]:
         return {item["name"]: item.get("path") for item in payload}
