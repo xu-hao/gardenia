@@ -2069,6 +2069,7 @@ def setup_host(
     releases: dict[str, Release] = check["_releases"]
     checkouts = release_checkouts(effective_env)
     unfetched: dict[str, str | None] = {}
+    prepared: dict[tuple[str, bool], str | None] = {}
     # What has to succeed before the first step of a component, by component. It returns why that is not possible, and
     # then the component is skipped while nothing has been removed.
     preparations: dict[str, Callable[[], str | None]] = {}
@@ -2096,6 +2097,7 @@ def setup_host(
                 release, plugin, config, env=effective_env, is_linux=is_linux, with_agcoord=with_agcoord
             )
             action.description = f"Fetch release {release.tag} of plugin '{plugin.name}' from {release.url}."
+        releases[plugin.name] = release
         unfetched[plugin.name] = release.reason or fetch_release(
             release, checkouts / plugin.name, effective_env, partial(unusable, plugin, release)
         )
@@ -2105,7 +2107,10 @@ def setup_host(
         if plugin.channel != RELEASE_CHANNEL:
             return source_problem(plugin.source, effective_env)
         # The host can have other clients than when a checkout was fetched.
-        return unfetched.get(plugin.name) or unusable(plugin, releases[plugin.name], checkouts / plugin.name, trial=trial)
+        key = (plugin.name, trial)
+        if key not in prepared:
+            prepared[key] = unfetched.get(plugin.name) or unusable(plugin, releases[plugin.name], checkouts / plugin.name, trial=trial)
+        return prepared[key]
 
     for plugin in config.plugins:
         if plugin.name not in releases:

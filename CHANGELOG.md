@@ -4,6 +4,8 @@ All notable changes to `gardenia` are documented in this file.
 
 ## Unreleased
 
+- Release trials can catch malformed Claude Code dependencies before replacing a working plugin, and final-directory refusals name the release actually fetched (#95).
+
 - On the release channel, setup tries Claude Code and Codex releases in temporary client directories before replacing a working checkout. When an isolated trial shows a refusal, setup keeps the working release. Some configurations cannot be judged by a trial; setup then uses the existing release checks (#93).
 
 ## 0.7.0 — 2026-12-20

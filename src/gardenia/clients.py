@@ -605,13 +605,22 @@ class ClaudeAdapter(ClientAdapter):
         for path in Path(plugin.source).rglob(".claude-plugin/plugin.json"):
             with contextlib.suppress(OSError, ValueError):
                 documents.append(json.loads(path.read_text(encoding="utf-8")))
+        dependencies = []
         for document in documents:
             entries = [document] if isinstance(document, dict) else []
             if entries and isinstance(document.get("plugins"), list):
                 entries.extend(document["plugins"])
             for entry in entries:
-                if isinstance(entry, dict) and entry.get("dependencies"):
-                    return commands[:1]
+                if isinstance(entry, dict) and "dependencies" in entry:
+                    dependencies.append(entry["dependencies"])
+        for needed in dependencies:
+            if isinstance(needed, list) and needed and all(
+                (isinstance(item, str) and item.strip()) or (isinstance(item, dict)
+                    and isinstance(item.get("name"), str) and item["name"].strip()
+                    and isinstance(item.get("marketplace", "default"), str) and item.get("marketplace", "default").strip())
+                for item in needed
+            ):
+                return commands[:1]
         return commands
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:

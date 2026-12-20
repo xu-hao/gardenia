@@ -1430,3 +1430,73 @@ def test_a_missing_dependency_can_fail_after_the_switch(new_host: NewHost) -> No
     assert host.code == 1 and action["status"] == "failed"
     assert "plugin 'gone' was not found" in action["stderr"]
     assert host.saved == {}
+
+
+@pytest.mark.parametrize("dependencies", [5, [{"name": "x", "marketplace": 5}]])
+@pytest.mark.parametrize("state", [on_default_branch, on_release])
+def test_malformed_dependencies_are_refused_before_replacement(new_host: NewHost, dependencies: Any, state: Callable) -> None:
+    host = state(new_host())
+    before = (host.content, host.registered, dict(host.saved))
+    publish(host, {CLAUDE_FILE: entry(dependencies=dependencies)})
+    action = host.setup()[-1]
+    assert action["kind"] == "skip" and WRONG_DEPENDENCIES in action["description"]
+    assert host.changes == [] and (host.content, host.registered, host.saved) == before
+
+
+def test_final_refusal_names_release_chosen_after_cli_upgrade(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    host.link_cli("0.9.0", available="0.9.5")
+    original = ReleaseHost._add_marketplace
+    def add(client: ReleaseHost, source: str) -> None:
+        if Path(source) == host.checkout:
+            raise Refused("the final directory is blocked")
+        original(client, source)
+    with mock.patch.object(ReleaseHost, "_add_marketplace", add):
+        action = host.setup("--upgrade")[-1]
+    assert action["kind"] == "skip" and "release v0.9.0" in action["description"]
+    assert (host.checkout / ".git/gardenia-release").read_text().startswith("v0.9.0 ")
+
+
+def test_final_checkout_is_tried_once_per_client(new_host: NewHost) -> None:
+    host = new_host("claude")
+    host.add_command("codex")
+    result = json.loads(host.run("host", "setup", "--clients", "claude,codex", "--json"))
+    assert host.code == 0 and all(a["status"] != "failed" for a in result["actions"])
+    trials = [trial.client for trial in host.trials.values() if trial.marketplaces.get("demo", {}).get("source") == str(host.checkout)]
+    assert sorted(trials) == ["claude", "codex"]
+
+
+@pytest.mark.parametrize("dependency", ["helper", "helper@demo", {"name": "helper"}, {"name": "helper", "marketplace": "demo"}])
+def test_valid_dependency_forms_use_the_user_client(new_host: NewHost, dependency: Any) -> None:
+    host = on_default_branch(new_host())
+    host.trial_faults["claude plugin install"] = 1
+    catalog = entry(dependencies=[dependency])
+    catalog["plugins"].append({"name": "helper", "source": "./plugins/demo"})
+    publish(host, {CLAUDE_FILE: catalog})
+    host.setup()
+    assert host.code == 0 and host.content == "v0.11.0"
+
+
+def test_malformed_unrelated_entry_does_not_block_valid_dependency(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    host.trial_faults["claude plugin install"] = 1
+    catalog = entry(dependencies=["helper"])
+    catalog["plugins"].extend([{"name": "helper", "source": "./plugins/demo"}, {"name": "unused", "source": "./plugins/demo", "dependencies": 5}])
+    publish(host, {CLAUDE_FILE: catalog})
+    host.setup()
+    assert host.code == 0 and host.content == "v0.11.0"
+
+
+def test_final_refusal_stops_both_clients_before_install(new_host: NewHost) -> None:
+    host = new_host("claude")
+    host.add_command("codex")
+    original = ReleaseHost._add_marketplace
+    def add(client: ReleaseHost, source: str) -> None:
+        if client.client == "claude" and Path(source) == host.checkout:
+            raise Refused("the final directory is blocked")
+        original(client, source)
+    with mock.patch.object(ReleaseHost, "_add_marketplace", add):
+        result = json.loads(host.run("host", "setup", "--clients", "claude,codex", "--json"))
+    actions = [a for a in result["actions"] if a["component"] in ("claude:demo", "codex:demo")]
+    assert len(actions) == 2 and all(a["kind"] == "skip" for a in actions)
+    assert host.changes == []
