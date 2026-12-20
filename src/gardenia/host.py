@@ -1560,11 +1560,7 @@ def check_host(
             continue
 
         specs = config.plugins_for(client)
-        # Where the release channel has a part, the client is asked outside any project, because it merges the settings of
-        # the project it runs in into its answers. The plugin list is read here, and found in listings below.
         follows_releases = any(spec.channel == RELEASE_CHANNEL or (checkouts / spec.name).is_dir() for spec in specs)
-        if follows_releases:
-            ADAPTERS[client].plugin_listing(path, effective_env, findings, listings, cwd=os.sep)
         plugins, err = _inspect_client_plugins(
             client, path, home=home, env=effective_env, findings=findings, specs=specs, listings=listings
         )
@@ -2249,8 +2245,6 @@ def setup_host(
     # Execute unless --dry-run.
     ok = True
     if not dry_run:
-        # These steps run outside any project, because a client also changes the settings of the project it runs in.
-        outside_projects = set(preparations)
         with ExitStack() as staging_dirs:
             for action in list(actions):
                 if action.kind == "skip":
@@ -2280,7 +2274,7 @@ def setup_host(
                         action.command,
                         timeout=SETUP_COMMAND_TIMEOUT_SECONDS,
                         env=effective_env,
-                        cwd=os.sep if action.component in outside_projects else None,
+                        cwd=os.sep,
                     )
                     action.returncode = res.returncode
                     action.stdout = res.stdout.strip()

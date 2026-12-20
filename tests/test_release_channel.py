@@ -104,13 +104,12 @@ def settle(host: ReleaseHost) -> None:
 # Without the setting.
 
 UNCHANGED = {
-    "claude": ("claude plugin list --json", REFRESH["claude"], []),
+    "claude": ("claude plugin list --json", REFRESH["claude"]),
     "codex": (
         "codex plugin list --json --disable remote_plugin",
         ["codex plugin marketplace upgrade demo", f"codex plugin add {PLUGIN_ID}"],
-        [],
     ),
-    "agy": ("agy plugin list --json", ["agy plugin uninstall demo", f"agy plugin install {URL}"], []),
+    "agy": ("agy plugin list --json", ["agy plugin uninstall demo", f"agy plugin install {URL}"]),
 }
 
 
@@ -118,7 +117,7 @@ UNCHANGED = {
 @pytest.mark.parametrize("client", CLIENTS)
 def test_without_the_release_channel_nothing_changes(new_host: NewHost, client: str, channel: str | None) -> None:
     host = new_host(client, channel=channel)
-    listing, refresh, enable = UNCHANGED[client]
+    listing, refresh = UNCHANGED[client]
     reads = ["howhard --version", "agr --version", listing, f"{client} --version"]
     tools = ["uv tool install --upgrade howhard", "uv tool install --upgrade agroute"]
 
@@ -126,7 +125,7 @@ def test_without_the_release_channel_nothing_changes(new_host: NewHost, client: 
         ([], True, from_default_branch(client)),
         ([], True, []),
         (["--upgrade"], True, [*tools, *refresh]),
-        ([], False, enable),
+        ([], False, []),
     ):
         if host.copy is not None:
             host.copy["enabled"] = enabled
@@ -366,8 +365,11 @@ def test_opting_in_new_releases_and_opting_out(new_host: NewHost, client: str, e
         action = host.setup()[-1]
         assert (host.code, action["kind"], host.changes, host.content) == (0, "skip", [], "main")
         assert "is disabled and is left as it is" in action["description"]
-        assert fix.startswith(f'Enable [plugins."{PLUGIN_ID}"] in ') and fix.endswith(", then run: gardenia host setup")
-        assert action["description"].endswith(fix) and "codex plugin add" not in fix
+        assert fix == f"codex plugin add {PLUGIN_ID}, then run: gardenia host setup"
+        assert action["description"].endswith(fix)
+        host.by_hand(f"codex plugin add {PLUGIN_ID}")
+        host.setup()
+        assert (host.code, host.content, host.copy["enabled"]) == (0, "v0.9.0", True)
         return
     disable = [] if enabled else DISABLE[client]
 
@@ -376,7 +378,8 @@ def test_opting_in_new_releases_and_opting_out(new_host: NewHost, client: str, e
     assert (host.content, host.copy["enabled"]) == ("v0.9.0", enabled)
     assert host.saved == ({} if client == "claude" else {PLUGIN_ID: "options"})
     settle(host)
-    assert host.check()["findings"] == []
+    warnings = [] if enabled else [f"User-scoped plugin 'demo' is installed but disabled in client '{client}'."]
+    assert [item["message"] for item in host.check()["findings"]] == warnings
 
     git(host.repository, "tag", "v0.10.0", "main~1")
     host.saved[PLUGIN_ID] = "options"
@@ -391,7 +394,7 @@ def test_opting_in_new_releases_and_opting_out(new_host: NewHost, client: str, e
     assert (host.code, host.changes) == (0, [*REMOVE[client], *from_default_branch(client), *disable])
     assert (host.content, host.copy["enabled"]) == ("main", enabled)
     settle(host)
-    assert (host.content, host.check()["findings"]) == ("main", [])
+    assert (host.content, [item["message"] for item in host.check()["findings"]]) == ("main", warnings)
 
     # Without the checkout, which no client uses now, the host is like one that never opted in.
     shutil.rmtree(host.checkout)
@@ -421,7 +424,7 @@ def test_a_disabled_plugin_at_its_release_stays_disabled(new_host: NewHost, clie
     findings = host.check()["findings"]
     host.setup()
 
-    assert host.changes == UNCHANGED[client][2]
+    assert host.changes == []
     assert [finding["message"] for finding in findings] == [
         f"User-scoped plugin 'demo' is installed but disabled in client '{client}'."
     ]
@@ -445,7 +448,7 @@ def test_a_new_release_of_a_disabled_plugin(new_host: NewHost, client: str) -> N
         assert (host.code, host.changes, host.content) == (0, REFRESH[client], "v0.10.0")
     else:
         assert old["remediation"] == "gardenia host setup"
-        assert (host.code, host.changes) == (0, [*REFRESH[client], *UNCHANGED[client][2]])
+        assert (host.code, host.changes) == (0, REFRESH[client])
         assert (host.content, host.copy["enabled"]) == ("v0.10.0", False)
 
 
@@ -616,7 +619,7 @@ def test_a_project_neither_changes_the_plan_nor_gets_edited(new_host: NewHost, c
     host.setup("--upgrade")  # Commands as well as reads must leave the project alone.
     assert host.code == 0
     assert project.read_text(encoding="utf-8") == settings
-    assert {directory for line, directory in host.plugin_directories} == {"/"}
+    assert {directory for _, directory in host.plugin_directories} == {"/"}
 
 
 # Steps that cannot run, or that fail.
