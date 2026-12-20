@@ -310,7 +310,8 @@ or `~/.gemini`. Do not run `gardenia host setup` against your real home as a tes
 Give each release a `vMAJOR.MINOR.PATCH` tag on a commit whose manifests carry the same version. A
 host on [the release channel](reference.md#the-release-channel) installs the plugin at the newest such
 tag, and ignores pre-release tags. It does not go past the version of the plugin's CLI on that host.
-Hosts on the default branch do not need tags.
+It skips a release whose marketplace file is missing for one of its clients, or names another
+repository instead of a directory in the release. Hosts on the default branch do not need tags.
 
 ## Register the tool on a host and select it per repository
 
