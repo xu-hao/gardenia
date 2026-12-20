@@ -828,6 +828,13 @@ def test_a_release_has_to_serve_every_client_that_gets_the_plugin(new_host: NewH
     assert (host.code, action["kind"], host.changes, host.git_log) == (0, "skip", [], [f"git ls-remote --tags {URL}"])
     assert reason in action["description"]
 
+    # The reason names that release, also when the run installs a CLI that could have reached a newer one.
+    commit(host.repository, "0.12.0", "v0.12.0", tag="v0.12.0")
+    host.link_cli("0.9.0", available="0.11.5")
+    actions = host.setup("--upgrade")
+    assert {action["kind"] for action in actions} == {"skip"}
+    assert all(f"release v0.11.0 of {URL} {reason}" in action["description"] for action in actions)
+
 
 @pytest.mark.parametrize("local", [True, False])
 @pytest.mark.parametrize("client", CLIENTS)

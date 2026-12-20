@@ -127,7 +127,7 @@ def fetch_release(
     """
 
     if held_release(directory) == release.mark:
-        return None
+        return problem_in(directory)
     # A new repository has the object format of Git's settings, and can fetch only from sources with the same one.
     env = {**env, "GIT_DEFAULT_HASH": "sha1" if len(release.object_id) == 40 else "sha256"}
     try:
