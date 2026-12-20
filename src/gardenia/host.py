@@ -2104,10 +2104,8 @@ def setup_host(
     def obstacle(plugin: PluginSpec, trial: bool) -> str | None:
         if plugin.channel != RELEASE_CHANNEL:
             return source_problem(plugin.source, effective_env)
-        if plugin.name in unfetched:
-            return unfetched[plugin.name]
         # The host can have other clients than when a checkout was fetched.
-        return unusable(plugin, releases[plugin.name], checkouts / plugin.name, trial=trial)
+        return unfetched.get(plugin.name) or unusable(plugin, releases[plugin.name], checkouts / plugin.name, trial=trial)
 
     for plugin in config.plugins:
         if plugin.name not in releases:

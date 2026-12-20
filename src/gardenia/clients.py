@@ -610,11 +610,8 @@ class ClaudeAdapter(ClientAdapter):
             if entries and isinstance(document.get("plugins"), list):
                 entries.extend(document["plugins"])
             for entry in entries:
-                needed = entry.get("dependencies", []) if isinstance(entry, dict) else []
-                for item in needed if isinstance(needed, list) else []:
-                    place = item.get("marketplace") if isinstance(item, dict) else str(item).partition("@")[2]
-                    if isinstance(place, str) and place not in ("", plugin.name):
-                        return commands[:1]
+                if isinstance(entry, dict) and entry.get("dependencies"):
+                    return commands[:1]
         return commands
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:

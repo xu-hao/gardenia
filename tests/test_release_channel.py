@@ -19,6 +19,7 @@ from release_host import (
     PLUGIN_ID,
     SOURCE,
     ReleaseHost,
+    Refused,
     commit,
     git,
     make_repository,
@@ -787,9 +788,6 @@ def no_directory(name: str) -> str:
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner="team")}, f"its {CLAUDE_FILE} has no 'owner' with a 'name'"),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": ""})}, f"its {CLAUDE_FILE} has no 'owner' with a 'name'"),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": "x", "email": 5})}, WRONG_OWNER),
-        ("claude", {CLAUDE_FILE: entry(dependencies=["gone"])}, "plugin 'gone' was not found in marketplace 'demo'"),
-        ("claude", {CLAUDE_FILE: entry(dependencies=[{"name": "x", "marketplace": 5}])}, WRONG_DEPENDENCIES),
-        ("claude", {CLAUDE_FILE: entry(dependencies=5)}, WRONG_DEPENDENCIES),
         ("claude", {MANIFEST: "text"}, WRONG_MANIFEST),
         ("codex", {CODEX_FILE: None, CLAUDE_FILE: None}, f"it has no {CODEX_FILE}"),
         ("codex", {CODEX_FILE: marketplace(ELSEWHERE)}, no_directory(CODEX_FILE)),
@@ -1392,6 +1390,43 @@ def test_cleanup_error_does_not_erase_a_client_refusal(new_host: NewHost) -> Non
     with mock.patch.object(tempfile.TemporaryDirectory, "_rmtree", side_effect=cleanup):
         action = host.setup()[-1]
 
-    assert action["kind"] == "skip" and "owner" in action["description"]
+    assert action["kind"] == "skip" and WRONG_OWNER in action["description"]
     assert host.changes == []
     assert (host.content, host.saved, (host.checkout / ".git/gardenia-release").read_text()) == before
+
+
+def test_final_checkout_refusal_keeps_working_plugin(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    before = (host.content, host.registered, dict(host.saved))
+    original = ReleaseHost._add_marketplace
+
+    def add(client: ReleaseHost, source: str) -> None:
+        if Path(source) == host.checkout:
+            raise Refused("the final directory is blocked")
+        original(client, source)
+
+    with mock.patch.object(ReleaseHost, "_add_marketplace", add):
+        action = host.setup()[-1]
+
+    assert action["kind"] == "skip" and "the final directory is blocked" in action["description"]
+    assert host.changes == []
+    assert (host.content, host.registered, host.saved) == before
+
+
+def test_same_marketplace_dependency_needs_user_client(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    host.trial_faults["claude plugin install"] = 1
+    catalog = entry(dependencies=["helper"])
+    catalog["plugins"].append({"name": "helper", "source": "./plugins/demo"})
+    publish(host, {CLAUDE_FILE: catalog})
+    host.setup()
+    assert host.code == 0 and host.content == "v0.11.0"
+
+
+def test_a_missing_dependency_can_fail_after_the_switch(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    publish(host, {CLAUDE_FILE: entry(dependencies=["gone"])})
+    action = host.setup()[-1]
+    assert host.code == 1 and action["status"] == "failed"
+    assert "plugin 'gone' was not found" in action["stderr"]
+    assert host.saved == {}
