@@ -100,6 +100,26 @@ needs an `install_target`, and `host setup` leaves its CLI in place. A host conf
 carries the old built-in override (a `[[tools]]` entry `name = "agrein"` with only `min_version`, or a
 `[[plugins]]` entry with `cli = "agrein"`) fails with exit code `2` until that entry is deleted.
 
+### `plugin_channel`
+
+| Value | Where plugins come from |
+| --- | --- |
+| `"default-branch"` (default) | The default branch of each plugin's repository, which can hold changes that are not released yet. |
+| `"release"` | The newest release tag of each plugin's repository. See [the release channel](#the-release-channel). |
+
+`plugin_channel` applies to built-in and configured plugins, and `channel` in a `[[plugins]]` entry overrides it for that plugin. Any other value fails with exit code `2`. As a top-level key, it goes before the first `[[tools]]` or `[[plugins]]` table:
+
+```toml
+plugin_channel = "release"
+
+[[plugins]]
+name = "hotgate"
+source = "git@github.com:<owner>/hotgate.git"
+channel = "default-branch"
+```
+
+A plugin whose `source` is a local path has no release. It keeps installing from its path whatever `plugin_channel` says, and `channel = "release"` in its own entry fails with exit code `2`.
+
 ### `[[tools]]`
 
 | Key | Required | Default | Description |
@@ -128,8 +148,9 @@ Accepted install sources:
 | `source` | for new plugins | | Git URL (`git+ssh://`, `git+https://`, `git+file://`, `ssh://`, `https://`, `file://`, or `user@host:path`), GitHub `owner/repo`, or a local path as above. A PyPI name is rejected. |
 | `clients` | no | `["codex", "claude", "agy"]` | Clients that should have the plugin. |
 | `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift and to refresh the plugin when `host setup` installs or upgrades that tool. A plugin without `cli`, such as the built-in `agrein` plugin, is installed and refreshed like any other and its version is never compared with a CLI. |
+| `channel` | no | [`plugin_channel`](#plugin_channel) | `"default-branch"` or `"release"`, for this plugin only. |
 
-`claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
+From the default branch or a local path, `claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
 
 ### `AGENTS.snippet.md` resolution
 
@@ -140,7 +161,7 @@ runs the tool's own binary.
 | Client | Installed plugin root |
 | --- | --- |
 | `codex` | The directory `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`) for the `<name>@<name>` entry that `codex plugin list --json --disable remote_plugin` reports (or the plain `codex plugin list --json`, when the first command exits non-zero), when it exists. The marketplace and the version must each be one path component (not empty, `.`, or `..`, and without `/` or `\`); otherwise nothing is read. A relative `CODEX_HOME` is resolved against the directory `gardenia` runs in, so the path it reports is absolute. |
-| `claude` | `installPath` from `claude plugin list --json`. |
+| `claude` | `installPath` from `claude plugin list --json`, or its `readFromFolder` when that is gardenia's checkout of [a release](#the-release-channel). |
 | `agy` | `path` from `agy plugin list --json`. |
 
 Among installed copies that ship the file, the highest version wins; ties follow the order
@@ -323,7 +344,7 @@ gardenia host check [--clients codex,claude,agy] [--with-agcoord] [--strict] [--
 | `--strict` | Exit `1` on warnings (such as CLI-vs-plugin version drift) as well as errors. |
 | `--json` | Emit `gardenia-check-v1` JSON output. |
 
-Checks performed (items 1, 3, and 4 also cover [configured tools and
+Checks performed (items 1, 3, 4, and 6 also cover [configured tools and
 plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for its listed
 `clients`):
 
@@ -351,19 +372,24 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
      version is the one Codex reports. Codex is inspected only while `codex` is on `PATH`, as the
      other clients are.
    - The Codex command runs with `--disable remote_plugin`, which turns off OpenAI's remote plugin catalog for that command. If Codex exits non-zero for it, `codex plugin list --json` runs once instead, and a timeout is not retried. Plugins that exist only in that catalog are not seen; see [client interface limitations](#client-interface-limitations).
-   - Each client's plugin list command has a 30-second timeout, and every other probe keeps its 5-second timeout.
+   - Each client's plugin list command has a 30-second timeout, and every other probe keeps its 5-second timeout. On [the release channel](#the-release-channel), a client's marketplace list has 30 seconds too, and each attempt to read a repository's tags has 15 seconds.
    - A plugin whose hooks run a CLI that is skipped as `platform-unsupported` is not
      expected: its entry in `host.clients.<client>.plugins` carries `"status": "skipped"`
      and `"reason": "platform-unsupported"`, and it is never reported as missing, disabled, or
      drifted. Only the `portula` plugin is one (see [portula](#portula)).
 4. CLI-vs-plugin version drift (`howhard`, `agroute`, `agcoord`, `portula`) and
    disabled/missing plugins. The `agrein` plugin has no CLI, so its version is not compared
-   with one.
+   with one. A plugin on [the release channel](#the-release-channel) is compared with its release
+   instead of with its CLI.
 5. Host `agroute` reserve configuration at `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`
    (or `AGROUTE_USER_CONFIG` when set): TOML syntax, numeric bounds, and per-agent
    summary (`plan`, `enabled`, `host_reserve_pct`, `host_reserve_credit_usd`,
    `min_remaining_credit_usd`, `max_session_used_pct`, `max_weekly_used_pct`,
    `max_tier_used_pct`).
+6. The channel of each plugin and, on [the release channel](#the-release-channel), the tag it should be at. A
+   `warning` names an installed copy whose version is not the one of that tag, or that still comes from the other
+   channel, and says how to fix it. When the tag is unknown, a `warning` with component `plugin:<name>` gives the
+   reason, and the plugin is not reported as up to date.
 
 ## `gardenia host setup`
 
@@ -402,11 +428,46 @@ gardenia host setup \
 
 Without `--upgrade`, setup still installs missing CLIs, upgrades CLIs below their minimum
 version, and refreshes an installed plugin when its version differs from its linked CLI or
-when the same run installs or upgrades that CLI. `--dry-run` plans the same refreshes.
+when the same run installs or upgrades that CLI. `--dry-run` plans the same refreshes. A plugin on
+[the release channel](#the-release-channel) follows its release instead.
 
 Setup manages one Claude Code copy of a plugin: `<plugin>@<plugin>` in the user scope. It enables that copy when it is disabled (`claude plugin enable <plugin>@<plugin> --scope user`), refreshes it under `--upgrade`, and installs it when no copy of the plugin is listed. `gardenia` reads one listed copy of a plugin, chosen by the id `<plugin>@<plugin>` first, then the user scope, then an enabled copy. When that copy is not `<plugin>@<plugin>` in the user scope (for example a `project` or `local` copy, or a copy from another marketplace such as `<plugin>@fork`), setup plans no install, no update, and no enable for the plugin, and its plan carries one `skip` action that names that copy's id, scope, and version and says that setup manages only `<plugin>@<plugin>` in the user scope. When the user-scoped `<plugin>@<plugin>` copy is listed beside another copy, setup plans it as usual and adds no action for the other copy.
 
 When a client's plugin list cannot be read (the command fails or times out, or its output is malformed), setup plans no plugin command for that client. Each managed plugin gets a `skip` action that says its state is unknown and names the command that shows why, for example `Run 'claude plugin list --json' to see why.` A readable list with no plugins still gets its installs. This holds with and without `--upgrade`, and for any `--clients` subset. A leftover agrein CLI is kept as well.
+
+### The release channel
+
+A plugin on the release channel ([`plugin_channel`](#plugin_channel), or `channel` in its own entry) runs the newest release of its repository. Every `gardenia host setup` brings it there, with and without `--upgrade`. A plugin with a linked CLI does not pass that CLI, though, and without `--upgrade` setup leaves an installed CLI as it is unless it is below its minimum version. Such a plugin gets a new release from the `--upgrade` that upgrades its CLI.
+
+**Which release.** Setup and `host check` read the repository's tags with `git ls-remote --tags`. Only `vMAJOR.MINOR.PATCH` tags count, and they are compared as versions: `v0.10.0` is newer than `v0.9.0`. A plugin with a linked `cli` gets the newest release that is not above the version of that CLI on this host, so a CLI that is held back, such as `agc` on [the broker's minor line](#agcoord-client-and-broker-release-line), holds its plugin back too. A CLI at `0.10.0.dev1` is below `v0.10.0`. When a run installs or upgrades the CLI, it chooses the release after that step; a `--dry-run` names the newest release that the CLI can reach and says that the choice comes later. A CLI that is skipped as `platform-unsupported` holds nothing back.
+
+**When the release is unknown.** Git gets three attempts of at most 15 seconds each, with pauses of 1 and 2 seconds and its own prompts turned off. If all of them fail, setup plans a `skip` that names the plugin, the address, and the reason, and leaves the installed copy as it is. It does the same when the repository has no release tag, when the linked CLI is missing or its version cannot be read, and when every release is above that CLI. It never installs the default branch instead. A GitHub `owner/repo` source is read over HTTPS; if Git reaches the repository only over SSH, use its `git@github.com:<owner>/<repo>.git` form as the `source`.
+
+**How a client gets it.** Gardenia keeps one checkout for each such plugin, `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<name>/`, and every client installs from that directory. Setup fetches exactly the tag, also with three attempts, and puts the new checkout in place once it is complete. That happens before any plugin step. If it fails, setup skips the plugin with the reason, and nothing has been removed. The plugin is still `<name>@<name>`, from the marketplace file in its own repository.
+
+| Client | First install | Newer release | Switch from the default branch |
+| --- | --- | --- | --- |
+| Claude Code | `claude plugin marketplace add <directory>`, `claude plugin install <name>@<name> --scope user` | `claude plugin marketplace update <name>`, `claude plugin update <name>@<name> --scope user` | `claude plugin marketplace remove <name>`, then a first install |
+| Codex | `codex plugin marketplace add <directory>`, `codex plugin add <name>@<name>` | `codex plugin add <name>@<name>` | `codex plugin remove <name>@<name>`, `codex plugin marketplace remove <name>`, then a first install |
+| Antigravity | `agy plugin install <directory>` | the same | the same |
+
+- A copy that is newer than its release moves down to it, for example after its CLI was downgraded.
+- A changed `source` is a new release like any other, also when both repositories have the same version.
+- When the files of a release carry another version than its tag, `host check` says so, and every setup installs the release again.
+- Claude Code reads the plugin from the checkout in place. A new release takes effect when a session starts or runs `/reload-plugins`, and Claude Code does not install Node.js packages for such a plugin.
+- Keep the directory while a client uses it. Without it, Claude Code cannot load the plugin, and Codex cannot list any plugin at all. `gardenia host setup` fetches it again; for Codex, run it twice.
+- The path is part of what a client has registered. Put the plugins back on the default branch before you change `XDG_DATA_HOME`. Gardenia treats a directory under the old value as a source of your own.
+- Where the release channel is in use, gardenia runs Claude Code and Codex from `/`, so the settings of the project you are in neither change the plan nor get edited.
+- The directory stays when you leave the release channel. You can delete it once no client uses it.
+
+**Switching an installed plugin.** The first setup after a plugin's channel changed switches the installed copy, in either direction. Claude Code and Codex do not change the source of a registered marketplace, so a switch removes the marketplace and adds the wanted one. Later runs remove nothing.
+
+- With its marketplace, Claude Code uninstalls the plugin and deletes the plugin's saved options and data. The plan and `--dry-run` say so.
+- A plugin that is disabled in Claude Code or Antigravity stays disabled through the switch. The next run treats it like any other disabled plugin, which setup enables. Codex has no command that installs another copy and keeps a plugin disabled. Setup therefore skips a disabled Codex plugin that needs a switch or another release, and names the setting that enables it.
+- Setup skips the switch, and names what to uninstall first, when removing the marketplace would also remove something that setup does not manage: a Claude Code copy in another scope or project, or another plugin from the same marketplace.
+- Before a switch to the default branch or a local path removes anything, setup checks that Git can read the source, or that the directory exists.
+- When a step for a plugin fails, its action lists the commands that are left for that plugin. You can run them, or run `gardenia host setup` again. That run does not know that a plugin was disabled before the switch, and leaves it enabled.
+- A client can refuse a source every time, for example when an administrator allows only certain marketplaces, or when Git can read an address whose form the client does not accept. Then set the channel back and run `gardenia host setup`.
 
 ### portula
 
@@ -443,16 +504,16 @@ beside `portula`, but only once no installed agrein plugin still runs it:
   or not, is a copy, at the version Codex reports, or at an unknown version, which counts as older,
   when it reports none. A client whose command is not on `PATH`, Codex included, is not inspected,
   so its copies are not counted and do not keep the CLI.
-  `claude plugin list --json` reports the user copy and the `project` and `local` copies that
-  apply where it runs, so a project's own copy shows up when you run `gardenia host check` or
-  `gardenia host setup` from that project, and a copy installed only for another project is not
-  reported.
+  `claude plugin list --json` reports every installation, with the project of a `project` or
+  `local` copy, so a copy that only another project uses counts as well (see the
+  [limitations](#client-interface-limitations)).
 - Setup refreshes only `agrein@agrein`, and on Claude Code only its user scope:
   `claude plugin update agrein@agrein --scope user`. A target client's older agrein plugin is
   refreshed first even without `--upgrade`, while a plugin-only one is left alone unless
   `--upgrade` is given. The exception is a client that the agrein
   [`[[plugins]]` entry](#host-tool-and-plugin-configuration-configtoml) in the host config
-  leaves out of its `clients`. A failed refresh stops the run, so the CLI stays.
+  leaves out of its `clients`. A failed refresh stops the run, so the CLI stays. It stays too when
+  setup skips an older agrein plugin on [the release channel](#the-release-channel).
 - Setup never touches a copy it does not refresh: on Claude Code, a copy outside the `user` scope
   (`project`, `local`, `managed`, or any other scope, and a copy that lists no scope, which is
   never taken for a user-scoped one), and on Claude Code and Codex, a copy installed from another
@@ -553,9 +614,15 @@ Gardenia runs each agent client only through that client's command line, with [o
 
 The commands gardenia runs for each client are:
 
-- `codex`: `codex --version`, `codex plugin list --json --disable remote_plugin` (and `codex plugin list --json` once when that exits non-zero), `codex plugin add <name>@<name>`, `codex plugin marketplace add <source>`, and `codex plugin marketplace upgrade <name>`. Its remediation text also names `codex plugin remove`, which gardenia does not run.
+- `codex`: `codex --version`, `codex plugin list --json --disable remote_plugin` (and `codex plugin list --json` once when that exits non-zero), `codex plugin add <name>@<name>`, `codex plugin marketplace add <source>`, and `codex plugin marketplace upgrade <name>`. Its remediation text also names `codex plugin remove` with the id of a copy from another marketplace, which gardenia does not run.
 - `claude`: `claude --version`, `claude plugin list --json`, `claude plugin marketplace add <source>`, `claude plugin marketplace update <name>`, and `claude plugin install`, `update`, or `enable <name>@<name> --scope user`. Its remediation text names `claude plugin enable` with a copy's own id, and `claude plugin update` or `uninstall` with the copy's own scope, which gardenia does not run.
 - `agy`: `agy --version`, `agy plugin list --json`, `agy plugin install <source>`, `agy plugin uninstall <name>`, and `agy plugin enable <name>`. A plugin from a Git source is cloned with `git` into a temporary checkout and installed from there.
+
+For a plugin on [the release channel](#the-release-channel), and for one whose checkout is still there, gardenia also runs:
+
+- `codex`: `codex plugin marketplace list --json`, `codex plugin marketplace remove <name>`, and `codex plugin remove <name>@<name>` ([developer commands](https://learn.chatgpt.com/docs/developer-commands.md?surface=cli)).
+- `claude`: `claude plugin marketplace list --json`, `claude plugin marketplace remove <name>`, and `claude plugin disable <name>@<name> --scope user` ([CLI reference](https://code.claude.com/docs/en/plugins/cli-reference)).
+- `git`, with [`GIT_TERMINAL_PROMPT=0`](https://git-scm.com/docs/git): [`git ls-remote --tags <url>`](https://git-scm.com/docs/git-ls-remote), `git ls-remote --exit-code <url> HEAD` before a switch to the default branch, and, for the checkout, `git init`, [`git fetch --depth 1 <url> refs/tags/<tag>`](https://git-scm.com/docs/git-fetch), and `git checkout FETCH_HEAD`.
 
 ### Files gardenia reads
 
@@ -566,6 +633,8 @@ Gardenia reads no client's own files for its state. The table lists every other 
 | `GARDENIA_HOST_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` | Host tools and plugins | This reference (host configuration) | Kept: gardenia's own configuration |
 | `GARDENIA_REPOS_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` | Registry of managed repositories | This reference (registry schema) | Kept: gardenia's own configuration |
 | `AGROUTE_USER_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` | Host reserves: read by `host check`, written by `host setup --reserve-*` | [agroute configuration](https://github.com/xu-hao/agroute/blob/main/docs/configuration.md) | Kept |
+| `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<plugin>/` | The checkout that clients install a release from, see [the release channel](#the-release-channel). Written and read by `host setup`, read by `host check`. Its `.git/gardenia-release` holds the tag and the address. A relative `XDG_DATA_HOME` is ignored, as the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/) asks | This reference | Kept: gardenia's own |
+| `.git/gardenia-release` in the directory of an installed plugin (that directory is listed below for each client), and for Antigravity whether that directory has a `.git` | Which release a client's copy holds, for [the release channel](#the-release-channel) only | This reference. That a client copies `.git` along is not documented, see the limitations below | Kept: gardenia's own file |
 | `<git-common-dir>/gardenia/gardenia.toml` | Stealth profile of an untracked repository | [Host and repository files](host-vs-repo.md) | Kept: gardenia's own profile |
 | `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs`, or `GARDENIA_LOG_DIR` | Failure logs that `repos upgrade` writes | This reference | Kept: gardenia's own state |
 | `GARDENIA_WORKTREE_ROOT`, or `/var/tmp` (else the system temporary directory) | Gate worktrees and scratch checkouts that gardenia creates and removes | This reference | Kept: gardenia's own |
@@ -578,7 +647,7 @@ Gardenia reads no client's own files for its state. The table lists every other 
 | `~/.codex/.tmp/marketplaces/<name>/plugin.json` | Was a Codex version fallback | Not on the [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) page | Removed (#76): `codex plugin list --json` reports each plugin's version |
 | `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`) | Finds `AGENTS.snippet.md` and `gardenia.plugin.toml` for a plugin installed in Codex | [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) (cache layout); [Codex environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables.md) (`CODEX_HOME`) | Kept |
 | `codex plugin list --json --disable remote_plugin` (plain `codex plugin list --json` when that exits non-zero) | Codex's plugin state | [Codex developer commands](https://learn.chatgpt.com/docs/developer-commands.md?surface=cli) (`codex plugin`, and the global `--disable` option); [config basics](https://developers.openai.com/codex/config-basic.md) (`remote_plugin`) | Kept: the only Codex state read |
-| `claude plugin list --json`, `agy plugin list --json`, and the `installPath` or `path` they report | Plugin state, and the installed plugin directory for snippets | [Claude Code plugin CLI reference](https://code.claude.com/docs/en/plugins/cli-reference); [Antigravity plugins](https://antigravity.google/docs/plugins/) | Kept |
+| `claude plugin list --json`, `agy plugin list --json`, and the `readFromFolder`, `installPath`, or `path` they report | Plugin state, and the installed plugin directory for snippets | [Claude Code plugin CLI reference](https://code.claude.com/docs/en/plugins/cli-reference); [Antigravity plugins](https://antigravity.google/docs/plugins/) | Kept |
 | `agc --json host config`, `<broker> identity --json`, and `agc --json list --limit 1` | AGCoord broker state | [agcoord host configuration](https://github.com/xu-hao/agcoord/blob/main/docs/native_host.md); [agcoord broker](https://github.com/xu-hao/agcoord/blob/main/docs/native_broker.md) | Kept |
 | `uv tool list`, `pipx list --json`, and the matching uninstall commands | Leftover `agrein` CLI detection and removal | [uv CLI reference](https://docs.astral.sh/uv/reference/cli/#uv-tool-list) (no output format documented); [pipx JSON output](https://pipx.pypa.io/stable/reference/json-output.html) | Kept (see the limitations below) |
 | Local plugin source directories named in the host configuration | Snippet and manifest for a local plugin | This reference (plugin source) | Kept |
@@ -590,11 +659,27 @@ Gardenia reads no client's own files for its state. The table lists every other 
 - **Codex off `PATH`.** Codex is not inspected while `codex` is not on `PATH`, as Claude Code and Antigravity are not. Its copies are not counted, so `gardenia host setup` can remove the `agrein` CLI while an old Codex plugin still runs `agrein hook`. Put `codex` on `PATH` before setup.
 - **Codex's plugin list.** [Codex's developer commands](https://learn.chatgpt.com/docs/developer-commands.md?surface=cli) document `codex plugin list --json` with its `installed` and `available` arrays and their entry fields. Gardenia relies on `installed` (with `pluginId`, `marketplaceName`, `version`, and `enabled`; it does not need `name`) and `available` (with `marketplaceName`). Codex reports no scope, so each Codex copy is treated as user-scoped. Gardenia runs `codex plugin list --json --disable remote_plugin`: the global `--disable <FEATURE>` option on the same page switches off the `remote_plugin` feature, which [config basics](https://developers.openai.com/codex/config-basic.md) describes as "Enable the remote plugin catalog" (default `true`). With it off, Codex does not list plugins from OpenAI's remote catalog, so gardenia does not see plugins that exist only there, and the `agrein` CLI guard cannot count them. If Codex exits non-zero for the flagged command, gardenia runs `codex plugin list --json` once and uses that result; a timeout is not retried. A search of the full remote catalog in December 2026 found 25,208 entries, and none is `agrein` or another plugin that `gardenia` manages; `agrein` 0.8.0 and earlier were published only through their own Git marketplace, so this limit hides no plugin that `gardenia` manages.
 - **Codex enable remediation.** The remediation for a disabled Codex plugin names `[plugins."<pkg>@<pkg>"]` in `$CODEX_HOME/config.toml` (`~/.codex/config.toml` by default). The [plugins page](https://developers.openai.com/plugins/build/plugins.md) says the plugin browser saves on/off choices in that file, and the [config reference](https://learn.chatgpt.com/docs/config-file/config-reference.md) documents `plugins.<plugin>.enabled`. The text of the `codex plugin` section of the CLI reference names no command that enables a plugin; its subcommand table is not in the page text. Gardenia does not read that file.
-- **Copies the CLI does not report.** Claude Code reports the user copy and the project and local copies that apply where it runs. A copy installed for another project is not reported; run `gardenia host check` from that project to see its copy.
+- **Copies of other projects.** Claude Code's [CLI reference](https://code.claude.com/docs/en/plugins/cli-reference) says that `claude plugin list --json` prints one object per installation, with the `projectPath` of a project or local one, and Claude Code 2.1.353 does so from every directory. If your version lists only the copies that apply where it runs, run `gardenia host check` from the project that has the copy. Where [the release channel](#the-release-channel) is in use, gardenia reads the list from `/`, so run `claude plugin list --json` in that project instead.
+- **Claude Code marketplaces.** The [CLI reference](https://code.claude.com/docs/en/plugins/cli-reference) documents the `path` that `claude plugin marketplace list --json` reports for a local directory, and says that removing a marketplace uninstalls its plugins and deletes their options and data. Gardenia removes it without `--scope`, which removes it from every scope. The [loading page](https://code.claude.com/docs/en/plugins/loading) describes plugins that are read in place. `readFromFolder` names their directory from Claude Code 2.1.289 on. With an older version, gardenia reads the copy at `installPath`.
+- **Codex marketplaces.** The [plugins page](https://developers.openai.com/plugins/build/plugins.md) documents a local directory as a marketplace, with `.agents/plugins/marketplace.json` or `.claude-plugin/marketplace.json`. `codex plugin marketplace upgrade` is for Git marketplaces, and codex-cli 0.177.4 fails for a directory, so gardenia runs only `codex plugin add` for a new release. The same version lists no plugin at all while the directory of a registered marketplace is missing.
+- **Copied checkouts.** Codex and Antigravity copy a checkout with its `.git` (codex-cli 0.177.4 and agy 1.6.1), which their documentation does not say. Gardenia finds `.git/gardenia-release` there, which tells one repository from another with the same version. `agy plugin list --json` does not report where a plugin comes from, so for Antigravity that file also tells which channel the copy came from. Where a client copies no `.git`, as for a plugin in a subdirectory of its repository, only versions are compared. For Antigravity, setup then also installs the plugin on every run, and after leaving the release channel the plugin changes with the next `--upgrade`.
+- **Antigravity installs.** The [plugins page](https://antigravity.google/docs/plugins/) does not say what an install over an existing copy does: agy 1.6.1 replaces the copy, keeps it disabled if it was, and leaves it in place when the install fails.
+- **What a release installs.** The marketplace file of the release decides that. An entry that names another repository instead of a path installs what that repository offers. A checkout has no Git submodules.
 - **Dry runs.** `host setup --dry-run` plans the `agrein` CLI removal without the re-list that follows the refreshes, so a real run can keep the CLI.
 - **uv and pipx output.** Gardenia reads pipx's [JSON output](https://pipx.pypa.io/stable/reference/json-output.html) for `pipx list --json`: an object with `pipx_spec_version` and a `venvs` map keyed by environment name, whose `metadata` is that environment's on-disk metadata, and it reads the names. It counts an environment as the `agrein` CLI's copy only when the environment name and `metadata.main_package.package` both normalize to `agrein`. The page documents `--json` on `list` as a legacy alias of `pipx list --output json`, which prints the same snapshot. The [pipx changelog](https://pipx.pypa.io/stable/changelog.html) adds `pipx list --json` in 0.16.2.0 and describes the versioned snapshot in 1.16.0. Gardenia previously read `pipx list --short`, which the same changelog adds only in 1.1.0, so every pipx that it could read also has `--json`. On a pipx whose `list --json` prints no `venvs` map, no pipx copy is reported. uv's [CLI reference](https://docs.astral.sh/uv/reference/cli/#uv-tool-list) documents `uv tool list` as "List installed tools", with its usage and options, and documents no output format, so gardenia's reading of its text output (the first word of each line that does not start with `-`) rests on no documented format. Output that is not UTF-8 is read as a failed list.
 - **Codex plugin cache.** The [plugins page](https://developers.openai.com/plugins/build/plugins.md) documents the cache as `~/.codex/plugins/cache/$MARKETPLACE_NAME/$PLUGIN_NAME/$VERSION/`, and the [environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables.md) page makes `CODEX_HOME` the root of Codex state, so gardenia reads the cache under `CODEX_HOME` when it is set. The plugins page shows only the default home, so the layout under another `CODEX_HOME` is an inference. A check against the Codex CLI in a throwaway home (a local marketplace, and a plugin with no version in its manifest) found that the folder name equals the version that `codex plugin list --json` prints. Gardenia reads only the plugin's `AGENTS.snippet.md` and `gardenia.plugin.toml` from the cache. Removing that read would drop block resolution for plugins installed only on Codex, which is user-visible.
 - **howhard state root.** Gardenia assumes `<git-common-dir>/howhard/`, the location agroute's documentation gives. The state root that `howhard paths --json` reports is the authoritative one, and gardenia does not run it.
+
+### JSON changes (#85)
+
+- `host check --json` gains `host.plugins`, one object for each built-in and configured plugin: `source`; `channel` (`"default-branch"`, `"release"`, or `"local"` for a `source` that is a local path); `wanted_tag`, the release this host should run; and `reason`, why that is unknown. `wanted_tag` and `reason` are `null` for another channel, and for a plugin that no inspected client takes.
+- `host.config` gains `plugin_channel`, the host-wide value.
+- `host.clients.<client>.plugins.<plugin>` gains `from_release`: `true` when the client gets the plugin from gardenia's checkout of its release, `false` when it comes from anywhere else, and `null` when that is not known or not read, as on a host without the release channel.
+- `host.clients.claude.plugins.<plugin>.install_path` is gardenia's checkout when Claude Code reads the plugin from there, instead of Claude Code's own copy.
+- New `host` findings: a `warning` with component `plugin:<plugin>` for a release that is unknown, and a `warning` with component `<client>:<plugin>` for a copy that is not at its release or comes from the other channel. An unreadable marketplace list is an `error` with component `<client>`, as an unreadable plugin list is.
+- A plugin on the release channel has no CLI-vs-plugin drift finding, and the remediation for a missing one is `gardenia host setup`.
+- `host setup --json`: fetching a release is a `write_file` action with component `release:<plugin>`. A failed action for a plugin gains `recovery`, the list of commands that are left for that plugin; no other action has that key.
+- The unknown-key error for the host configuration reads `Allowed keys: plugin_channel, plugins, tools.`
 
 ### JSON changes (#76)
 
@@ -996,6 +1081,10 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
       "version": "0.14.0",
       "mode": "cgroup-v2",
       "enforced": true
+    },
+    "plugins": {
+      "agrein": {"source": "xu-hao/agrein", "channel": "default-branch", "wanted_tag": null, "reason": null},
+      "howhard": {"source": "xu-hao/howhard", "channel": "release", "wanted_tag": "v6.0.0", "reason": null}
     },
     "clients": {},
     "agroute_config": {"path": "/home/user/.config/agroute/config.toml", "exists": true, "valid": true, "agents": {}}

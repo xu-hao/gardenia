@@ -145,3 +145,5 @@ synchronizes, and audits the environment around that loop:
 - An adapter reads a client only through that client's command line, as listed in [client interfaces](reference.md#client-interfaces). It never reads the client's own files for state.
 - Code outside the adapters never spells a client name as a string literal, except the `SUPPORTED_CLIENTS` definition in `models.py`. It takes client names from `SUPPORTED_CLIENTS` and chooses an adapter by name from `ADAPTERS`. `tests/test_client_adapters.py` enforces this with a scan of the package source.
 - A client whose command is not on `PATH` is not inspected, and its copies are not counted anywhere.
+
+[The release channel](reference.md#the-release-channel) is split along the same line. `releases.py` reads a plugin's release tags, chooses one, and keeps gardenia's checkout of it, and knows no client. Each adapter says whether its client gets a plugin from that checkout (`read_origins`), and plans the steps that install from it like those from any other source. `host.py` fetches a release before the first step that needs it, and skips the plugin when that fails.

@@ -26,12 +26,24 @@ and Sphinx reads the installed distribution version.
    upload. Permission to implement, test, commit, push, merge, tag, or create a GitHub
    release does not authorize a PyPI upload.
 
+## What a plugin's release tag does
+
+A host on [the release channel](reference.md#the-release-channel) installs a plugin at the newest
+`vMAJOR.MINOR.PATCH` tag of its repository. For a plugin repository, pushing that tag is what
+releases the plugin to those hosts. Each one installs it on its next `gardenia host setup`, or, for a
+plugin with a linked CLI, on the `gardenia host setup --upgrade` that upgrades the CLI to that
+version. A host on the default branch needs no tag: `gardenia host setup --upgrade` installs what is
+merged by then. Before pushing a plugin's tag, set the version in its manifests to the tag's. A tag
+can come before the plugin's CLI is published, because a host does not install a plugin above its
+CLI.
+
 ## Release order for plugin-only agrein
 
-`gardenia` installs every plugin from the default branch of its repository, and an
-installed agrein 0.8.0 plugin registers hooks that run `agrein hook`. The release that makes
-`host setup` remove the leftover `agrein` CLI therefore ships only after agrein's plugin on
-its default branch no longer registers hooks that call `agrein`. In the other order, one
+Unless a host opts in to [the release channel](reference.md#the-release-channel), `gardenia`
+installs every plugin from the default branch of its repository, and an installed agrein 0.8.0
+plugin registers hooks that run `agrein hook`. The release that makes `host setup` remove the
+leftover `agrein` CLI therefore ships only after agrein's plugin no longer registers hooks that
+call `agrein`, both on its default branch and at its newest release tag. In the other order, one
 `host setup` run would refresh the plugin to a version that still calls the CLI and then
 remove that CLI.
 
