@@ -1214,11 +1214,14 @@ class AgyAdapter(ClientAdapter):
         url, tag = (payload.get("url"), payload.get("tag")) if isinstance(payload, dict) else (None, None)
         return Release(url, tag) if isinstance(url, str) and isinstance(tag, str) else None
 
-    def _was_stopped(self, at: Placement) -> bool:
-        """Whether setup stopped between noting that it installs a release and recording which one it installed."""
+    def _stopped_move(self, at: Placement) -> str | None:
+        """Return the move whose install was noted but not recorded, because setup stopped in between."""
 
         payload = read_json(at.directory / self.release_file)
-        return isinstance(payload, dict) and payload.get("installing") is True
+        return optional_text(payload.get("installing")) if isinstance(payload, dict) else None
+
+    def _record(self, release: Release | None) -> dict[str, Any]:
+        return {"url": release.url, "tag": release.tag} if release is not None else {}
 
     def registered_channel(self, at: Placement) -> str | None:
         if not at.state.get("installed"):
@@ -1226,14 +1229,14 @@ class AgyAdapter(ClientAdapter):
         return RELEASE_CHANNEL if self.recorded_release(at.directory) is not None else "other"
 
     def due(self, at: Placement) -> Due | None:
-        recorded = self.recorded_release(at.directory)
-        if at.release is None and recorded is None and not self._was_stopped(at):
+        recorded, stopped = self.recorded_release(at.directory), self._stopped_move(at)
+        if at.release is None and recorded is None and not stopped:
             return None
         if not at.state.get("installed"):
             return Due("install")
         if at.release is None:
-            if recorded is None:
-                why = f"may be at a release, not at {at.plugin.source}, because a switch of its channel stopped."
+            if stopped or recorded is None:
+                why = f"may be at a release, not at {at.plugin.source}, because an install of it stopped."
             else:
                 why = f"is still at release {recorded.tag}, not at {at.plugin.source}."
             return Due("switch", f"{self._subject(at)} {why}")
@@ -1242,6 +1245,9 @@ class AgyAdapter(ClientAdapter):
         if not same_repository(recorded.url, at.release.url):
             return Due("switch", f"{self._subject(at)} is a release of {recorded.url}, not of {at.release.url}.")
         gap = self._release_gap(at, recorded)
+        if not gap and stopped:
+            why = f"may not be at its release {at.release.tag}, because an install of it stopped."
+            return Due("switch" if stopped == "switch" else "refresh", f"{self._subject(at)} {why}")
         return Due("refresh", gap) if gap else Due("keep")
 
     def plan_channel(self, at: Placement, *, needs_refresh: bool) -> Steps:
@@ -1252,15 +1258,9 @@ class AgyAdapter(ClientAdapter):
             return Steps(*self.plan_plugin(at.plugin, at.state, needs_refresh=needs_refresh))
         disabled = bool(at.state.get("installed")) and not at.state.get("enabled")
         steps = Steps()
-        record = at.directory / self.release_file
         if due.move != "keep":
-            if at.release is not None and self.recorded_release(at.directory) is None and not self._was_stopped(at):
-                # Antigravity does not say where a plugin comes from, so nothing else shows that a stopped run installed
-                # a release.
-                what = f"Note that Antigravity plugin '{pkg}' is being installed from a release."
-                steps.add(_write(component, what, record, json_text({"installing": True})))
             # Antigravity installs over the copy it has, so the plugin is never gone, not even when the install fails.
-            self._add_install(steps, at)
+            self._add_install(steps, at, due.move)
         if disabled:
             verb = "disable" if due.move == "switch" else "enable"
             again = " again, as it was before the switch" if due.move == "switch" else ""
@@ -1269,18 +1269,18 @@ class AgyAdapter(ClientAdapter):
             )
         if due.move != "keep":
             # Last, so that a run that stops before it is started over by the next one.
-            installed = {"url": at.release.url, "tag": at.release.tag} if at.release is not None else {}
-            what = f"release {at.release.tag}" if at.release is not None else "no release"
-            steps.add(_write(component, f"Record that Antigravity plugin '{pkg}' is at {what}.", record, json_text(installed)))
+            what = f"Record that Antigravity plugin '{pkg}' is at {f'release {at.release.tag}' if at.release else 'no release'}."
+            steps.add(_write(component, what, at.directory / self.release_file, json_text(self._record(at.release))))
         if not steps.actions:
             steps.add(_skip(component, f"Antigravity plugin '{pkg}' is at its release{_at_release(at)}."))
         return steps
 
-    def _add_install(self, steps: Steps, at: Placement) -> None:
+    def _add_install(self, steps: Steps, at: Placement, move: str) -> None:
         pkg = at.plugin.name
         component = f"agy:{pkg}"
         if at.release is None and not agy_needs_git_staging(at.plugin.source):
             url = agy_source(at.plugin)
+            self._add_note(steps, at, move)
             steps.add(_command(component, f"Install Antigravity plugin '{pkg}' from {url}.", ["agy", "plugin", "install", url]))
             return
         stage = "<temporary checkout>/repo"
@@ -1295,10 +1295,22 @@ class AgyAdapter(ClientAdapter):
                 ["git", "clone", "--depth", "1", *branch, source, stage],
             )
         )
+        self._add_note(steps, at, move)
         install = steps.add(
             _command(component, f"Install Antigravity plugin '{pkg}' from the temporary checkout.", ["agy", "plugin", "install", stage])
         )
         steps.staged.append((clone, install, pkg))
+
+    def _add_note(self, steps: Steps, at: Placement, move: str) -> None:
+        """Note that the next step may replace the copy, beside the release that the copy has until then.
+
+        Antigravity does not say where a plugin comes from, so nothing else shows that an install that stopped did that.
+        """
+
+        pkg, path = at.plugin.name, at.directory / self.release_file
+        note = {**self._record(self.recorded_release(at.directory)), "installing": move}
+        if note != read_json(path):
+            steps.add(_write(f"agy:{pkg}", f"Note that Antigravity plugin '{pkg}' is being installed.", path, json_text(note)))
 
 
 class CodexAdapter(MarketplaceAdapter):

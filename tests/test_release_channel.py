@@ -913,6 +913,32 @@ def test_a_switch_that_stopped_at_the_wrong_source_is_finished_with_the_right_on
     assert host.content() == "head" and host.findings(host.check()) == []
 
 
+@pytest.mark.parametrize("moved", ["channel", "source"])
+def test_antigravity_distrusts_its_record_after_an_install_that_stopped(tmp_path: Path, moved: str) -> None:
+    host = ReleaseHost(tmp_path, "agy")
+    host.origin["head"] = "0.10.0"  # Unreleased content often has the version number of the last release.
+    host.setup()
+    if moved == "channel":
+        host.set_channel("default-branch")
+    else:
+        host.add_origin("another-owner/demo", PLUGIN, ("v0.10.0",))
+        host.entry = 'source = "another-owner/demo"'
+        host.write_config()
+    host.fail("agy plugin install", "fail-after")
+    host.setup()
+    assert host.code == 1
+
+    host.entry = f'source = "{REPOSITORY}"'
+    host.set_channel("release")
+    finding = host.findings(host.check())[0]
+    host.setup()
+
+    why = "may not be at its release v0.10.0, because an install of it stopped."
+    assert finding["message"] == f"Plugin '{PLUGIN}' in client 'agy' {why}"
+    assert (host.code, host.commands, host.content()) == (0, INSTALL["agy"], "v0.10.0")
+    assert host.findings(host.check()) == []
+
+
 def test_antigravity_remembers_a_release_that_it_may_have_been_given(tmp_path: Path) -> None:
     host = on_default_branch(tmp_path, "agy")
     host.fail("agy plugin install", "fail-after")
@@ -923,7 +949,7 @@ def test_antigravity_remembers_a_release_that_it_may_have_been_given(tmp_path: P
     reported = [(finding["message"], finding["remediation"]) for finding in host.findings(host.check())]
     host.setup()
 
-    why = f"may be at a release, not at {REPOSITORY}, because a switch of its channel stopped."
+    why = f"may be at a release, not at {REPOSITORY}, because an install of it stopped."
     assert reported == [(f"Plugin '{PLUGIN}' in client 'agy' {why}", "gardenia host setup")]
     assert (host.code, host.commands, host.content()) == (0, SWITCH_BACK["agy"], "head")
     assert host.findings(host.check()) == []

@@ -282,7 +282,9 @@ def _finish_without_tags(host: ReleaseHost, done: tuple[Any, dict[str, str]]) ->
 def _give_up(host: ReleaseHost, channel: str, start: tuple[Any, dict[str, str]], disabled: bool) -> None:
     """After a switch that stopped, set the channel back, and expect setup to bring the plugin back to where it was."""
 
-    moved = host.client == "agy" or host.marketplace() != _marketplace_in(start, host)
+    # Antigravity registers nothing. There, gardenia notes an install just before it.
+    noted = any('"installing": ' in text for text in host.snapshot()[1].values())
+    moved = noted if host.client == "agy" else host.marketplace() != _marketplace_in(start, host)
     host.set_channel("release" if channel == "default-branch" else "default-branch")
     host.setup()
     assert host.code == 0
