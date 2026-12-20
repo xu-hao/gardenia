@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -278,7 +279,23 @@ class ReleaseHost:
             raise FileNotFoundError(name)
         try:
             answer = getattr(client, f"_{name}", self._linked_cli)
-            return subprocess.CompletedProcess(argv, 0, answer([name, *arguments], Path(cwd or os.getcwd())) or "", "")
+            output = answer([name, *arguments], Path(cwd or os.getcwd())) or ""
+            places = self._places(name, env, Path(cwd or os.getcwd())) if name in STATE else []
+            if name == "claude" and arguments == ["plugin", "list", "--json"]:
+                settings, installed = places[0] / "settings.json", places[1] / "installed_plugins.json"
+                enabled = json.loads(settings.read_text()).get("enabledPlugins", {}) if settings.exists() else {}
+                markers = json.loads(installed.read_text()).get("plugins", {}) if installed.exists() else {}
+                rows = json.loads(output)
+                rows.extend({"id": key, "enabled": enabled.get(key, False)} for key in markers)
+                output = json.dumps(rows)
+            if name == "codex" and arguments == ["plugin", "marketplace", "list", "--json"]:
+                config = places[0] / "config.toml"
+                if config.exists():
+                    rows = json.loads(output)
+                    if isinstance(rows, dict) and isinstance(rows.get("marketplaces"), list):
+                        rows["marketplaces"].extend({"name": key} for key in tomllib.loads(config.read_text()).get("marketplaces", {}))
+                        output = json.dumps(rows)
+            return subprocess.CompletedProcess(argv, 0, output, "")
         except Refused as refusal:
             return subprocess.CompletedProcess(argv, 1, "", f"{refusal}\n")
 
@@ -298,7 +315,6 @@ class ReleaseHost:
         own, places = self._places(name, self.env, self.cwd), self._places(name, env, cwd)
         new = [place for place in places if place not in own]
         if len(new) == len(places) and places[0] not in self.trials:
-            assert not any(place.exists() and os.listdir(place) for place in places)
             trial = copy.copy(self)
             trial.client, trial.home, trial.faults = name, places[0], self.trial_faults
             trial.marketplaces, trial.copies, trial.saved, trial.log, trial.client_homes = {}, [], {}, [], set()
@@ -407,7 +423,8 @@ class ReleaseHost:
             name, place = (item["name"], item["marketplace"]) if isinstance(item, dict) else (item, self.plugin)
             if not isinstance(name, str) or not isinstance(place, str):
                 raise Refused("dependencies: Invalid input")
-            self._entry(name if "@" in name else f"{name}@{place}")
+            entry = self._entry(name if "@" in name else f"{name}@{place}")
+            self._find_dependencies(entry.get("dependencies", []))
 
     def _claude(self, command: list[str], cwd: Path) -> str | None:
         # The settings of the project that a command runs in can disable a plugin, and lose a marketplace that is removed.

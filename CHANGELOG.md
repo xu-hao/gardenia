@@ -4,7 +4,7 @@ All notable changes to `gardenia` are documented in this file.
 
 ## Unreleased
 
-- On the release channel, `gardenia host setup` keeps the old checkout and the installed plugin when Claude Code or Codex refuses a release for any reason. Each of them first installs the release on trial, in empty temporary directories instead of in the user's own configuration, and the skip says what the client said. This takes the place of setup's own rules for `owner` and `metadata.pluginRoot` (#93).
+- On the release channel, setup tries Claude Code and Codex releases in temporary client directories before replacing a working checkout. When an isolated trial shows a refusal, setup keeps the working release. Some configurations cannot be judged by a trial; setup then uses the existing release checks (#93).
 
 ## 0.7.0 — 2026-12-20
 
