@@ -1,0 +1,164 @@
+"""The releases of a plugin: the tags in its repository, and gardenia's local checkout of one of them.
+
+Nothing here knows a client. On the release channel, every client installs a plugin from that checkout.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Mapping
+
+from gardenia.models import CommandResult, classify_source, run_cmd
+
+READ_TIMEOUT_SECONDS = 15.0
+FETCH_TIMEOUT_SECONDS = 300.0
+# The pause before each further attempt, so Git gets one attempt more than there are pauses.
+RETRY_PAUSES_SECONDS: tuple[float, ...] = (1.0, 2.0)
+# Says which release a checkout holds. It lies in .git, so the files of the release stay as they are. A client that
+# copies the whole checkout copies it too.
+MARK_FILE = Path(".git", "gardenia-release")
+
+# MAJOR, MINOR, and PATCH.
+Version = tuple[float, ...]
+
+_NUMBER = r"(0|[1-9][0-9]*)"
+_RELEASE_REF_RE = re.compile(rf"\srefs/tags/v{_NUMBER}\.{_NUMBER}\.{_NUMBER}$", re.MULTILINE)
+# The last group marks a build that comes before its release, such as 0.10.0.dev1, 0.10.0rc1, or 0.10.0-beta.2.
+_VERSION_RE = re.compile(
+    r"(?<![0-9a-z._-])v?(\d+)\.(\d+)\.(\d+)(-|[._]?(?:dev|alpha|beta|preview|pre|rc|a|b|c)(?![a-z]))?", re.IGNORECASE
+)
+# A Git hook sets these, and they would lead Git into the repository of that hook.
+_HOOK_VARIABLES = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
+
+
+def release_limit(text: str | None) -> Version | None:
+    """Return the version in a text as a limit for releases. 0.10.0.dev1 lies between every 0.9 release and 0.10.0."""
+
+    found = _VERSION_RE.search(text or "")
+    if found is None:
+        return None
+    major, minor, patch = (int(number) for number in found.groups()[:3])
+    return major, minor, patch - 0.5 if found[4] else patch
+
+
+@dataclass(frozen=True)
+class Release:
+    """The release of a plugin that this host should run, or the reason why it is unknown."""
+
+    url: str
+    tags: tuple[Version, ...] = ()
+    version: Version | None = None
+    reason: str | None = None
+
+    @property
+    def tag(self) -> str | None:
+        return None if self.version is None else "v" + ".".join(str(number) for number in self.version)
+
+    @property
+    def mark(self) -> str:
+        # GitHub ignores the case of an address. Another server can have two repositories that differ only in case.
+        url = self.url.lower() if self.url.lower().startswith("https://github.com/") else self.url
+        return f"{self.tag} {url}"
+
+    def up_to(self, limit: Version, cli: str) -> Release:
+        """Return the newest release that is not above the limit of the plugin's CLI."""
+
+        if not self.tags:
+            return self
+        version = max((tag for tag in self.tags if tag <= limit), default=None)
+        return replace(self, version=version, reason=None if version else f"every release of {self.url} is above {cli}")
+
+
+def release_url(source: str) -> str:
+    """Return the address that Git reads a plugin's source from."""
+
+    return f"https://github.com/{source}" if classify_source(source) == "github" else source.removeprefix("git+")
+
+
+def read_release(source: str, env: Mapping[str, str]) -> Release:
+    """Read the release tags of a plugin's source, and return its newest release."""
+
+    url = release_url(source)
+    result = _git(["ls-remote", "--tags", url], env=env, timeout=READ_TIMEOUT_SECONDS)
+    if not result.ok:
+        return Release(url, reason=f"the tags of {url} could not be read ({_detail(result)})")
+    tags = tuple(tuple(int(number) for number in numbers) for numbers in _RELEASE_REF_RE.findall(result.stdout))
+    if not tags:
+        return Release(url, reason=f"{url} has no vMAJOR.MINOR.PATCH tag")
+    return Release(url, tags, max(tags))
+
+
+def source_problem(source: str, env: Mapping[str, str]) -> str | None:
+    """Return why a plugin cannot be installed from its source without the release channel, or None."""
+
+    if classify_source(source) == "local":
+        return None if Path(source).is_dir() else f"{source} is not a directory"
+    url = release_url(source)
+    result = _git(["ls-remote", "--exit-code", url, "HEAD"], env=env, timeout=READ_TIMEOUT_SECONDS)
+    return None if result.ok else f"the default branch of {url} could not be read ({_detail(result)})"
+
+
+def held_release(directory: str | Path | None) -> str | None:
+    """Return the mark of the release that a checkout, or a client's copy of one, holds."""
+
+    try:
+        return (Path(directory) / MARK_FILE).read_text(encoding="utf-8") if directory is not None else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def fetch_release(release: Release, directory: Path, env: Mapping[str, str]) -> str | None:
+    """Make a directory the checkout of a release, and return why that failed, or None.
+
+    The new checkout is complete before it takes the place of the old one, which clients may be reading.
+    """
+
+    if held_release(directory) == release.mark:
+        return None
+    try:
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f".{directory.name}-", dir=directory.parent) as scratch:
+            new, old = Path(scratch, "new"), Path(scratch, "old")
+            for command in (
+                ["init", "--quiet", str(new)],
+                # The full name of the ref, because a branch can have the name of the tag.
+                ["-C", str(new), "fetch", "--quiet", "--depth", "1", release.url, f"refs/tags/{release.tag}"],
+                ["-C", str(new), "checkout", "--quiet", "FETCH_HEAD"],
+            ):
+                result = _git(command, env=env, timeout=FETCH_TIMEOUT_SECONDS)
+                if not result.ok:
+                    return f"release {release.tag} of {release.url} could not be fetched ({_detail(result)})"
+            (new / MARK_FILE).write_text(release.mark, encoding="utf-8")
+            if directory.exists():
+                directory.rename(old)
+            try:
+                new.rename(directory)
+            except OSError:
+                if old.exists():
+                    old.rename(directory)
+                raise
+    except OSError as exc:
+        return f"release {release.tag} of {release.url} could not be put in {directory} ({exc})"
+    return None
+
+
+def _git(arguments: list[str], *, env: Mapping[str, str], timeout: float) -> CommandResult:
+    """Run Git outside any repository and without prompts, and try again a few times when it fails."""
+
+    own = {name: value for name, value in env.items() if name not in _HOOK_VARIABLES}
+    own["GIT_TERMINAL_PROMPT"] = "0"
+    for pause in (*RETRY_PAUSES_SECONDS, None):
+        result = run_cmd(["git", *arguments], cwd=os.sep, env=own, timeout=timeout, errors="replace")
+        if result.ok or pause is None:
+            break
+        time.sleep(pause)
+    return result
+
+
+def _detail(result: CommandResult) -> str:
+    return " ".join(result.stderr.split()) or f"exit code {result.returncode}"

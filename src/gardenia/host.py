@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,19 +15,23 @@ import shutil
 import tempfile
 import sys
 import tomllib
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from gardenia import __version__
-from gardenia.clients import ADAPTERS, PluginListings
+from gardenia.clients import ADAPTERS, PluginListings, absolute_client_homes
 from gardenia.models import PACKAGE_TARGET_RE, SCP_SOURCE_RE, classify_source
 from gardenia.models import (
     BUILTIN_PLUGINS,
     BUILTIN_TOOLS,
     CHECK_FORMAT,
+    DEFAULT_BRANCH_CHANNEL,
     DEFAULT_TIMEOUT_SECONDS,
     ENTRY_NAME_RE,
+    LOCAL_CHANNEL,
+    PLUGIN_CHANNELS,
     PLUGIN_MANIFEST_FILENAME,
     PLUGIN_SNIPPET_FILENAME,
+    RELEASE_CHANNEL,
     RESERVED_ENTRY_NAMES,
     RETIRED_TOOLS,
     SUPPORTED_CLIENTS,
@@ -44,6 +49,7 @@ from gardenia.models import (
     version_lt,
 )
 from gardenia.params import ParamSchema, builtin_param_schema, param_errors, parse_plugin_manifest
+from gardenia.releases import Release, fetch_release, held_release, read_release, release_limit, source_problem
 from gardenia.repo import extract_sibling_block, normalize_snippet, render_sibling_block, render_snippet_body
 from gardenia.snippets import BUILTIN_SNIPPETS
 
@@ -53,9 +59,9 @@ BROKER_PROBE_TIMEOUT_SECONDS = 30.0
 # The installers that put gardenia's CLI tools on a host, in the order they are consulted.
 _INSTALLERS = ("uv", "pipx")
 
-HOST_CONFIG_KEYS = frozenset({"tools", "plugins"})
+HOST_CONFIG_KEYS = frozenset({"plugin_channel", "tools", "plugins"})
 HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_version", "linux_only"})
-HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli"})
+HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli", "channel"})
 
 def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return dict(os.environ if env is None else env)
@@ -87,6 +93,7 @@ class HostConfig:
     exists: bool
     tools: tuple[CliSpec, ...] = BUILTIN_TOOLS
     plugins: tuple[PluginSpec, ...] = BUILTIN_PLUGINS
+    plugin_channel: str = DEFAULT_BRANCH_CHANNEL
     user_tools: tuple[str, ...] = ()
     user_plugins: tuple[str, ...] = ()
 
@@ -103,6 +110,7 @@ class HostConfig:
         return {
             "path": str(self.path),
             "exists": self.exists,
+            "plugin_channel": self.plugin_channel,
             "user_tools": list(self.user_tools),
             "user_plugins": list(self.user_plugins),
         }
@@ -127,6 +135,15 @@ def effective_host_config_path(env: Mapping[str, str] | None = None) -> Path:
     if xdg:
         return _expand_user(xdg, effective_env) / "gardenia" / "config.toml"
     return _effective_home(effective_env) / ".config" / "gardenia" / "config.toml"
+
+
+def release_checkouts(env: Mapping[str, str]) -> Path:
+    """Return the directory that holds gardenia's checkout of each plugin on the release channel, under its name."""
+
+    xdg = _expand_user(env.get("XDG_DATA_HOME", "").strip(), env)
+    # The XDG Base Directory Specification has a relative path ignored.
+    data_home = xdg if xdg.is_absolute() else _effective_home(env) / ".local" / "share"
+    return data_home / "gardenia" / "releases"
 
 
 def _resolve_local_source(value: str, *, config_dir: Path, env: Mapping[str, str]) -> str:
@@ -232,15 +249,22 @@ def _parse_tool_entry(
     return replace(spec, **changes)
 
 
+def _config_channel(value: Any, label: str, path: Path) -> str:
+    if value not in PLUGIN_CHANNELS:
+        raise _config_error(path, f"{label} must be one of: {', '.join(PLUGIN_CHANNELS)}; got {value!r}.")
+    return value
+
+
 def _parse_plugin_entry(
     item: Mapping[str, Any],
     base: PluginSpec | None,
     *,
+    host_channel: str,
     path: Path,
     env: Mapping[str, str],
 ) -> PluginSpec:
     name = item["name"]
-    changes: dict[str, Any] = {}
+    changes: dict[str, Any] = {"channel": host_channel}
     if "source" in item:
         value = _config_string(item, "source", path)
         kind = classify_source(value)
@@ -271,9 +295,14 @@ def _parse_plugin_entry(
         changes["clients"] = tuple(clients)
     if "cli" in item:
         changes["cli"] = _config_string(item, "cli", path)
-    if base is None:
-        return PluginSpec(name=name, **changes)
-    return replace(base, **changes)
+    if "channel" in item:
+        changes["channel"] = _config_channel(item["channel"], f"'channel' for plugin '{name}'", path)
+    spec = PluginSpec(name=name, **changes) if base is None else replace(base, **changes)
+    if classify_source(spec.source) != "local":
+        return spec
+    if item.get("channel") == RELEASE_CHANNEL:
+        raise _config_error(path, f"'channel' for plugin '{name}' cannot be 'release': a local path has no releases.")
+    return replace(spec, channel=LOCAL_CHANNEL)
 
 
 def load_host_config(env: Mapping[str, str] | None = None) -> HostConfig:
@@ -295,17 +324,22 @@ def load_host_config(env: Mapping[str, str] | None = None) -> HostConfig:
 
     unknown = sorted(set(data) - HOST_CONFIG_KEYS)
     if unknown:
-        raise _config_error(path, f"unknown key(s): {', '.join(unknown)}. Allowed keys: plugins, tools.")
+        raise _config_error(
+            path, f"unknown key(s): {', '.join(unknown)}. Allowed keys: {', '.join(sorted(HOST_CONFIG_KEYS))}."
+        )
 
     tools = {spec.name: spec for spec in BUILTIN_TOOLS}
     user_tools = _config_entries(data, "tools", HOST_TOOL_KEYS, path)
     for item in user_tools:
         tools[item["name"]] = _parse_tool_entry(item, tools.get(item["name"]), path=path, env=effective_env)
 
-    plugins = {spec.name: spec for spec in BUILTIN_PLUGINS}
+    host_channel = _config_channel(data.get("plugin_channel", DEFAULT_BRANCH_CHANNEL), "'plugin_channel'", path)
+    plugins = {spec.name: replace(spec, channel=host_channel) for spec in BUILTIN_PLUGINS}
     user_plugins = _config_entries(data, "plugins", HOST_PLUGIN_KEYS, path)
     for item in user_plugins:
-        plugin = _parse_plugin_entry(item, plugins.get(item["name"]), path=path, env=effective_env)
+        plugin = _parse_plugin_entry(
+            item, plugins.get(item["name"]), host_channel=host_channel, path=path, env=effective_env
+        )
         if plugin.cli is not None and plugin.cli not in tools:
             raise _config_error(path, f"plugin '{plugin.name}' references unknown tool cli = '{plugin.cli}'.")
         plugins[plugin.name] = plugin
@@ -315,6 +349,7 @@ def load_host_config(env: Mapping[str, str] | None = None) -> HostConfig:
         exists=True,
         tools=tuple(tools.values()),
         plugins=tuple(plugins.values()),
+        plugin_channel=host_channel,
         user_tools=tuple(item["name"] for item in user_tools),
         user_plugins=tuple(item["name"] for item in user_plugins),
     )
@@ -804,12 +839,16 @@ def _evaluate_client_plugins(
     cli_versions: dict[str, str | None],
     findings: list[Finding],
     specs: tuple[PluginSpec, ...],
+    releases: Mapping[str, Release] | None = None,
+    blocked: Mapping[str, str] | None = None,
 ) -> None:
     for spec in specs:
         pkg = spec.name
         info = plugins.get(pkg)
         if info is None:
             continue
+        # The client's own commands would not install the release, or would keep it after the plugin left the channel.
+        by_setup = spec.channel == RELEASE_CHANNEL or info.get("from_release")
         if not info.get("installed"):
             findings.append(
                 Finding(
@@ -817,7 +856,7 @@ def _evaluate_client_plugins(
                     severity="error",
                     component=f"{client}:{pkg}",
                     message=f"User-scoped plugin '{pkg}' is not installed for client '{client}'.",
-                    remediation=ADAPTERS[client].install_remediation(spec),
+                    remediation="gardenia host setup" if by_setup else ADAPTERS[client].install_remediation(spec),
                 )
             )
             continue
@@ -831,7 +870,18 @@ def _evaluate_client_plugins(
                     remediation=ADAPTERS[client].enable_remediation(pkg, info),
                 )
             )
-        if spec.cli is not None:
+        problem = _channel_problem(spec, info, (releases or {}).get(pkg))
+        if problem is not None:
+            findings.append(
+                Finding(
+                    scope="host",
+                    severity="warning",
+                    component=f"{client}:{pkg}",
+                    message=f"Plugin '{pkg}' in client '{client}' {problem}.",
+                    remediation=(blocked or {}).get(f"{client}:{pkg}", "gardenia host setup"),
+                )
+            )
+        elif spec.cli is not None and not by_setup:
             cli_ver = cli_versions.get(spec.cli)
             plugin_ver = info.get("version")
             if cli_ver and plugin_ver and cli_ver != plugin_ver:
@@ -847,6 +897,46 @@ def _evaluate_client_plugins(
                         remediation=ADAPTERS[client].upgrade_remediation(spec),
                     )
                 )
+
+
+def _is_switch(spec: PluginSpec, info: Mapping[str, Any]) -> bool:
+    """Whether a client gets a plugin from the other channel than the configured one."""
+
+    return info.get("from_release") is (spec.channel != RELEASE_CHANNEL)
+
+
+def _channel_problem(spec: PluginSpec, info: Mapping[str, Any], release: Release | None) -> str | None:
+    """Say how an installed copy differs from what its channel asks for. An unknown release has a finding of its own."""
+
+    if _is_switch(spec, info):
+        return (
+            "does not come from its release"
+            if spec.channel == RELEASE_CHANNEL
+            else f"comes from a release instead of {spec.source}"
+        )
+    if release is None or release.version is None:
+        return None
+    if release_limit(info.get("version")) != release.version:
+        return f"reports version {info.get('version')}, but its release is {release.tag} of {spec.source}"
+    if held_release(info.get("install_path")) not in (None, release.mark):
+        return f"does not come from release {release.tag} of {spec.source}"
+    return None
+
+
+def _held_to_cli(
+    release: Release, plugin: PluginSpec, config: HostConfig, *, env: Mapping[str, str], is_linux: bool, with_agcoord: bool
+) -> Release:
+    """Return the newest release that is not above the version which the plugin's linked CLI reports now."""
+
+    cli = config.tool(plugin.cli)
+    if cli is None or not release.tags or not _tool_applies(cli, is_linux=is_linux, with_agcoord=with_agcoord):
+        return release
+    path = _which(cli.binary, env)
+    probe = run_cmd([path, "--version"], env=env, errors="replace") if path is not None else None
+    limit = release_limit(f"{probe.stdout}\n{probe.stderr}") if probe is not None and probe.ok else None
+    if limit is None:
+        return replace(release, version=None, reason=f"the version of its CLI '{cli.binary}' could not be read")
+    return release.up_to(limit, f"its CLI '{cli.binary}'")
 
 
 def _inspect_client_plugins(
@@ -1373,7 +1463,7 @@ def check_host(
 ) -> dict[str, Any]:
     """Perform read-only inspection of host CLIs, broker, plugins, and reserve config."""
 
-    effective_env = _effective_env(env)
+    effective_env = absolute_client_homes(_effective_env(env))
     effective_platform = sys.platform if platform is None else platform
     is_linux = effective_platform.startswith("linux")
     home = _effective_home(effective_env)
@@ -1403,6 +1493,34 @@ def check_host(
 
     detected_clients = [name for name in SUPPORTED_CLIENTS if _which(name, effective_env) is not None]
     target_clients = list(clients) if clients is not None else list(detected_clients)
+
+    platform_args = {"is_linux": is_linux, "with_agcoord": with_agcoord}
+    inspected = {client for client in target_clients if client in detected_clients}
+    releases = {
+        spec.name: _held_to_cli(read_release(spec.source, effective_env), spec, config, env=effective_env, **platform_args)
+        for spec in config.plugins
+        if spec.channel == RELEASE_CHANNEL
+        and not inspected.isdisjoint(spec.clients)
+        and not _plugin_unsupported_here(spec, config, **platform_args)
+    }
+    for name, release in releases.items():
+        if release.reason is not None:
+            findings.append(
+                Finding(
+                    scope="host",
+                    severity="warning",
+                    component=f"plugin:{name}",
+                    message=f"The release of plugin '{name}' is unknown: {release.reason}.",
+                    remediation=(
+                        "gardenia host setup --upgrade"
+                        if release.tags
+                        else f"git ls-remote --tags {shlex.quote(release.url)}"
+                    ),
+                )
+            )
+    checkouts = release_checkouts(effective_env)
+    # What keeps setup from moving a plugin to its channel, by <client>:<plugin>.
+    blocked: dict[str, str] = {}
 
     clients_report: dict[str, dict[str, Any]] = {}
     # The leftover-CLI assessment below reads these same lists again, so each client answers once.
@@ -1441,9 +1559,19 @@ def check_host(
             continue
 
         specs = config.plugins_for(client)
+        # Where the release channel has a part, the client is asked outside any project, because it merges the settings of
+        # the project it runs in into its answers. The plugin list is read here, and found in listings below.
+        follows_releases = any(spec.channel == RELEASE_CHANNEL or (checkouts / spec.name).is_dir() for spec in specs)
+        if follows_releases:
+            ADAPTERS[client].plugin_listing(path, effective_env, findings, listings, cwd=os.sep)
         plugins, err = _inspect_client_plugins(
             client, path, home=home, env=effective_env, findings=findings, specs=specs, listings=listings
         )
+        error_command = ADAPTERS[client].failed_listing_command(path, listings)
+        for info in plugins.values():
+            info["from_release"] = None
+        if follows_releases and err is None:
+            err, error_command = ADAPTERS[client].read_origins(path, effective_env, findings, plugins, checkouts)
         # A plugin whose hooks run a CLI that is platform-unsupported here is not expected, so it is neither
         # required nor compared with the CLI.
         unsupported = {
@@ -1455,9 +1583,15 @@ def check_host(
             plugins[pkg] = {**plugins[pkg], "status": "skipped", "reason": "platform-unsupported"}
 
         if err is None:
-            _evaluate_client_plugins(
-                client, plugins, cli_versions, findings, tuple(spec for spec in specs if spec.name not in unsupported)
-            )
+            for spec in specs:
+                others = ADAPTERS[client].unmanaged_copies(listings[(client, path)][0], spec.name)
+                if others and _is_switch(spec, plugins[spec.name]):
+                    blocked[f"{client}:{spec.name}"] = (
+                        f"Uninstall {' and '.join(others)}, which setup does not manage and which would go away with the "
+                        f"marketplace '{spec.name}'. Then run: gardenia host setup"
+                    )
+            expected = tuple(spec for spec in specs if spec.name not in unsupported)
+            _evaluate_client_plugins(client, plugins, cli_versions, findings, expected, releases, blocked)
 
         clients_report[client] = {
             "installed": True,
@@ -1465,7 +1599,7 @@ def check_host(
             "version": ADAPTERS[client].version(path, effective_env),
             "plugins": plugins,
             "error": err,
-            "error_command": ADAPTERS[client].failed_listing_command(path, listings),
+            "error_command": error_command,
         }
 
     for retired in RETIRED_TOOLS:
@@ -1487,6 +1621,15 @@ def check_host(
         "clis": clis,
         "leftover_clis": leftover_clis,
         "broker": broker,
+        "plugins": {
+            spec.name: {
+                "source": spec.source,
+                "channel": spec.channel,
+                "wanted_tag": releases[spec.name].tag if spec.name in releases else None,
+                "reason": releases[spec.name].reason if spec.name in releases else None,
+            }
+            for spec in config.plugins
+        },
         "clients": clients_report,
         "agroute_config": agroute_config,
         "config": config.to_dict(),
@@ -1501,6 +1644,8 @@ def check_host(
         "host": host_data,
         "findings": [f.to_dict() for f in findings],
         "_findings": findings,
+        "_releases": releases,
+        "_blocked": blocked,
     }
 
 
@@ -1561,6 +1706,27 @@ def _render_agroute_reserve_config(
     return "\n".join(lines)
 
 
+_RUN_AGAIN = "Once that is fixed, run: gardenia host setup"
+
+
+def _skip_component(actions: list[PlannedAction], component: str, reason: str) -> None:
+    """Replace the steps of one component with a single skip that gives the reason."""
+
+    first, *others = [action for action in actions if action.component == component]
+    first.kind, first.status, first.command = "skip", "skipped", None
+    first.description = f"Skipping {component}: {reason}. Nothing was changed for it. {_RUN_AGAIN}"
+    for other in others:
+        actions.remove(other)
+        other.kind = "skip"
+
+
+def _commands_left(actions: list[PlannedAction], component: str, clones: list[PlannedAction]) -> list[str]:
+    """Return the commands that a failed step leaves for one plugin. Its temporary checkout is gone, if it had one."""
+
+    steps = [action for action in actions if action.component == component and action.command is not None]
+    return [shlex.join(step.command or []) for step in steps if step.status != "executed" or step in clones]
+
+
 def setup_host(
     *,
     clients: list[str] | None = None,
@@ -1589,17 +1755,18 @@ def setup_host(
     if min_remaining_credit is not None and (not is_finite_number(min_remaining_credit) or float(min_remaining_credit) < 0.0):
         raise GardeniaError("--min-remaining-credit must be a non-negative finite number.", exit_code=2)
 
-    effective_env = _effective_env(env)
+    effective_env = absolute_client_homes(_effective_env(env))
     effective_platform = sys.platform if platform is None else platform
     is_linux = effective_platform.startswith("linux")
     config = load_host_config(effective_env)
 
-    state = check_host(
+    check = check_host(
         clients=clients,
         with_agcoord=with_agcoord,
         env=effective_env,
         platform=effective_platform,
-    )["host"]
+    )
+    state = check["host"]
 
     # Validate explicit --clients exist on PATH before mutating anything.
     target_clients = list(clients) if clients is not None else list(state["detected_clients"])
@@ -1901,10 +2068,57 @@ def setup_host(
             )
         )
 
+    # 3. The checkouts of the wanted releases. The clients install from them, so they come before any plugin step.
+    releases: dict[str, Release] = check["_releases"]
+    checkouts = release_checkouts(effective_env)
+    unfetched: dict[str, str | None] = {}
+    # What has to succeed before the first step of a component, by component. It returns why that is not possible, and
+    # then the component is skipped while nothing has been removed.
+    preparations: dict[str, Callable[[], str | None]] = {}
+
+    def fetch(plugin: PluginSpec, action: PlannedAction) -> str | None:
+        release = releases[plugin.name]
+        if plugin.cli in changed_clis:
+            release = _held_to_cli(
+                release, plugin, config, env=effective_env, is_linux=is_linux, with_agcoord=with_agcoord
+            )
+            action.description = f"Fetch release {release.tag} of plugin '{plugin.name}' from {release.url}."
+        unfetched[plugin.name] = release.reason or fetch_release(release, checkouts / plugin.name, effective_env)
+        return unfetched[plugin.name]
+
+    def obstacle(client: str, plugin: PluginSpec) -> str | None:
+        if plugin.channel != RELEASE_CHANNEL:
+            return source_problem(plugin.source, effective_env)
+        missing = ADAPTERS[client].missing_file(checkouts / plugin.name)
+        return unfetched.get(plugin.name) or (f"its release has no {missing}" if missing else None)
+
+    for plugin in config.plugins:
+        if plugin.name not in releases:
+            continue
+        follows_cli = ""
+        if plugin.cli in changed_clis:
+            line = hold_line if plugin.cli == "agcoord" and hold_line is not None else ()
+            releases[plugin.name] = releases[plugin.name].up_to((*line, math.inf), "the release line of its CLI")
+            follows_cli = (
+                f" It is the newest one that the {plugin.cli} CLI can reach. Setup chooses the release once that CLI is "
+                "installed."
+            )
+        release = releases[plugin.name]
+        directory = checkouts / plugin.name
+        if release.version is not None and (follows_cli or held_release(directory) != release.mark):
+            action = PlannedAction(
+                kind="write_file",
+                component=f"release:{plugin.name}",
+                description=f"Fetch release {release.tag} of plugin '{plugin.name}' from {release.url}.{follows_cli}",
+                path=str(directory),
+            )
+            actions.append(action)
+            preparations[action.component] = partial(fetch, plugin, action)
+
     # Associate staged clone actions with their corresponding install actions.
     staged_actions: list[tuple[PlannedAction, PlannedAction, str]] = []
 
-    # 3. Native client plugins across target clients.
+    # 4. Native client plugins across target clients.
     cli_versions = {pkg: info.get("version") for pkg, info in state["clis"].items()}
     # A leftover CLI is removed below, so the plugin whose installed copy may still call it is refreshed first.
     leftover_clis = state["leftover_clis"]
@@ -1948,19 +2162,43 @@ def setup_host(
                 )
                 continue
             pinfo = client_plugins.get(pkg, {})
+            component = f"{client}:{pkg}"
+            wanted = releases.get(pkg)
+            switch = _is_switch(plugin, pinfo)
+            reason = check["_blocked"].get(component)
+            if wanted is not None and wanted.reason is not None:
+                reason = f"{wanted.reason}. {_RUN_AGAIN}"
+            if reason is not None:
+                actions.append(
+                    PlannedAction(
+                        kind="skip",
+                        component=component,
+                        description=f"Skipping {client} plugin '{pkg}' and leaving it as it is: {reason}",
+                        status="skipped",
+                    )
+                )
+                continue
             plugin_ver = pinfo.get("version")
             cli_ver = cli_versions.get(plugin.cli) if plugin.cli is not None else None
             drifted = bool(cli_ver and plugin_ver and cli_ver != plugin_ver)
+            if wanted is not None:
+                # A copy that does not tell where it comes from is installed again.
+                drifted = pinfo.get("from_release") is None or _channel_problem(plugin, pinfo, wanted) is not None
+                plugin = replace(plugin, source=str(checkouts / pkg))
+            if wanted is not None or switch:
+                preparations[component] = partial(obstacle, client, plugin)
             # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
             # An installed copy that may still call a CLI removed below is refreshed first; a plugin-only one is not.
             record = retiring_plugins.get(pkg, {}).get(client)
             still_calls_cli = record is not None and _setup_refresh_needed(client, record, pkg)
-            needs_refresh = upgrade or drifted or plugin.cli in changed_clis or still_calls_cli
-            new_actions, new_staged = ADAPTERS[client].plan_plugin(plugin, pinfo, needs_refresh=needs_refresh)
+            needs_refresh = upgrade or drifted or switch or plugin.cli in changed_clis or still_calls_cli
+            new_actions, new_staged = ADAPTERS[client].plan_plugin(
+                plugin, pinfo, needs_refresh=needs_refresh, switch=switch
+            )
             actions.extend(new_actions)
             staged_actions.extend(new_staged)
 
-    # 4. Optional host agroute reserve configuration.
+    # 5. Optional host agroute reserve configuration.
     rendered_reserve_toml: str | None = None
     if write_reserve_config:
         rendered_reserve_toml = _render_agroute_reserve_config(
@@ -1977,7 +2215,7 @@ def setup_host(
             )
         )
 
-    # 5. Remove retired CLIs last, once every installed plugin that called them has been refreshed or is plugin-only.
+    # 6. Remove retired CLIs last, once every installed plugin that called them has been refreshed or is plugin-only.
     # Each removal is checked again just before it runs, after the refreshes above have run.
     removal_recheck: dict[int, Any] = {}
     for retired in RETIRED_TOOLS:
@@ -1996,9 +2234,16 @@ def setup_host(
     # Execute unless --dry-run.
     ok = True
     if not dry_run:
+        # These steps run outside any project, because a client also changes the settings of the project it runs in.
+        outside_projects = set(preparations)
         with ExitStack() as staging_dirs:
-            for action in actions:
+            for action in list(actions):
                 if action.kind == "skip":
+                    continue
+                prepare = preparations.pop(action.component, None)
+                failure = prepare() if prepare is not None else None
+                if failure is not None:
+                    _skip_component(actions, action.component, failure)
                     continue
                 for clone, install, pkg in staged_actions:
                     if action is clone:
@@ -2016,7 +2261,12 @@ def setup_host(
                     if kept is not None:
                         action.kind, action.status, action.description, action.command = "skip", "skipped", kept, None
                         continue
-                    res = run_cmd(action.command, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, env=effective_env)
+                    res = run_cmd(
+                        action.command,
+                        timeout=SETUP_COMMAND_TIMEOUT_SECONDS,
+                        env=effective_env,
+                        cwd=os.sep if action.component in outside_projects else None,
+                    )
                     action.returncode = res.returncode
                     action.stdout = res.stdout.strip()
                     action.stderr = res.stderr.strip()
@@ -2024,8 +2274,13 @@ def setup_host(
                         action.status = "executed"
                     else:
                         action.status = "failed"
+                        if ":" in action.component:  # <client>:<plugin>
+                            clones = [clone for clone, _, _ in staged_actions]
+                            action.recovery = _commands_left(actions, action.component, clones)
                         ok = False
                         break
+                elif action.component.startswith("release:"):
+                    action.status = "executed"  # Its preparation above has fetched the release.
                 elif action.kind == "write_file" and action.path is not None and rendered_reserve_toml is not None:
                     target = Path(action.path)
                     target.parent.mkdir(parents=True, exist_ok=True)
