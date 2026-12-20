@@ -44,33 +44,55 @@ def git(repository: Path, *arguments: str) -> None:
     subprocess.run(["git", *arguments], cwd=repository, env=env, check=True, capture_output=True)
 
 
-def commit(repository: Path, version: str, content: str, *, tag: str | None = None, folder: str = ".") -> None:
-    """Commit a version of the plugin, which sits in a folder of its repository. Its content names the commit."""
+def marketplace(source: Any, *, name: str = "demo", plugin: str = "demo", **further: Any) -> dict[str, Any]:
+    """A marketplace file with one entry."""
 
-    plugins = [{"name": "demo", "source": f"./{folder}"}]
+    return {"name": name, "owner": {"name": "x"}, "plugins": [{"name": plugin, "source": source}], **further}
+
+
+def commit(
+    repository: Path,
+    version: str,
+    content: str,
+    *,
+    tag: str | None = None,
+    folder: str = ".",
+    name: str = "demo",
+    files: dict[str, Any] | None = None,
+) -> None:
+    """Commit a version of the plugin, which sits in a folder of its repository. Its content names the commit.
+
+    The files replace or add others by name, and None leaves one out.
+    """
+
+    place = "./" if folder == "." else f"./{folder}"
     manifests = {
-        f"{folder}/.claude-plugin/plugin.json": {"name": "demo", "version": version},
-        CLAUDE_FILE: {"name": "demo", "owner": {"name": "x"}, "plugins": plugins},
-        CODEX_FILE: {"name": "demo", "plugins": [{**plugins[0], "source": {"source": "local", "path": f"./{folder}"}}]},
+        f"{folder}/.claude-plugin/plugin.json": {"name": name, "version": version},
+        CLAUDE_FILE: marketplace(place, name=name, plugin=name),
+        CODEX_FILE: marketplace({"source": "local", "path": place}, name=name, plugin=name),
         f"{folder}/CONTENT": content,
+        **(files or {}),
     }
-    for name, payload in manifests.items():
-        (repository / name).parent.mkdir(parents=True, exist_ok=True)
-        (repository / name).write_text(json.dumps(payload), encoding="utf-8")
+    for path, payload in manifests.items():
+        (repository / path).parent.mkdir(parents=True, exist_ok=True)
+        if payload is None:
+            (repository / path).unlink()
+        else:
+            (repository / path).write_text(json.dumps(payload), encoding="utf-8")
     git(repository, "add", "-A")
     git(repository, "commit", "-qm", content)
     if tag is not None:
         git(repository, "tag", "-a", tag, "-m", tag)
 
 
-def make_repository(path: Path, *tags: str, prefix: str = "", folder: str = ".") -> Path:
+def make_repository(path: Path, *tags: str, prefix: str = "", folder: str = ".", name: str = "demo") -> Path:
     """Make a repository with a release for each tag. Its default branch has later content under the last version."""
 
     path.mkdir(parents=True)
     git(path, "init", "-q", "-b", "main", "--template=")
     for tag in tags:
-        commit(path, tag.removeprefix("v"), prefix + tag, tag=tag, folder=folder)
-    commit(path, tags[-1].removeprefix("v") if tags else "0.1.0", f"{prefix}main", folder=folder)
+        commit(path, tag.removeprefix("v"), prefix + tag, tag=tag, folder=folder, name=name)
+    commit(path, tags[-1].removeprefix("v") if tags else "0.1.0", f"{prefix}main", folder=folder, name=name)
     return path
 
 
@@ -81,6 +103,8 @@ class ReleaseHost:
         self.root, self.client = root, client
         self.env, self.home, self.bin = make_isolated_env(root)
         self.env["XDG_DATA_HOME"] = str(root / "data")
+        # The plugin that the test looks at.
+        self.plugin = "demo"
         self.cwd = root / "project"
         self.cwd.mkdir()
         self.repository = root / "git/github.com/example-owner/demo.git"
@@ -145,13 +169,13 @@ class ReleaseHost:
     def checkout(self) -> Path:
         """gardenia's checkout of the plugin's release."""
 
-        return Path(self.env["XDG_DATA_HOME"]) / "gardenia/releases/demo"
+        return Path(self.env["XDG_DATA_HOME"]) / "gardenia/releases" / self.plugin
 
     @property
     def copy(self) -> dict[str, Any] | None:
         """The copy of the plugin that setup manages."""
 
-        wanted = "demo" if self.client == "agy" else PLUGIN_ID
+        wanted = self.plugin if self.client == "agy" else f"{self.plugin}@{self.plugin}"
         return next((copy for copy in self.copies if copy["id"] == wanted and copy["scope"] == "user"), None)
 
     @property
@@ -164,7 +188,7 @@ class ReleaseHost:
 
     @property
     def registered(self) -> str | None:
-        return self.marketplaces["demo"]["source"] if "demo" in self.marketplaces else None
+        return self.marketplaces[self.plugin]["source"] if self.plugin in self.marketplaces else None
 
     @property
     def changes(self) -> list[str]:
@@ -203,13 +227,14 @@ class ReleaseHost:
         """Run host setup, and return the actions for the plugin and for its release."""
 
         result = json.loads(self.run("host", "setup", "--clients", self.client, "--json", *arguments))
-        return [action for action in result["actions"] if action["component"] in (f"{self.client}:demo", "release:demo")]
+        wanted = (f"{self.client}:{self.plugin}", f"release:{self.plugin}")
+        return [action for action in result["actions"] if action["component"] in wanted]
 
     def check(self) -> dict[str, Any]:
         """Run host check, and return its host part with the findings about the plugin."""
 
         result = json.loads(self.run("host", "check", "--clients", self.client, "--json"))
-        wanted = (self.client, f"{self.client}:demo", "plugin:demo")
+        wanted = (self.client, f"{self.client}:{self.plugin}", f"plugin:{self.plugin}")
         return {**result["host"], "findings": [item for item in result["findings"] if item["component"] in wanted]}
 
     def by_hand(self, command: str) -> None:
@@ -246,16 +271,14 @@ class ReleaseHost:
 
     # What Claude Code and Codex share: a marketplace is a directory that names its plugins.
 
-    def _plugins_in(self, directory: Path) -> dict[str, Path]:
-        """The plugins that a marketplace directory offers. The client fails on a directory without a marketplace file."""
+    def _catalog(self, directory: Path) -> dict[str, Any]:
+        """The marketplace file that the client reads in a directory. It fails on a directory without one."""
 
         names = (CLAUDE_FILE,) if self.client == "claude" else (CODEX_FILE, CLAUDE_FILE)
         found = next((directory / name for name in names if (directory / name).is_file()), None)
         if found is None:
             raise Refused(f"no marketplace file in {directory}")
-        plugins = json.loads(found.read_text(encoding="utf-8"))["plugins"]
-        sources = {item["name"]: item["source"] for item in plugins}
-        return {name: directory / (item if isinstance(item, str) else item["path"]) for name, item in sources.items()}
+        return json.loads(found.read_text(encoding="utf-8"))
 
     def _clone(self, source: str, ref: str | None = None) -> Path:
         target = self.root / "clones" / str(len(list((self.root / "clones").glob("*"))))
@@ -269,11 +292,11 @@ class ReleaseHost:
     def _add_marketplace(self, source: str) -> None:
         address, _, ref = source.partition("@") if source.count("/") == 1 and not source.startswith("git@") else (source, "", "")
         directory = Path(source) if source.startswith("/") else self._clone(address, ref or None)
-        self._plugins_in(directory)
-        known = self.marketplaces.get("demo")
+        name = self._catalog(directory)["name"]
+        known = self.marketplaces.get(name)
         if known is not None and known["source"] != source:
-            raise Refused("marketplace 'demo' is already added from a different source")
-        self.marketplaces["demo"] = {"source": source, "directory": directory}
+            raise Refused(f"marketplace '{name}' is already added from a different source")
+        self.marketplaces[name] = {"source": source, "directory": directory}
 
     def _marketplace(self, name: str) -> dict[str, Any]:
         if name not in self.marketplaces:
@@ -281,8 +304,18 @@ class ReleaseHost:
         return self.marketplaces[name]
 
     def _offered(self, identifier: str) -> Path:
-        name, _, marketplace = identifier.partition("@")
-        return self._plugins_in(self._marketplace(marketplace)["directory"])[name]
+        """The directory that a marketplace entry leads to. The client follows it out of the marketplace too."""
+
+        name, _, marketplace_name = identifier.partition("@")
+        directory = self._marketplace(marketplace_name)["directory"]
+        catalog = self._catalog(directory)
+        source = next((item["source"] for item in catalog["plugins"] if item["name"] == name), None)
+        if source is None:
+            raise Refused(f"plugin '{name}' was not found in marketplace '{marketplace_name}'")
+        if isinstance(source, dict) and source["source"] != "local":
+            return self._clone(source["url"])
+        path = source if isinstance(source, str) else source["path"]
+        return directory / ("" if path.startswith(".") else catalog["metadata"]["pluginRoot"]) / path
 
     def _loaded_from(self, copy: dict[str, Any]) -> Path:
         """The directory that the client loads a plugin from. Claude Code reads a local marketplace in place."""
@@ -294,8 +327,8 @@ class ReleaseHost:
 
     def _install(self, identifier: str, files: Path, enabled: bool, *, keep_old_files: bool = False) -> None:
         version = json.loads((files / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
-        name, _, marketplace = identifier.partition("@")
-        path = self.home / ".codex/plugins/cache" / marketplace / name / version
+        name, _, marketplace_name = identifier.partition("@")
+        path = self.home / ".codex/plugins/cache" / marketplace_name / name / version
         if not (keep_old_files and path.exists()):
             shutil.rmtree(path, ignore_errors=True)
             shutil.copytree(files, path)
@@ -338,7 +371,7 @@ class ReleaseHost:
                 known = self._marketplace(name)
                 if not known["source"].startswith("/"):
                     known["directory"] = self._clone(known["source"])
-                self._plugins_in(known["directory"])
+                self._catalog(known["directory"])
             case ["plugin", "marketplace", "remove", name]:
                 self._marketplace(name)
                 del self.marketplaces[name]
@@ -371,7 +404,7 @@ class ReleaseHost:
             return "codex-cli 0.177.4"
         if arguments[:3] != ["plugin", "marketplace", "remove"]:
             for known in self.marketplaces.values():
-                self._plugins_in(known["directory"])  # One broken marketplace breaks every other command.
+                self._catalog(known["directory"])  # One broken marketplace breaks every other command.
         sources = {
             name: {"sourceType": "local" if known["source"].startswith("/") else "git", "source": known["source"]}
             for name, known in self.marketplaces.items()
@@ -423,7 +456,8 @@ class ReleaseHost:
                 if not (files / "CONTENT").exists():
                     raise Refused(f"no plugin in {source}")
                 # An install over a copy keeps it disabled.
-                self._install("demo", files, self.copy is None or self.copy["enabled"])
+                name = json.loads((files / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["name"]
+                self._install(name, files, self.copy is None or self.copy["enabled"])
             case ["plugin", "uninstall", name]:
                 self.copies.remove(self._named(name))
             case ["plugin", ("enable" | "disable") as verb, name]:

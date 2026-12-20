@@ -7,6 +7,7 @@ that. An adapter reads a client's plugin state from what that client's own CLI r
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -164,7 +165,8 @@ class ClientAdapter:
     # The plugin list command. When it exits non-zero (not on a timeout), list_fallback_args, if set, runs once instead.
     list_args: tuple[str, ...] = ("plugin", "list", "--json")
     list_fallback_args: tuple[str, ...] | None = None
-    # The files in which the client looks for a marketplace in a directory. None for a client that has no marketplaces.
+    # The files in which the client looks for a marketplace in a directory. The first one that is there counts. A client
+    # without marketplaces has none.
     marketplace_files: tuple[str, ...] = ()
 
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
@@ -372,12 +374,29 @@ class ClientAdapter:
             if identifier.partition("@")[2] == pkg and not self.refreshes({"id": identifier, "scope": scope}, pkg)
         ]
 
-    def missing_file(self, directory: Path) -> str | None:
-        """Name the file without which the client cannot install from a directory, or return None when it can."""
+    def release_problem(self, directory: Path, pkg: str) -> str | None:
+        """Return why the client cannot install a plugin from the checkout of its release, or None when it can.
 
-        if not self.marketplace_files or any((directory / name).is_file() for name in self.marketplace_files):
-            return None
-        return self.marketplace_files[0]
+        The marketplace file has to name a directory of the checkout. Any other source has content of its own.
+        """
+
+        name = next((name for name in self.marketplace_files if (directory / name).is_file()), None)
+        if name is None:
+            return f"it has no {self.marketplace_files[0]}" if self.marketplace_files else None
+        with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError):
+            marketplace = json.loads((directory / name).read_text(encoding="utf-8"))
+            [source] = [entry["source"] for entry in marketplace["plugins"] if entry["name"] == pkg]
+            path = self._entry_path(marketplace, source)
+            folder = (directory / path).resolve()
+            inside = path.startswith(".") and folder.is_relative_to(directory.resolve())
+            if marketplace["name"] == pkg and inside and folder.is_dir():
+                return None
+        return f"its {name} names no directory of the release for {pkg}@{pkg}"
+
+    def _entry_path(self, marketplace: Any, source: Any) -> Any:
+        """Return the path that is the source of a marketplace entry. For any other source, raise or return no text."""
+
+        raise NotImplementedError
 
     def _entries_of(self, payload: Any) -> Any | None:
         entries = payload.get("plugins") if isinstance(payload, dict) else payload
@@ -421,6 +440,11 @@ class ClientAdapter:
 
     def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         raise NotImplementedError
+
+    def channel_remediation(self, pkg: str, copy: Mapping[str, Any]) -> str:
+        """Return what brings an installed copy to its channel."""
+
+        return "gardenia host setup"
 
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
         raise NotImplementedError
@@ -476,6 +500,10 @@ class ClaudeAdapter(ClientAdapter):
 
     def _marketplaces(self, payload: Any) -> dict[str, Any]:
         return {item["name"]: item.get("path") for item in payload}
+
+    def _entry_path(self, marketplace: Any, source: Any) -> Any:
+        # A name without ./ is a directory under pluginRoot.
+        return source if source.startswith(".") else f"./{marketplace['metadata']['pluginRoot']}/{source}"
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:
         # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
@@ -750,6 +778,9 @@ class CodexAdapter(ClientAdapter):
     def _marketplaces(self, payload: Any) -> dict[str, Any]:
         return {item["name"]: (item.get("marketplaceSource") or {}).get("source") for item in payload["marketplaces"]}
 
+    def _entry_path(self, marketplace: Any, source: Any) -> Any:
+        return source["path"] if isinstance(source, dict) and source["source"] == "local" else source
+
     def _entries_of(self, payload: Any) -> Any | None:
         if not isinstance(payload, dict):
             return None
@@ -849,6 +880,11 @@ class CodexAdapter(ClientAdapter):
             return setting
         return f"{setting} or run: codex plugin add {pkg}@{pkg}"
 
+    def channel_remediation(self, pkg: str, copy: Mapping[str, Any]) -> str:
+        # Setup leaves a disabled plugin as it is, because Codex cannot install another copy and keep it disabled.
+        setup = super().channel_remediation(pkg, copy)
+        return setup if copy.get("enabled") else f"{self.enable_remediation(pkg, copy)}, then run: {setup}"
+
     def unrefreshed_copy_step(self, copy: Mapping[str, Any]) -> str:
         # Codex has no per-plugin update: adding the plugin again after upgrading its marketplace refreshes it.
         identifier = copy["id"]
@@ -874,7 +910,7 @@ class CodexAdapter(ClientAdapter):
             note = (
                 f"Codex plugin '{plugin_id}' ({plugin_ver or 'installed'}) is disabled and is left as it is, because Codex "
                 "has no command that installs another copy and keeps the plugin disabled. "
-                f"{self.enable_remediation(pkg, pinfo)}, then run: gardenia host setup"
+                f"{self.channel_remediation(pkg, pinfo)}"
             )
             return [_skip(component, note)], []
         if switch:

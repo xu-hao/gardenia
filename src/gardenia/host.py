@@ -878,7 +878,8 @@ def _evaluate_client_plugins(
                     severity="warning",
                     component=f"{client}:{pkg}",
                     message=f"Plugin '{pkg}' in client '{client}' {problem}.",
-                    remediation=(blocked or {}).get(f"{client}:{pkg}", "gardenia host setup"),
+                    remediation=(blocked or {}).get(f"{client}:{pkg}")
+                    or ADAPTERS[client].channel_remediation(pkg, info),
                 )
             )
         elif spec.cli is not None and not by_setup:
@@ -2076,6 +2077,18 @@ def setup_host(
     # then the component is skipped while nothing has been removed.
     preparations: dict[str, Callable[[], str | None]] = {}
 
+    def unusable(plugin: PluginSpec, release: Release, directory: Path) -> str | None:
+        """Return why a checkout does not serve every client on this host that should have the plugin, or None."""
+
+        for client in state["detected_clients"]:
+            problem = ADAPTERS[client].release_problem(directory, plugin.name) if client in plugin.clients else None
+            if problem is not None:
+                return (
+                    f"release {release.tag} of {release.url} cannot be installed in {ADAPTERS[client].label} ({problem}). "
+                    "To leave a client out, set 'clients' in the plugin's [[plugins]] entry"
+                )
+        return None
+
     def fetch(plugin: PluginSpec, action: PlannedAction) -> str | None:
         release = releases[plugin.name]
         if plugin.cli in changed_clis:
@@ -2083,14 +2096,16 @@ def setup_host(
                 release, plugin, config, env=effective_env, is_linux=is_linux, with_agcoord=with_agcoord
             )
             action.description = f"Fetch release {release.tag} of plugin '{plugin.name}' from {release.url}."
-        unfetched[plugin.name] = release.reason or fetch_release(release, checkouts / plugin.name, effective_env)
+        unfetched[plugin.name] = release.reason or fetch_release(
+            release, checkouts / plugin.name, effective_env, partial(unusable, plugin, release)
+        )
         return unfetched[plugin.name]
 
-    def obstacle(client: str, plugin: PluginSpec) -> str | None:
+    def obstacle(plugin: PluginSpec) -> str | None:
         if plugin.channel != RELEASE_CHANNEL:
             return source_problem(plugin.source, effective_env)
-        missing = ADAPTERS[client].missing_file(checkouts / plugin.name)
-        return unfetched.get(plugin.name) or (f"its release has no {missing}" if missing else None)
+        # The host can have other clients than when a checkout was fetched.
+        return unfetched.get(plugin.name) or unusable(plugin, releases[plugin.name], checkouts / plugin.name)
 
     for plugin in config.plugins:
         if plugin.name not in releases:
@@ -2186,7 +2201,7 @@ def setup_host(
                 drifted = pinfo.get("from_release") is None or _channel_problem(plugin, pinfo, wanted) is not None
                 plugin = replace(plugin, source=str(checkouts / pkg))
             if wanted is not None or switch:
-                preparations[component] = partial(obstacle, client, plugin)
+                preparations[component] = partial(obstacle, plugin)
             # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
             # An installed copy that may still call a CLI removed below is refreshed first; a plugin-only one is not.
             record = retiring_plugins.get(pkg, {}).get(client)

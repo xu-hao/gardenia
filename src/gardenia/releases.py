@@ -5,13 +5,14 @@ Nothing here knows a client. On the release channel, every client installs a plu
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
 import tempfile
 import time
-from typing import Mapping
+from typing import Callable, Mapping
 
 from gardenia.models import CommandResult, classify_source, run_cmd
 
@@ -108,18 +109,21 @@ def source_problem(source: str, env: Mapping[str, str]) -> str | None:
 
 
 def held_release(directory: str | Path | None) -> str | None:
-    """Return the mark of the release that a checkout, or a client's copy of one, holds."""
+    """Return the mark of the release in a directory, which is a checkout, a client's copy of one, or a part of them."""
 
-    try:
-        return (Path(directory) / MARK_FILE).read_text(encoding="utf-8") if directory is not None else None
-    except (OSError, UnicodeDecodeError):
-        return None
+    for place in (Path(directory), *Path(directory).parents) if directory is not None else ():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            return (place / MARK_FILE).read_text(encoding="utf-8")
+    return None
 
 
-def fetch_release(release: Release, directory: Path, env: Mapping[str, str]) -> str | None:
+def fetch_release(
+    release: Release, directory: Path, env: Mapping[str, str], problem_in: Callable[[Path], str | None]
+) -> str | None:
     """Make a directory the checkout of a release, and return why that failed, or None.
 
-    The new checkout is complete before it takes the place of the old one, which clients may be reading.
+    The new checkout is complete, and problem_in has found nothing wrong with it, before two renames put it in the place
+    of the old one, which clients may be reading.
     """
 
     if held_release(directory) == release.mark:
@@ -139,6 +143,9 @@ def fetch_release(release: Release, directory: Path, env: Mapping[str, str]) -> 
                 result = _git(command, env=env, timeout=FETCH_TIMEOUT_SECONDS)
                 if not result.ok:
                     return f"release {release.tag} of {release.url} could not be fetched ({_detail(result)})"
+            problem = problem_in(new)
+            if problem is not None:
+                return problem
             (new / MARK_FILE).write_text(release.mark, encoding="utf-8")
             if directory.exists():
                 directory.rename(old)

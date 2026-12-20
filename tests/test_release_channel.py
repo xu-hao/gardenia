@@ -10,7 +10,18 @@ from unittest import mock
 
 import pytest
 
-from release_host import CLIENTS, CODEX_FILE, PLUGIN_ID, SOURCE, ReleaseHost, commit, git, make_repository
+from release_host import (
+    CLAUDE_FILE,
+    CLIENTS,
+    CODEX_FILE,
+    PLUGIN_ID,
+    SOURCE,
+    ReleaseHost,
+    commit,
+    git,
+    make_repository,
+    marketplace,
+)
 
 URL = f"https://github.com/{SOURCE}"
 NewHost = Callable[..., ReleaseHost]
@@ -156,6 +167,19 @@ def test_a_plugin_follows_its_own_channel_or_the_one_of_the_host(
     assert report["plugins"]["agrein"]["channel"] == report["config"]["plugin_channel"] == (channel or "default-branch")
     shown = f"demo={expected} (v0.10.0)" if wanted else f"demo={expected}"
     assert shown in host.run("host", "check", "--clients", "claude")
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_the_setting_alone_installs_a_built_in_plugin_from_its_release(new_host: NewHost, client: str) -> None:
+    host = new_host(client)
+    host.plugin = "agrein"
+    make_repository(host.root / "git/github.com/xu-hao/agrein.git", "v0.9.0", "v0.10.0", name="agrein")
+    (host.home / ".config/gardenia/config.toml").write_text('plugin_channel = "release"\n', encoding="utf-8")
+
+    host.setup()
+
+    assert (host.code, host.content) == (0, "v0.10.0")
+    assert host.check()["findings"] == []
 
 
 @pytest.mark.parametrize(
@@ -338,10 +362,12 @@ def test_opting_in_new_releases_and_opting_out(new_host: NewHost, client: str, e
     host.copy["enabled"] = enabled
     if client == "codex" and not enabled:
         # Codex cannot install another copy and keep the plugin disabled.
+        fix = host.check()["findings"][-1]["remediation"]
         action = host.setup()[-1]
         assert (host.code, action["kind"], host.changes, host.content) == (0, "skip", [], "main")
         assert "is disabled and is left as it is" in action["description"]
-        assert "codex plugin add" not in action["description"]
+        assert fix.startswith(f'Enable [plugins."{PLUGIN_ID}"] in ') and fix.endswith(", then run: gardenia host setup")
+        assert action["description"].endswith(fix) and "codex plugin add" not in fix
         return
     disable = [] if enabled else DISABLE[client]
 
@@ -366,6 +392,12 @@ def test_opting_in_new_releases_and_opting_out(new_host: NewHost, client: str, e
     assert (host.content, host.copy["enabled"]) == ("main", enabled)
     settle(host)
     assert (host.content, host.check()["findings"]) == ("main", [])
+
+    # Without the checkout, which no client uses now, the host is like one that never opted in.
+    shutil.rmtree(host.checkout)
+    host.setup()
+    assert (host.code, host.changes, host.directories) == (0, [], {str(host.cwd)})
+    assert not any("marketplace" in line for line in host.log)
 
 
 @pytest.mark.parametrize("client", CLIENTS)
@@ -406,11 +438,17 @@ def test_a_new_release_of_a_disabled_plugin(new_host: NewHost, client: str) -> N
     host = on_release(new_host(client), "v0.9.0")
     host.copy["enabled"] = False
 
+    disabled, old = host.check()["findings"]
     action = host.setup()[-1]
 
     if client == "codex":
         assert (host.code, action["kind"], host.changes, host.content, host.copy["enabled"]) == (0, "skip", [], "v0.9.0", False)
+        assert old["remediation"] == f"{disabled['remediation']}, then run: gardenia host setup"
+        host.copy["enabled"] = True
+        host.setup()
+        assert (host.code, host.changes, host.content) == (0, REFRESH[client], "v0.10.0")
     else:
+        assert old["remediation"] == "gardenia host setup"
         assert (host.code, host.changes) == (0, [*REFRESH[client], *UNCHANGED[client][2]])
         assert (host.content, host.copy["enabled"]) == ("v0.10.0", True)
 
@@ -503,6 +541,17 @@ def test_a_plugin_in_a_folder_of_its_repository(new_host: NewHost, client: str) 
     host.setup()
     # Antigravity's copy then says nothing about where it comes from, so it is installed every time.
     assert host.changes == (REFRESH["agy"] if client == "agy" else [])
+
+    git(host.repository, "tag", "-f", "v0.10.0", "main")
+    moved = [finding["remediation"] for finding in host.check()["findings"]]
+    host.setup()
+    # Codex copies only the folder, which does not say which release it is from.
+    assert moved == (["gardenia host setup"] if client == "claude" else [])
+    assert (host.code, host.content) == (0, "v0.10.0" if client == "codex" else "main")
+    files = host.check()["clients"][client]["plugins"]["demo"]["install_path"]
+    assert json.loads(Path(files, "CONTENT").read_text(encoding="utf-8")) == host.content
+    host.setup("--upgrade")
+    assert (host.code, host.content) == (0, "main")
 
 
 @pytest.mark.parametrize("source, default", [("sha1", "sha256"), ("sha256", "sha1")])
@@ -664,17 +713,114 @@ def test_a_release_that_cannot_be_fetched_leaves_the_old_copy(new_host: NewHost,
     assert actions[-1]["description"].endswith("Nothing was changed for it. Once that is fixed, run: gardenia host setup")
 
 
-@pytest.mark.parametrize("client, name", [("claude", ".claude-plugin/marketplace.json"), ("codex", CODEX_FILE)])
-def test_a_release_without_a_marketplace_file_leaves_the_old_copy(new_host: NewHost, client: str, name: str) -> None:
-    host = on_default_branch(new_host(client))
-    git(host.repository, "rm", "-q", CODEX_FILE, ".claude-plugin/marketplace.json")
-    git(host.repository, "commit", "-qm", "without")
-    git(host.repository, "tag", "v0.11.0")
+ELSEWHERE = {"source": "url", "url": "https://git.example.com/team/demo.git"}
+
+
+def publish(host: ReleaseHost, files: dict[str, Any]) -> None:
+    """Release v0.11.0 with the plugin in plugins/demo, these marketplace files, and a link to a plugin outside."""
+
+    outside = make_repository(host.root / "git/git.example.com/team/demo.git", "v0.11.0", prefix="other-")
+    (host.repository / "links").mkdir()
+    (host.repository / "links/demo").symlink_to(outside)
+    commit(host.repository, "0.11.0", "v0.11.0", tag="v0.11.0", folder="plugins/demo", files=files)
+
+
+def bare_name(root: str) -> dict[str, Any]:
+    """A marketplace file with a source that Claude Code looks up under this root."""
+
+    return marketplace("demo", metadata={"pluginRoot": root})
+
+
+def no_directory(name: str) -> str:
+    return f"its {name} names no directory of the release for {PLUGIN_ID}"
+
+
+@pytest.mark.parametrize("state", [on_default_branch, on_release])
+@pytest.mark.parametrize(
+    "client, files, reason",
+    [
+        ("claude", {CLAUDE_FILE: None}, f"it has no {CLAUDE_FILE}"),
+        ("claude", {CLAUDE_FILE: "text"}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace(ELSEWHERE)}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace({"source": "local", "path": "./plugins/demo"})}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("demo")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: bare_name("./links")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./links/demo")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./../demo")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./missing")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", name="other")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", plugin="other")}, no_directory(CLAUDE_FILE)),
+        ("codex", {CODEX_FILE: None, CLAUDE_FILE: None}, f"it has no {CODEX_FILE}"),
+        ("codex", {CODEX_FILE: marketplace(ELSEWHERE)}, no_directory(CODEX_FILE)),
+        ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "./links/demo"})}, no_directory(CODEX_FILE)),
+        ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "plugins/demo"})}, no_directory(CODEX_FILE)),
+        ("codex", {CODEX_FILE: None, CLAUDE_FILE: marketplace(ELSEWHERE)}, no_directory(CLAUDE_FILE)),
+        ("codex", {CODEX_FILE: None, CLAUDE_FILE: bare_name("./plugins")}, no_directory(CLAUDE_FILE)),
+    ],
+)
+def test_a_release_that_a_client_cannot_use_changes_nothing(
+    new_host: NewHost, client: str, files: dict[str, Any], reason: str, state: Callable[[ReleaseHost], ReleaseHost]
+) -> None:
+    host = state(new_host(client))
+    before = (host.content, host.registered, host.saved)
+    publish(host, files)
 
     action = host.setup()[-1]
 
-    assert (host.code, action["kind"], host.changes, host.content) == (0, "skip", [], "main")
-    assert action["description"].startswith(f"Skipping {client}:demo: its release has no {name}.")
+    assert (host.code, action["kind"], host.changes) == (0, "skip", [])
+    label = "Claude Code" if client == "claude" else "Codex"
+    assert action["description"] == (
+        f"Skipping {client}:demo: release v0.11.0 of {URL} cannot be installed in {label} ({reason}). To leave a client out, "
+        "set 'clients' in the plugin's [[plugins]] entry. Nothing was changed for it. Once that is fixed, run: gardenia host setup"
+    )
+    # The client still works with what it has, and another run says the same.
+    assert (host.content, host.registered, host.saved) == before
+    assert host.check()["clients"][client]["error"] is None
+    assert host.setup()[-1]["description"] == action["description"]
+
+
+@pytest.mark.parametrize(
+    "client, files, content",
+    [
+        ("claude", {CLAUDE_FILE: bare_name("./plugins")}, "v0.11.0"),
+        ("claude", {CLAUDE_FILE: marketplace(".")}, "main"),  # What the root of the repository has.
+        ("codex", {CODEX_FILE: marketplace("./plugins/demo")}, "v0.11.0"),
+        ("codex", {CODEX_FILE: None}, "v0.11.0"),
+    ],
+)
+def test_a_release_can_name_its_directory_in_every_documented_form(
+    new_host: NewHost, client: str, files: dict[str, Any], content: str
+) -> None:
+    host = on_release(new_host(client))
+    publish(host, files)
+
+    host.setup()
+
+    assert (host.code, host.changes, host.content) == (0, REFRESH[client], content)
+
+
+def test_a_release_has_to_serve_every_client_that_gets_the_plugin(new_host: NewHost) -> None:
+    host = on_release(new_host("codex"))
+    host.add_command("claude")
+    commit(host.repository, "0.11.0", "v0.11.0", tag="v0.11.0", files={CLAUDE_FILE: None})
+
+    action = host.setup()[-1]
+
+    assert (host.code, action["kind"], host.changes, host.content) == (0, "skip", [], "v0.10.0")
+    reason = f"cannot be installed in Claude Code (it has no {CLAUDE_FILE})"
+    assert reason in action["description"]
+
+    # What the reason says helps.
+    host.configure("release", f'source = "{SOURCE}"\nclients = ["codex"]')
+    host.setup()
+    assert (host.code, host.changes, host.content) == (0, REFRESH["codex"], "v0.11.0")
+
+    # The checkout is there already when the plugin gets another client, and is looked at again.
+    host.by_hand(f"codex plugin remove {PLUGIN_ID}")
+    host.configure("release")
+    action = host.setup()[-1]
+    assert (host.code, action["kind"], host.changes, host.git_log) == (0, "skip", [], [f"git ls-remote --tags {URL}"])
+    assert reason in action["description"]
 
 
 @pytest.mark.parametrize("local", [True, False])
@@ -809,7 +955,7 @@ def test_an_interrupted_replacement_of_the_checkout(new_host: NewHost, client: s
         assert (host.code, host.changes, host.content, host.checkout.is_dir()) == (0, changes, "v0.10.0", True)
 
 
-def test_clients_are_never_without_a_complete_checkout(new_host: NewHost) -> None:
+def test_the_old_checkout_stays_until_the_new_one_is_complete(new_host: NewHost) -> None:
     host = on_release(new_host(), "v0.9.0")
     seen = []
     run = host._run
