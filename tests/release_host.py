@@ -109,6 +109,8 @@ class ReleaseHost:
         self.log: list[str] = []
         self.git_log: list[str] = []
         self.directories: set[str] = set()
+        # The client's own directory, where a test sets one.
+        self.client_homes: set[str] = set()
         # The built-in plugins stay on another client, so that a run plans only the plugin under test.
         elsewhere = next(name for name in CLIENTS if name != client)
         self.config = "".join(
@@ -230,6 +232,8 @@ class ReleaseHost:
         else:
             self.log.append(line)
             self.directories.add(str(cwd or os.getcwd()))
+            homes = [env[variable] for variable in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if variable in env]
+            self.client_homes.update(os.path.join(cwd or os.getcwd(), home) for home in homes)
         if fault is not None:
             return subprocess.CompletedProcess(argv, 1, "", "the test made this command fail\n")
         if shutil.which(name, path=self.env["PATH"]) is None:

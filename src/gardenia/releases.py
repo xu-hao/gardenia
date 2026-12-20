@@ -5,7 +5,7 @@ Nothing here knows a client. On the release channel, every client installs a plu
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
@@ -27,7 +27,7 @@ MARK_FILE = Path(".git", "gardenia-release")
 Version = tuple[float, ...]
 
 _NUMBER = r"(0|[1-9][0-9]*)"
-_RELEASE_REF_RE = re.compile(rf"\srefs/tags/v{_NUMBER}\.{_NUMBER}\.{_NUMBER}$", re.MULTILINE)
+_RELEASE_REF_RE = re.compile(rf"^(\S+)\srefs/tags/v{_NUMBER}\.{_NUMBER}\.{_NUMBER}$", re.MULTILINE)
 # The last group marks a build that comes before its release, such as 0.10.0.dev1, 0.10.0rc1, or 0.10.0-beta.2.
 _VERSION_RE = re.compile(
     r"(?<![0-9a-z._-])v?(\d+)\.(\d+)\.(\d+)(-|[._]?(?:dev|alpha|beta|preview|pre|rc|a|b|c)(?![a-z]))?", re.IGNORECASE
@@ -51,7 +51,8 @@ class Release:
     """The release of a plugin that this host should run, or the reason why it is unknown."""
 
     url: str
-    tags: tuple[Version, ...] = ()
+    # The Git object of each release tag.
+    tags: Mapping[Version, str] = field(default_factory=dict)
     version: Version | None = None
     reason: str | None = None
 
@@ -61,9 +62,12 @@ class Release:
 
     @property
     def mark(self) -> str:
-        # GitHub ignores the case of an address. Another server can have two repositories that differ only in case.
-        url = self.url.lower() if self.url.lower().startswith("https://github.com/") else self.url
-        return f"{self.tag} {url}"
+        # The object tells releases of one name apart: those of two repositories, and those before and after a tag moved.
+        return f"{self.tag} {self.object_id}"
+
+    @property
+    def object_id(self) -> str:
+        return self.tags.get(self.version, "")
 
     def up_to(self, limit: Version, cli: str) -> Release:
         """Return the newest release that is not above the limit of the plugin's CLI."""
@@ -87,7 +91,7 @@ def read_release(source: str, env: Mapping[str, str]) -> Release:
     result = _git(["ls-remote", "--tags", url], env=env, timeout=READ_TIMEOUT_SECONDS)
     if not result.ok:
         return Release(url, reason=f"the tags of {url} could not be read ({_detail(result)})")
-    tags = tuple(tuple(int(number) for number in numbers) for numbers in _RELEASE_REF_RE.findall(result.stdout))
+    tags = {tuple(map(int, numbers)): tag for tag, *numbers in _RELEASE_REF_RE.findall(result.stdout)}
     if not tags:
         return Release(url, reason=f"{url} has no vMAJOR.MINOR.PATCH tag")
     return Release(url, tags, max(tags))
@@ -120,6 +124,8 @@ def fetch_release(release: Release, directory: Path, env: Mapping[str, str]) -> 
 
     if held_release(directory) == release.mark:
         return None
+    # A new repository has the object format of Git's settings, and can fetch only from sources with the same one.
+    env = {**env, "GIT_DEFAULT_HASH": "sha1" if len(release.object_id) == 40 else "sha256"}
     try:
         directory.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f".{directory.name}-", dir=directory.parent) as scratch:

@@ -463,11 +463,28 @@ def test_another_repository_is_a_refresh_even_with_the_same_version(new_host: Ne
         settle(host)
 
 
-def test_the_case_of_a_github_address_does_not_matter(new_host: NewHost) -> None:
-    host = on_release(new_host())
-    (host.root / "git/github.com/Example-Owner").symlink_to("example-owner")
-    host.configure("release", 'source = "Example-Owner/demo"')
+@pytest.mark.parametrize("client", CLIENTS)
+def test_a_tag_that_was_moved_is_a_refresh(new_host: NewHost, client: str) -> None:
+    host = on_release(new_host(client))
+    git(host.repository, "tag", "-f", "v0.10.0", "main")
 
+    findings = host.check()["findings"]
+    host.setup()
+
+    assert [finding["remediation"] for finding in findings] == ["gardenia host setup"]
+    assert (host.code, host.changes, host.content) == (0, REFRESH[client], "main")
+    settle(host)
+
+
+@pytest.mark.parametrize("source", ["Example-Owner/demo", "https://git.example.com/mirror/demo.git"])
+@pytest.mark.parametrize("client", CLIENTS)
+def test_the_same_release_at_another_address_is_nothing_new(new_host: NewHost, client: str, source: str) -> None:
+    host = on_release(new_host(client))
+    (host.root / "git/github.com/Example-Owner").symlink_to("example-owner")
+    shutil.copytree(host.repository, host.root / "git/git.example.com/mirror/demo.git")
+    host.configure("release", f'source = "{source}"')
+
+    assert host.check()["findings"] == []
     host.setup()
 
     assert (host.code, host.changes) == (0, [])
@@ -486,6 +503,21 @@ def test_a_plugin_in_a_folder_of_its_repository(new_host: NewHost, client: str) 
     host.setup()
     # Antigravity's copy then says nothing about where it comes from, so it is installed every time.
     assert host.changes == (REFRESH["agy"] if client == "agy" else [])
+
+
+@pytest.mark.parametrize("source, default", [("sha1", "sha256"), ("sha256", "sha1")])
+def test_the_object_format_of_a_source_can_differ_from_the_one_of_new_repositories(
+    new_host: NewHost, monkeypatch: pytest.MonkeyPatch, source: str, default: str
+) -> None:
+    host = new_host()
+    shutil.rmtree(host.repository)
+    monkeypatch.setenv("GIT_DEFAULT_HASH", source)
+    make_repository(host.repository, "v0.10.0")
+    host.env["GIT_DEFAULT_HASH"] = default
+
+    host.setup()
+
+    assert (host.code, host.content) == (0, "v0.10.0")
 
 
 def test_the_tag_is_installed_and_not_a_branch_of_that_name(new_host: NewHost) -> None:
@@ -509,9 +541,18 @@ def test_a_git_hook_that_runs_setup_keeps_its_own_repository(new_host: NewHost) 
     assert sorted(path.name for path in (host.cwd / ".git").rglob("*")) == before
 
 
+@pytest.mark.parametrize("client, variable", [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")])
+def test_a_relative_client_home_stays_the_same_directory(new_host: NewHost, client: str, variable: str) -> None:
+    host = new_host(client)
+    host.env[variable] = "settings"
+
+    host.setup()
+
+    assert (host.code, host.content, host.client_homes) == (0, "v0.10.0", {str(host.cwd / "settings")})
+
+
 def test_a_project_neither_changes_the_plan_nor_gets_edited(new_host: NewHost) -> None:
     host = on_default_branch(new_host())
-    host.env["CLAUDE_CONFIG_DIR"] = "settings"
     project = host.cwd / ".claude/settings.json"
     project.parent.mkdir()
     settings = json.dumps({"enabledPlugins": {PLUGIN_ID: False}, "extraKnownMarketplaces": {"demo": {}}})
