@@ -455,12 +455,12 @@ A plugin on the release channel ([`plugin_channel`](#plugin_channel), or `channe
 - A changed `source` is a new release like any other, also when both repositories have the same version.
 - When the files of a release carry another version than its tag, `host check` says so, and every setup installs the release again.
 - Claude Code reads the plugin from the checkout in place. A new release takes effect when a session starts or runs `/reload-plugins`, and Claude Code does not install Node.js packages for such a plugin.
-- Keep the directory while a client uses it. Without it, Claude Code cannot load the plugin, and Codex cannot list any plugin at all. `gardenia host setup` fetches it again; for Codex, run it twice.
+- Keep the directory while a client uses it. Without it, Claude Code cannot load the plugin, and Codex cannot list any plugin at all. For a plugin on the release channel, `gardenia host setup` fetches it again; for Codex, run it twice. For a plugin that has left the channel, run `codex plugin marketplace remove <name>` before setup.
 - The path is part of what a client has registered. Put the plugins back on the default branch before you change `XDG_DATA_HOME`. Gardenia treats a directory under the old value as a source of your own.
 - Where the release channel is in use, gardenia runs Claude Code and Codex from `/`, so the settings of the project you are in neither change the plan nor get edited.
 - The directory stays when you leave the release channel. You can delete it once no client uses it.
 
-**Switching an installed plugin.** The first setup after a plugin's channel changed switches the installed copy, in either direction. Claude Code and Codex do not change the source of a registered marketplace, so a switch removes the marketplace and adds the wanted one. Later runs remove nothing.
+**Switching an installed plugin.** The first setup after a plugin's channel changed switches the installed copy, in either direction. In Claude Code and Codex it removes the registered marketplace, adds the wanted one, and installs the plugin again. Later runs remove nothing.
 
 - With its marketplace, Claude Code uninstalls the plugin and deletes the plugin's saved options and data. The plan and `--dry-run` say so.
 - A plugin that is disabled in Claude Code or Antigravity stays disabled through the switch. The next run treats it like any other disabled plugin, which setup enables. Codex has no command that installs another copy and keeps a plugin disabled. Setup therefore skips a disabled Codex plugin that needs a switch or another release, and names the setting that enables it.

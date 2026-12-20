@@ -917,7 +917,7 @@ def _channel_problem(spec: PluginSpec, info: Mapping[str, Any], release: Release
     if release is None or release.version is None:
         return None
     if release_limit(info.get("version")) != release.version:
-        return f"reports version {info.get('version')}, but its release is {release.tag} of {spec.source}"
+        return f"reports version {info.get('version') or 'unknown'}, but its release is {release.tag} of {spec.source}"
     if held_release(info.get("install_path")) not in (None, release.mark):
         return f"does not come from release {release.tag} of {spec.source}"
     return None

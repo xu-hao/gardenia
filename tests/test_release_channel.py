@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import shutil
 from typing import Any, Callable
@@ -12,8 +11,6 @@ from unittest import mock
 import pytest
 
 from release_host import CLIENTS, CODEX_FILE, PLUGIN_ID, SOURCE, ReleaseHost, commit, git, make_repository
-
-from gardenia import releases
 
 URL = f"https://github.com/{SOURCE}"
 NewHost = Callable[..., ReleaseHost]
@@ -595,38 +592,48 @@ def test_an_install_from_a_temporary_clone_can_be_finished_by_hand(new_host: New
     assert (on_release_content, host.content) == ("v0.10.0", "main")
 
 
-@pytest.mark.parametrize("problem", ["tag deleted", "no marketplace file", "checkout not writable"])
-@pytest.mark.parametrize("client", ["claude", "codex"])
-def test_a_release_that_cannot_be_installed_leaves_the_old_copy(new_host: NewHost, client: str, problem: str) -> None:
+@pytest.mark.parametrize("problem", ["tag deleted", "file in the way"])
+@pytest.mark.parametrize("client", CLIENTS)
+def test_a_release_that_cannot_be_fetched_leaves_the_old_copy(new_host: NewHost, client: str, problem: str) -> None:
     host = on_default_branch(new_host(client))
     if problem == "tag deleted":
-        # The tag is listed, and is gone when the release is fetched.
-        listed = releases.read_release(str(host.repository.as_uri()), host.env)
-        git(host.repository, "tag", "-d", "v0.10.0")
-        listed = releases.Release(URL, listed.tags, listed.version)
-        expected = f"release v0.10.0 of {URL} could not be fetched (fatal: couldn't find remote ref refs/tags/v0.10.0)"
-    elif problem == "no marketplace file":
-        for name in (CODEX_FILE, ".claude-plugin/marketplace.json"):
-            (host.repository / name).unlink()
-        git(host.repository, "commit", "-qam", "without")
-        git(host.repository, "tag", "v0.11.0")
-        expected = f"its release has no {CODEX_FILE if client == 'codex' else '.claude-plugin/marketplace.json'}"
+        run = host._run
+
+        def delete_after_listing(argv: list[str], **options: Any) -> Any:
+            result = run(argv, **options)
+            if "ls-remote" in argv:
+                git(host.repository, "tag", "-d", "v0.10.0")
+            return result
+
+        host._run = delete_after_listing
+        reason = f"release v0.10.0 of {URL} could not be fetched (fatal: couldn't find remote ref refs/tags/v0.10.0)"
     else:
-        host.checkout.parent.mkdir(parents=True)
-        host.checkout.parent.chmod(0o500)
-        expected = f"release v0.10.0 of {URL} could not be put in {host.checkout} ([Errno 13] Permission denied"
-    stale = mock.patch("gardenia.host.read_release", lambda *_: listed) if problem == "tag deleted" else mock.MagicMock()
+        host.checkout.parent.parent.mkdir(parents=True)
+        host.checkout.parent.touch()
+        reason = f"release v0.10.0 of {URL} could not be put in {host.checkout} ([Errno 17] File exists"
 
-    with stale:
-        actions = host.setup()
-    if problem == "checkout not writable":
-        host.checkout.parent.chmod(0o700)
+    actions = host.setup()
 
-    assert (host.code, host.changes, host.content) == (0, [], "main")
-    assert host.saved == {PLUGIN_ID: "options"}
-    assert (actions[-1]["kind"], actions[-1]["command"]) == ("skip", None)
-    assert actions[-1]["description"].startswith(f"Skipping {client}:demo: {expected}")
-    assert len([action for action in actions if action["component"] == f"{client}:demo"]) == 1
+    assert (host.code, host.changes, host.content, host.saved) == (0, [], "main", {PLUGIN_ID: "options"})
+    assert [(action["component"], action["kind"], action["command"]) for action in actions] == [
+        ("release:demo", "skip", None),
+        (f"{client}:demo", "skip", None),
+    ]
+    assert actions[-1]["description"].startswith(f"Skipping {client}:demo: {reason}")
+    assert actions[-1]["description"].endswith("Nothing was changed for it. Once that is fixed, run: gardenia host setup")
+
+
+@pytest.mark.parametrize("client, name", [("claude", ".claude-plugin/marketplace.json"), ("codex", CODEX_FILE)])
+def test_a_release_without_a_marketplace_file_leaves_the_old_copy(new_host: NewHost, client: str, name: str) -> None:
+    host = on_default_branch(new_host(client))
+    git(host.repository, "rm", "-q", CODEX_FILE, ".claude-plugin/marketplace.json")
+    git(host.repository, "commit", "-qm", "without")
+    git(host.repository, "tag", "v0.11.0")
+
+    action = host.setup()[-1]
+
+    assert (host.code, action["kind"], host.changes, host.content) == (0, "skip", [], "main")
+    assert action["description"].startswith(f"Skipping {client}:demo: its release has no {name}.")
 
 
 @pytest.mark.parametrize("local", [True, False])
@@ -646,11 +653,15 @@ def test_the_default_branch_is_read_before_a_release_is_removed(new_host: NewHos
     assert (host.code, host.content) == (0, "main")
 
 
-@pytest.mark.parametrize("other", [{"id": PLUGIN_ID, "scope": "project"}, {"id": "other@demo", "scope": "user"}])
-@pytest.mark.parametrize("client", ["claude", "codex"])
+@pytest.mark.parametrize(
+    "client, other",
+    [
+        ("claude", {"id": PLUGIN_ID, "scope": "project"}),
+        ("claude", {"id": "other@demo", "scope": "user"}),
+        ("codex", {"id": "other@demo"}),
+    ],
+)
 def test_a_switch_does_not_remove_what_setup_does_not_manage(new_host: NewHost, client: str, other: dict[str, str]) -> None:
-    if client == "codex" and other["scope"] == "project":
-        pytest.skip("Codex has no scopes")
     host = on_default_branch(new_host(client))
     host.copies.append({**host.copy, **other})
 
