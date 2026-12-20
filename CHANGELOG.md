@@ -2,6 +2,10 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- On the release channel, setup tries Claude Code and Codex releases in temporary client directories before replacing a working checkout. When an isolated trial shows a refusal, setup keeps the working release. Some configurations cannot be judged by a trial; setup then uses the existing release checks (#93).
+
 ## 0.7.0 — 2026-12-20
 
 - **Changed:** `gardenia host setup` leaves installed plugins disabled on every client, including refreshes and channel switches, with and without `--upgrade`. Claude Code updates preserve the state; Antigravity reinstalls restore it with `agy plugin disable`; disabled Codex refreshes are skipped because `codex plugin add` enables the plugin. An otherwise unchanged disabled plugin gets one skip. Missing plugins are still installed and enabled. `host check` names the client's own enable command, including after a failed switch. When a failed step's remaining commands include disabling the plugin, setup tells you to run those commands and warns that another setup run would leave it enabled (#88).

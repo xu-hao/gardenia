@@ -34,6 +34,7 @@ from gardenia.models import (
     RELEASE_CHANNEL,
     RESERVED_ENTRY_NAMES,
     RETIRED_TOOLS,
+    SETUP_COMMAND_TIMEOUT_SECONDS,
     SUPPORTED_CLIENTS,
     CliSpec,
     Finding,
@@ -53,7 +54,6 @@ from gardenia.releases import Release, fetch_release, held_release, read_release
 from gardenia.repo import extract_sibling_block, normalize_snippet, render_sibling_block, render_snippet_body
 from gardenia.snippets import BUILTIN_SNIPPETS
 
-SETUP_COMMAND_TIMEOUT_SECONDS = 300.0
 BROKER_PROBE_TIMEOUT_SECONDS = 30.0
 
 # The installers that put gardenia's CLI tools on a host, in the order they are consulted.
@@ -2073,11 +2073,15 @@ def setup_host(
     # then the component is skipped while nothing has been removed.
     preparations: dict[str, Callable[[], str | None]] = {}
 
-    def unusable(plugin: PluginSpec, release: Release, directory: Path) -> str | None:
+    def unusable(plugin: PluginSpec, release: Release, directory: Path, *, trial: bool = True) -> str | None:
         """Return why a checkout does not serve every client on this host that should have the plugin, or None."""
 
         for client in state["detected_clients"]:
-            problem = ADAPTERS[client].release_problem(directory, plugin.name) if client in plugin.clients else None
+            if client not in plugin.clients:
+                continue
+            problem = ADAPTERS[client].release_problem(directory, plugin.name)
+            if problem is None and trial:
+                problem = ADAPTERS[client].refusal(replace(plugin, source=str(directory)), effective_env)
             if problem is not None:
                 return (
                     f"release {release.tag} of {release.url} cannot be installed in {ADAPTERS[client].label} ({problem}). "
@@ -2097,11 +2101,11 @@ def setup_host(
         )
         return unfetched[plugin.name]
 
-    def obstacle(plugin: PluginSpec) -> str | None:
+    def obstacle(plugin: PluginSpec, trial: bool) -> str | None:
         if plugin.channel != RELEASE_CHANNEL:
             return source_problem(plugin.source, effective_env)
         # The host can have other clients than when a checkout was fetched.
-        return unfetched.get(plugin.name) or unusable(plugin, releases[plugin.name], checkouts / plugin.name)
+        return unfetched.get(plugin.name) or unusable(plugin, releases[plugin.name], checkouts / plugin.name, trial=trial)
 
     for plugin in config.plugins:
         if plugin.name not in releases:
@@ -2197,7 +2201,8 @@ def setup_host(
                 drifted = pinfo.get("from_release") is None or _channel_problem(plugin, pinfo, wanted) is not None
                 plugin = replace(plugin, source=str(checkouts / pkg))
             if wanted is not None or switch:
-                preparations[component] = partial(obstacle, plugin)
+                # A client that has the plugin from the checkout took it before.
+                preparations[component] = partial(obstacle, plugin, switch or not pinfo.get("installed"))
             # cli_ver predates step 1, so a CLI changed there always needs its linked plugins refreshed.
             # An installed copy that may still call a CLI removed below is refreshed first; a plugin-only one is not.
             record = retiring_plugins.get(pkg, {}).get(client)

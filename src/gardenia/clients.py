@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import tempfile
 from typing import Any, Mapping, Sequence
 
 from gardenia.models import (
@@ -22,6 +23,7 @@ from gardenia.models import (
     PlannedAction,
     PluginSpec,
     RELEASE_CHANNEL,
+    SETUP_COMMAND_TIMEOUT_SECONDS,
     classify_source,
     extract_version,
     run_cmd,
@@ -168,6 +170,9 @@ class ClientAdapter:
     # The files in which the client looks for a marketplace in a directory. The first one that is there counts. A client
     # without marketplaces has none.
     marketplace_files: tuple[str, ...] = ()
+    # The variables that name the directories where the client keeps its marketplaces and plugins. A client without them
+    # keeps an installed plugin when it refuses another copy, and has no marketplaces that setup could lose.
+    state_variables: tuple[str, ...] = ()
     # Whether the client refuses such a file when it does not name an owner.
     marketplace_needs_owner = False
 
@@ -375,9 +380,10 @@ class ClientAdapter:
         ]
 
     def release_problem(self, directory: Path, pkg: str) -> str | None:
-        """Return why the client cannot install a plugin from the checkout of its release, or None when it can.
+        """Return why the client would not install a plugin from the checkout of its release, or None.
 
-        The marketplace file has to name a directory of the checkout. Any other source has content of its own.
+        The marketplace file has to name a directory of the checkout. Any other source has content of its own, which the
+        client would install. What the client does not accept, refusal finds out.
         """
 
         # Unlike Path.is_file, this raises no error for a link whose target is too long.
@@ -405,6 +411,64 @@ class ClientAdapter:
         """Return the path that is the source of a marketplace entry. For any other source, raise or return no text."""
 
         raise NotImplementedError
+
+    def refusal(self, plugin: PluginSpec, env: Mapping[str, str]) -> str | None:
+        """Return why the client refuses to install a plugin from a directory, or None.
+
+        The client tries it, with temporary directories in the place of its own ones. So all of its rules count, and the
+        marketplaces and plugins of the user stay as they are.
+        """
+
+        if not self.state_variables:
+            return None
+        verdict = None
+        try:
+            # Codex warns about a home in the system's directory for temporary files.
+            with tempfile.TemporaryDirectory(prefix=".trial-", dir=Path(plugin.source).parent, ignore_cleanup_errors=True) as trial:
+                verdict = self._refusal_in(Path(trial), plugin, env)
+        except OSError:
+            pass
+        return verdict
+
+    def _refusal_in(self, trial: Path, plugin: PluginSpec, env: Mapping[str, str]) -> str | None:
+        places = [trial / variable for variable in self.state_variables]
+        for place in places:
+            place.mkdir()
+        env = {**env, **{place.name: str(place) for place in places}}
+
+        def refused(command: list[str]) -> str | None:
+            result = run_cmd(command, cwd=os.sep, env=env, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, errors="replace")
+            said = " ".join((result.stderr.strip() or result.stdout).split()) or f"exit code {result.returncode}"
+            for place in (plugin.source, *places):
+                said = said.replace(f"{place}/", "")
+            return None if result.ok else said
+
+        marker = "gardenia-trial-" + trial.name.removeprefix(".trial-")
+        empty = trial / "empty" / self.marketplace_files[0]
+        empty.parent.mkdir(parents=True)
+        empty.write_text(json.dumps({"name": marker, "owner": {"name": "gardenia"}, "plugins": []}), encoding="utf-8")
+        if not self._trial_marker(trial, places, marker, env):
+            return None
+        marketplace = [self.name, "plugin", "marketplace"]
+        if refused([*marketplace, "add", str(trial / "empty")]) is not None:
+            return None
+        for command in self._trial_commands(plugin):
+            problem = refused(command)
+            if problem is not None:
+                return problem
+        return None
+
+    def _trial_marker(self, trial: Path, places: list[Path], marker: str, env: Mapping[str, str]) -> bool:
+        raise NotImplementedError
+
+    def _marker_list(self, command: list[str], env: Mapping[str, str]) -> Any:
+        result = run_cmd(command, cwd=os.sep, env=env, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, errors="replace")
+        with contextlib.suppress(ValueError, TypeError):
+            return json.loads(result.stdout) if result.ok else None
+        return None
+
+    def _trial_commands(self, plugin: PluginSpec) -> list[list[str]]:
+        return [step.command for step in self.plan_plugin(plugin, {}, needs_refresh=False)[0] if step.command]
 
     def _entries_of(self, payload: Any) -> Any | None:
         entries = payload.get("plugins") if isinstance(payload, dict) else payload
@@ -505,7 +569,24 @@ class ClaudeAdapter(ClientAdapter):
     entry_shape = NAME_AT_MARKETPLACE
     entry_expected = "name@marketplace with no whitespace"
     marketplace_files = (".claude-plugin/marketplace.json",)
+    # The second one moves the plugins out of the first one's directory.
+    state_variables = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR")
     marketplace_needs_owner = True
+
+    def _trial_marker(self, trial: Path, places: list[Path], marker: str, env: Mapping[str, str]) -> bool:
+        identifier = f"marker@{marker}"
+        settings = places[0] / "settings.json"
+        installed = places[1] / "installed_plugins.json"
+        settings.write_text(json.dumps({"enabledPlugins": {identifier: True}}), encoding="utf-8")
+        installed.write_text(json.dumps({"version": 2, "plugins": {identifier: [
+            {"scope": "user", "installPath": str(trial / "absent"), "version": "0"}
+        ]}}), encoding="utf-8")
+        payload = self._marker_list([self.name, "plugin", "list", "--json"], env)
+        settings.unlink()
+        installed.unlink()
+        return isinstance(payload, list) and any(
+            isinstance(item, dict) and item.get("id") == identifier and item.get("enabled") is True for item in payload
+        )
 
     def _marketplaces(self, payload: Any) -> dict[str, Any]:
         return {item["name"]: item.get("path") for item in payload}
@@ -516,6 +597,22 @@ class ClaudeAdapter(ClientAdapter):
             return source
         root = marketplace["metadata"]["pluginRoot"]
         return f"./{root.removeprefix('./')}/{source}" if root and not root.startswith("/") else None
+
+    def _trial_commands(self, plugin: PluginSpec) -> list[list[str]]:
+        commands = super()._trial_commands(plugin)
+        marketplace = json.loads(Path(plugin.source, self.marketplace_files[0]).read_text(encoding="utf-8"))
+        documents = [marketplace]
+        for path in Path(plugin.source).rglob(".claude-plugin/plugin.json"):
+            with contextlib.suppress(OSError, ValueError):
+                documents.append(json.loads(path.read_text(encoding="utf-8")))
+        for document in documents:
+            entries = [document] if isinstance(document, dict) else []
+            if entries and isinstance(document.get("plugins"), list):
+                entries.extend(document["plugins"])
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("dependencies"):
+                    return commands[:1]
+        return commands
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:
         # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.
@@ -784,6 +881,15 @@ class CodexAdapter(ClientAdapter):
     list_args = ("plugin", "list", "--json", "--disable", "remote_plugin")
     list_fallback_args = ("plugin", "list", "--json")
     marketplace_files = (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json")
+    state_variables = ("CODEX_HOME",)
+
+    def _trial_marker(self, trial: Path, places: list[Path], marker: str, env: Mapping[str, str]) -> bool:
+        config = places[0] / "config.toml"
+        config.write_text(f'[marketplaces.{marker}]\nsource_type = "local"\nsource = {json.dumps(str(trial / "empty"))}\n', encoding="utf-8")
+        payload = self._marker_list([self.name, "plugin", "marketplace", "list", "--json"], env)
+        config.unlink()
+        rows = payload.get("marketplaces", []) if isinstance(payload, dict) else []
+        return isinstance(rows, list) and any(isinstance(item, dict) and item.get("name") == marker for item in rows)
 
     def _marketplaces(self, payload: Any) -> dict[str, Any]:
         return {item["name"]: (item.get("marketplaceSource") or {}).get("source") for item in payload["marketplaces"]}

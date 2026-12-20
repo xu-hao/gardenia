@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any, Callable
 from unittest import mock
 
@@ -17,6 +19,7 @@ from release_host import (
     PLUGIN_ID,
     SOURCE,
     ReleaseHost,
+    Refused,
     commit,
     git,
     make_repository,
@@ -724,7 +727,13 @@ def test_a_release_that_cannot_be_fetched_leaves_the_old_copy(new_host: NewHost,
 
 ELSEWHERE = {"source": "url", "url": "https://git.example.com/team/demo.git"}
 WITHOUT_OWNER = {"name": "demo", "plugins": [{"name": "demo", "source": "./plugins/demo"}]}
-NO_OWNER = f"its {CLAUDE_FILE} has no 'owner' with a 'name'"
+MANIFEST = "plugins/demo/.claude-plugin/plugin.json"
+# What the clients say themselves.
+WRONG_OWNER = f"Invalid schema: {CLAUDE_FILE} owner: Invalid input"
+WRONG_ROOT = "a bare name needs a relative metadata.pluginRoot"
+WRONG_MANIFEST = "plugin 'demo' has an invalid manifest file"
+WRONG_DEPENDENCIES = "dependencies: Invalid input"
+NOT_AVAILABLE = f"plugin '{PLUGIN_ID}' is not available for install"
 
 
 def publish(host: ReleaseHost, files: dict[str, Any]) -> None:
@@ -743,6 +752,12 @@ def bare_name(root: str) -> dict[str, Any]:
     """A marketplace file with a source that Claude Code looks up under this root."""
 
     return marketplace("demo", metadata={"pluginRoot": root})
+
+
+def entry(**fields: Any) -> dict[str, Any]:
+    """A marketplace file whose entry for the plugin has further fields."""
+
+    return {**marketplace(None), "plugins": [{"name": "demo", "source": "./plugins/demo", **fields}]}
 
 
 def no_directory(name: str) -> str:
@@ -769,9 +784,11 @@ def no_directory(name: str) -> str:
         ("claude", {CLAUDE_FILE: marketplace("./missing")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", name="other")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", plugin="other")}, no_directory(CLAUDE_FILE)),
-        ("claude", {CLAUDE_FILE: WITHOUT_OWNER}, NO_OWNER),
-        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner="team")}, NO_OWNER),
-        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": ""})}, NO_OWNER),
+        ("claude", {CLAUDE_FILE: WITHOUT_OWNER}, f"its {CLAUDE_FILE} has no 'owner' with a 'name'"),
+        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner="team")}, f"its {CLAUDE_FILE} has no 'owner' with a 'name'"),
+        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": ""})}, f"its {CLAUDE_FILE} has no 'owner' with a 'name'"),
+        ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": "x", "email": 5})}, WRONG_OWNER),
+        ("claude", {MANIFEST: "text"}, WRONG_MANIFEST),
         ("codex", {CODEX_FILE: None, CLAUDE_FILE: None}, f"it has no {CODEX_FILE}"),
         ("codex", {CODEX_FILE: marketplace(ELSEWHERE)}, no_directory(CODEX_FILE)),
         ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "./links/demo"})}, no_directory(CODEX_FILE)),
@@ -779,13 +796,15 @@ def no_directory(name: str) -> str:
         ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "./."})}, no_directory(CODEX_FILE)),
         ("codex", {CODEX_FILE: None, CLAUDE_FILE: marketplace(ELSEWHERE)}, no_directory(CLAUDE_FILE)),
         ("codex", {CODEX_FILE: None, CLAUDE_FILE: bare_name("./plugins")}, no_directory(CLAUDE_FILE)),
+        ("codex", {CODEX_FILE: entry(policy={"installation": "NOT_AVAILABLE"})}, NOT_AVAILABLE),
+        ("codex", {MANIFEST: "text"}, WRONG_MANIFEST),
     ],
 )
 def test_a_release_that_a_client_cannot_use_changes_nothing(
     new_host: NewHost, client: str, files: dict[str, Any], reason: str, state: Callable[[ReleaseHost], ReleaseHost]
 ) -> None:
     host = state(new_host(client))
-    before = (host.content, host.registered, host.saved)
+    before = (host.content, host.registered, dict(host.saved), host.checkout.exists() and (host.checkout / ".git/gardenia-release").read_text())
     publish(host, files)
 
     action = host.setup()[-1]
@@ -797,7 +816,7 @@ def test_a_release_that_a_client_cannot_use_changes_nothing(
         "set 'clients' in the plugin's [[plugins]] entry. Nothing was changed for it. Once that is fixed, run: gardenia host setup"
     )
     # The client still works with what it has, and another run says the same.
-    assert (host.content, host.registered, host.saved) == before
+    assert (host.content, host.registered, host.saved, host.checkout.exists() and (host.checkout / ".git/gardenia-release").read_text()) == before
     assert host.check()["clients"][client]["error"] is None
     assert host.setup()[-1]["description"] == action["description"]
 
@@ -824,15 +843,20 @@ def test_a_release_can_name_its_directory_in_every_documented_form(
     assert (host.code, host.changes, host.content) == (0, REFRESH[client], content)
 
 
-def test_a_release_has_to_serve_every_client_that_gets_the_plugin(new_host: NewHost) -> None:
+@pytest.mark.parametrize(
+    "file, problem",
+    [(None, f"it has no {CLAUDE_FILE}"), (marketplace("./", owner={"name": "x", "email": 5}), WRONG_OWNER)],
+    ids=["missing", "refused"],
+)
+def test_a_release_has_to_serve_every_client_that_gets_the_plugin(new_host: NewHost, file: Any, problem: str) -> None:
     host = on_release(new_host("codex"))
     host.add_command("claude")
-    commit(host.repository, "0.11.0", "v0.11.0", tag="v0.11.0", files={CLAUDE_FILE: None})
+    commit(host.repository, "0.11.0", "v0.11.0", tag="v0.11.0", files={CLAUDE_FILE: file})
 
     action = host.setup()[-1]
 
     assert (host.code, action["kind"], host.changes, host.content) == (0, "skip", [], "v0.10.0")
-    reason = f"cannot be installed in Claude Code (it has no {CLAUDE_FILE})"
+    reason = f"cannot be installed in Claude Code ({problem})"
     assert reason in action["description"]
 
     # What the reason says helps.
@@ -870,6 +894,74 @@ def test_a_marketplace_file_that_cannot_be_looked_up_is_missing(new_host: NewHos
 
     assert (host.code, action["kind"], host.content) == (0, "skip", "v0.11.0")
     assert f"cannot be installed in Claude Code (it has no {CLAUDE_FILE})" in action["description"]
+
+
+@pytest.mark.parametrize(
+    "client, variable",
+    [
+        ("claude", None),
+        ("claude", "CLAUDE_CONFIG_DIR"),
+        ("claude", "CLAUDE_CODE_PLUGIN_CACHE_DIR"),
+        ("codex", None),
+        ("codex", "CODEX_HOME"),
+    ],
+)
+def test_a_client_tries_a_release_away_from_what_the_user_has(new_host: NewHost, client: str, variable: str | None) -> None:
+    host = new_host(client)
+    if variable is not None:
+        host.env[variable] = str(host.root / "own")
+    on_release(host, "v0.9.0")
+
+    host.setup()
+
+    assert (host.code, host.changes, host.content) == (0, REFRESH[client], "v0.10.0")
+    [(directory, trial)] = host.trials.items()
+    assert trial.changes[-1:] == INSTALL[client]
+    assert (directory.exists(), os.listdir(host.checkout.parent)) == (False, ["demo"])
+
+    # A checkout that the client uses already has been tried.
+    host.setup("--upgrade")
+    assert (host.code, host.changes[-len(REFRESH[client]) :], host.trials) == (0, REFRESH[client], {})
+
+
+@pytest.mark.parametrize("client", ["claude", "codex"])
+@pytest.mark.parametrize("steps", [INSTALL], ids=["the-plugin"])
+def test_a_client_that_is_new_to_a_checkout_tries_it_before_anything_is_removed(
+    new_host: NewHost, client: str, steps: dict[str, Any]
+) -> None:
+    host = on_release(new_host(client))
+    on_default_branch(host)
+    host.trial_faults["".join(steps[client])] = 1
+
+    action = host.setup()[-1]
+
+    assert (host.code, action["kind"], host.changes, host.content) == (0, "skip", [], "main")
+    assert (host.saved, host.git_log) == ({PLUGIN_ID: "options"}, [f"git ls-remote --tags {URL}"])
+    assert "(the test made this command fail)" in action["description"]
+    settle(host)
+    assert host.content == "v0.10.0"
+
+
+def test_a_release_that_cannot_be_tried_uses_existing_checks(new_host: NewHost) -> None:
+    host = on_release(new_host())
+    on_default_branch(host)
+    with mock.patch.object(tempfile, "TemporaryDirectory", side_effect=OSError("no space left")):
+        host.setup()
+    assert host.content == "v0.10.0"
+
+
+@pytest.mark.parametrize("needed", ["helper@other", {"name": "helper", "marketplace": "other"}])
+def test_a_release_can_depend_on_a_plugin_that_only_the_user_has(new_host: NewHost, needed: Any) -> None:
+    host = on_default_branch(new_host())
+    other = host.root / "other" / CLAUDE_FILE
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps(marketplace("./", name="other", plugin="helper")), encoding="utf-8")
+    host.by_hand(f"claude plugin marketplace add {host.root / 'other'}")
+    publish(host, {CLAUDE_FILE: entry(dependencies=[needed])})
+
+    host.setup()
+
+    assert (host.code, host.changes, host.content) == (0, [*REMOVE["claude"], *install("claude")], "v0.11.0")
 
 
 @pytest.mark.parametrize("local", [True, False])
@@ -1219,3 +1311,122 @@ def test_cli_install_keeps_the_callers_directory_and_plugin_steps_use_root(
     assert cli_installs == [str(host.cwd)]
     assert plugin_steps and set(plugin_steps) == {"/"}
     assert host.copy is not None and host.copy["enabled"] is True
+
+@pytest.mark.parametrize("client,variables", [
+    ("claude", ["CLAUDE_CONFIG_DIR"]),
+    ("claude", ["CLAUDE_CODE_PLUGIN_CACHE_DIR"]),
+    ("claude", ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR"]),
+    ("codex", ["CODEX_HOME"]),
+])
+def test_redirected_client_is_not_probed(new_host: NewHost, client: str, variables: list[str]) -> None:
+    host = new_host(client)
+    host.wrapper = {variable: str(host.root / variable) for variable in variables}
+    host.setup()
+    assert host.changes == install(client)
+    assert host.content == "v0.10.0"
+
+
+def test_refused_control_does_not_reject_release(new_host: NewHost) -> None:
+    host = new_host()
+    host.trial_faults["claude plugin marketplace add"] = 1
+    host.setup()
+    assert host.content == "v0.10.0"
+
+
+def test_transitive_external_dependency_is_not_tried_in_empty_home(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    other = host.root / "other" / CLAUDE_FILE
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps(marketplace("./", name="other", plugin="helper")), encoding="utf-8")
+    host.by_hand(f"claude plugin marketplace add {host.root / 'other'}")
+    catalog = entry(dependencies=["mid"])
+    catalog["plugins"].append({"name": "mid", "source": "./plugins/demo", "dependencies": ["helper@other"]})
+    publish(host, {CLAUDE_FILE: catalog})
+    host.setup()
+    assert host.content == "v0.11.0"
+
+
+@pytest.mark.parametrize("file", [WITHOUT_OWNER, bare_name("/plugins")])
+def test_fallback_keeps_main_release_checks(new_host: NewHost, file: Any) -> None:
+    host = on_default_branch(new_host())
+    host.wrapper = {"CLAUDE_CONFIG_DIR": str(host.root / "fixed")}
+    publish(host, {CLAUDE_FILE: file})
+    assert host.setup()[-1]["kind"] == "skip"
+    assert host.saved == {PLUGIN_ID: "options"}
+
+
+def test_control_name_does_not_collide_with_release(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path / "source", "v0.9.0", "v0.10.0", name="gardenia-trial")
+    root = tmp_path / "host"
+    root.mkdir()
+    host = ReleaseHost(root, repository, "codex")
+    host.plugin = "gardenia-trial"
+    config = host.home / ".config/gardenia/config.toml"
+    config.write_text(config.read_text().replace('name = "demo"', 'name = "gardenia-trial"'))
+    host.setup()
+    assert host.code == 0 and host.content == "v0.10.0"
+
+
+def test_external_dependency_in_manifest_is_not_tried_in_empty_home(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    host.trial_faults["claude plugin install"] = 1
+    manifest = {"name": "demo", "version": "0.11.0", "dependencies": ["helper@other"], "plugins": []}
+    publish(host, {"plugins/demo/.claude-plugin/plugin.json": manifest})
+    host.setup()
+    assert host.content == "v0.11.0"
+
+
+def test_cleanup_error_does_not_erase_a_client_refusal(new_host: NewHost) -> None:
+    host = on_release(new_host())
+    before = (host.content, dict(host.saved), (host.checkout / ".git/gardenia-release").read_text())
+    publish(host, {CLAUDE_FILE: marketplace("./plugins/demo", owner={"name": "x", "email": 5})})
+    original = tempfile.TemporaryDirectory._rmtree
+
+    def cleanup(name: str, **kwargs: Any) -> None:
+        original(name, **kwargs)
+        if Path(name).name.startswith(".trial-"):
+            raise OSError("Directory not empty")
+
+    with mock.patch.object(tempfile.TemporaryDirectory, "_rmtree", side_effect=cleanup):
+        action = host.setup()[-1]
+
+    assert action["kind"] == "skip" and WRONG_OWNER in action["description"]
+    assert host.changes == []
+    assert (host.content, host.saved, (host.checkout / ".git/gardenia-release").read_text()) == before
+
+
+def test_final_checkout_refusal_keeps_working_plugin(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    before = (host.content, host.registered, dict(host.saved))
+    original = ReleaseHost._add_marketplace
+
+    def add(client: ReleaseHost, source: str) -> None:
+        if Path(source) == host.checkout:
+            raise Refused("the final directory is blocked")
+        original(client, source)
+
+    with mock.patch.object(ReleaseHost, "_add_marketplace", add):
+        action = host.setup()[-1]
+
+    assert action["kind"] == "skip" and "the final directory is blocked" in action["description"]
+    assert host.changes == []
+    assert (host.content, host.registered, host.saved) == before
+
+
+def test_same_marketplace_dependency_needs_user_client(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    host.trial_faults["claude plugin install"] = 1
+    catalog = entry(dependencies=["helper"])
+    catalog["plugins"].append({"name": "helper", "source": "./plugins/demo"})
+    publish(host, {CLAUDE_FILE: catalog})
+    host.setup()
+    assert host.code == 0 and host.content == "v0.11.0"
+
+
+def test_a_missing_dependency_can_fail_after_the_switch(new_host: NewHost) -> None:
+    host = on_default_branch(new_host())
+    publish(host, {CLAUDE_FILE: entry(dependencies=["gone"])})
+    action = host.setup()[-1]
+    assert host.code == 1 and action["status"] == "failed"
+    assert "plugin 'gone' was not found" in action["stderr"]
+    assert host.saved == {}
