@@ -315,6 +315,8 @@ class ReleaseHost:
         if isinstance(source, dict) and source["source"] != "local":
             return self._clone(source["url"])
         path = source if isinstance(source, str) else source["path"]
+        if {".", ".."} & {*path.split("/")[1:]}:
+            raise Refused(f"the path of plugin '{name}' does not stay inside marketplace '{marketplace_name}'")
         return directory / ("" if path.startswith(".") else catalog["metadata"]["pluginRoot"]) / path
 
     def _loaded_from(self, copy: dict[str, Any]) -> Path:

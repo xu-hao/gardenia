@@ -383,12 +383,15 @@ class ClientAdapter:
         name = next((name for name in self.marketplace_files if (directory / name).is_file()), None)
         if name is None:
             return f"it has no {self.marketplace_files[0]}" if self.marketplace_files else None
-        with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError):
+        # Before Python 3.13, links that lead in a circle are a RuntimeError.
+        with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError):
             marketplace = json.loads((directory / name).read_text(encoding="utf-8"))
             [source] = [entry["source"] for entry in marketplace["plugins"] if entry["name"] == pkg]
             path = self._entry_path(marketplace, source)
+            start, *steps = path.split("/")
             folder = (directory / path).resolve()
-            inside = path.startswith(".") and folder.is_relative_to(directory.resolve())
+            # The clients refuse a path that does not start with ./ and one with a further . or .. in it.
+            inside = start == "." and not {".", ".."} & {*steps} and folder.is_relative_to(directory.resolve())
             if marketplace["name"] == pkg and inside and folder.is_dir():
                 return None
         return f"its {name} names no directory of the release for {pkg}@{pkg}"
@@ -503,7 +506,7 @@ class ClaudeAdapter(ClientAdapter):
 
     def _entry_path(self, marketplace: Any, source: Any) -> Any:
         # A name without ./ is a directory under pluginRoot.
-        return source if source.startswith(".") else f"./{marketplace['metadata']['pluginRoot']}/{source}"
+        return source if source.startswith(".") else f"./{marketplace['metadata']['pluginRoot'].removeprefix('./')}/{source}"
 
     def _named(self, entries: list[Any], pkg: str) -> list[Any]:
         # The removal guard counts a copy whose name differs only in case; refresh and state stay exact.

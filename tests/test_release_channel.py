@@ -717,11 +717,12 @@ ELSEWHERE = {"source": "url", "url": "https://git.example.com/team/demo.git"}
 
 
 def publish(host: ReleaseHost, files: dict[str, Any]) -> None:
-    """Release v0.11.0 with the plugin in plugins/demo, these marketplace files, and a link to a plugin outside."""
+    """Release v0.11.0 with the plugin in plugins/demo, these marketplace files, and links that lead out and nowhere."""
 
     outside = make_repository(host.root / "git/git.example.com/team/demo.git", "v0.11.0", prefix="other-")
     (host.repository / "links").mkdir()
     (host.repository / "links/demo").symlink_to(outside)
+    (host.repository / "links/loop").symlink_to("loop")
     commit(host.repository, "0.11.0", "v0.11.0", tag="v0.11.0", folder="plugins/demo", files=files)
 
 
@@ -746,7 +747,10 @@ def no_directory(name: str) -> str:
         ("claude", {CLAUDE_FILE: marketplace("demo")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: bare_name("./links")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./links/demo")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./links/loop")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./../demo")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./links/../plugins/demo")}, no_directory(CLAUDE_FILE)),
+        ("claude", {CLAUDE_FILE: marketplace("./.")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./missing")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", name="other")}, no_directory(CLAUDE_FILE)),
         ("claude", {CLAUDE_FILE: marketplace("./plugins/demo", plugin="other")}, no_directory(CLAUDE_FILE)),
@@ -754,6 +758,7 @@ def no_directory(name: str) -> str:
         ("codex", {CODEX_FILE: marketplace(ELSEWHERE)}, no_directory(CODEX_FILE)),
         ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "./links/demo"})}, no_directory(CODEX_FILE)),
         ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "plugins/demo"})}, no_directory(CODEX_FILE)),
+        ("codex", {CODEX_FILE: marketplace({"source": "local", "path": "./."})}, no_directory(CODEX_FILE)),
         ("codex", {CODEX_FILE: None, CLAUDE_FILE: marketplace(ELSEWHERE)}, no_directory(CLAUDE_FILE)),
         ("codex", {CODEX_FILE: None, CLAUDE_FILE: bare_name("./plugins")}, no_directory(CLAUDE_FILE)),
     ],
@@ -783,6 +788,7 @@ def test_a_release_that_a_client_cannot_use_changes_nothing(
     "client, files, content",
     [
         ("claude", {CLAUDE_FILE: bare_name("./plugins")}, "v0.11.0"),
+        ("claude", {CLAUDE_FILE: bare_name("plugins")}, "v0.11.0"),
         ("claude", {CLAUDE_FILE: marketplace(".")}, "main"),  # What the root of the repository has.
         ("codex", {CODEX_FILE: marketplace("./plugins/demo")}, "v0.11.0"),
         ("codex", {CODEX_FILE: None}, "v0.11.0"),
