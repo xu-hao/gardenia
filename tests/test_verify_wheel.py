@@ -1,0 +1,130 @@
+"""`scripts/verify-wheel.py` judges the archives in `dist/` against the checkout that it runs in."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+import pytest
+
+from conftest import make_isolated_env
+import gardenia
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "verify-wheel.py"
+# The files whose presence the script checks in the sdist, besides src/gardenia/__init__.py.
+SDIST_FILES = (
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "AGENTS.md",
+    "gardenia.toml",
+    "pyproject.toml",
+    "docs/assets/gardenia.svg",
+    "tests/conftest.py",
+)
+
+
+def _record_hash(data: bytes) -> str:
+    return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+
+
+def make_checkout(tmp_path: Path, version: str, *, private: str | None = None) -> Path:
+    """Write a checkout of gardenia at `version`, with the sdist and wheel that a build of it makes in `dist/`.
+
+    Everyone can read every member of both archives, except where `private` says: `"wheel"` and `"sdist"` give the
+    files of that archive mode 0600, and `"sdist directory"` gives the sdist's top directory mode 0700.
+    """
+
+    checkout = tmp_path / "checkout"
+    package = checkout / "src" / "gardenia"
+    package.mkdir(parents=True)
+    modules: dict[str, bytes] = {}
+    for source in sorted((ROOT / "src" / "gardenia").glob("*.py")):
+        text = source.read_text(encoding="utf-8")
+        if source.name == "__init__.py":
+            text, count = re.subn(r'^__version__ = ".*"$', f'__version__ = "{version}"', text, flags=re.MULTILINE)
+            assert count == 1
+        (package / source.name).write_text(text, encoding="utf-8")
+        modules[f"gardenia/{source.name}"] = text.encode("utf-8")
+
+    dist = checkout / "dist"
+    dist.mkdir()
+    dist_info = f"gardenia-{version}.dist-info"
+    files = dict(modules)
+    files[f"{dist_info}/METADATA"] = f"Metadata-Version: 2.4\nName: gardenia\nVersion: {version}\n".encode("utf-8")
+    files[f"{dist_info}/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    files[f"{dist_info}/entry_points.txt"] = b"[console_scripts]\ngardenia = gardenia.cli:main\n"
+    record = "".join(f"{name},{_record_hash(data)},{len(data)}\n" for name, data in files.items())
+    files[f"{dist_info}/RECORD"] = f"{record}{dist_info}/RECORD,,\n".encode("utf-8")
+    wheel_mode = 0o600 if private == "wheel" else 0o644
+    with zipfile.ZipFile(dist / f"gardenia-{version}-py3-none-any.whl", "w") as wheel:
+        for name, data in files.items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (0o100000 | wheel_mode) << 16
+            wheel.writestr(info, data)
+
+    top = f"gardenia-{version}"
+    sdist_mode = 0o600 if private == "sdist" else 0o644
+    with tarfile.open(dist / f"{top}.tar.gz", "w:gz") as sdist:
+        directory = tarfile.TarInfo(top)
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o700 if private == "sdist directory" else 0o755
+        sdist.addfile(directory)
+        members = {name: (ROOT / name).read_bytes() for name in SDIST_FILES}
+        members["src/gardenia/__init__.py"] = modules["gardenia/__init__.py"]
+        for name, data in members.items():
+            info = tarfile.TarInfo(f"{top}/{name}")
+            info.size = len(data)
+            info.mode = sdist_mode
+            sdist.addfile(info, io.BytesIO(data))
+    return checkout
+
+
+def run_check(checkout: Path, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    env, _home, _bin_dir = make_isolated_env(tmp_path)
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PIP_NO_INDEX"] = "1"
+    return subprocess.run([sys.executable, str(SCRIPT)], cwd=checkout, env=env, capture_output=True, text=True)
+
+
+def test_expects_the_version_of_the_checkout_that_it_runs_in(tmp_path: Path) -> None:
+    """The version comes from the checkout, not from the gardenia installed in the Python that runs the check."""
+
+    checkout = make_checkout(tmp_path, "9.9.9")
+
+    result = run_check(checkout, tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == "Verified gardenia 9.9.9 sdist and clean installed wheel"
+
+
+@pytest.mark.parametrize(
+    ("private", "archive", "member"),
+    [
+        ("wheel", "gardenia-{v}-py3-none-any.whl", "gardenia/cli.py (0600)"),
+        ("sdist", "gardenia-{v}.tar.gz", "gardenia-{v}/README.md (0600)"),
+        ("sdist directory", "gardenia-{v}.tar.gz", "gardenia-{v} (0700)"),
+    ],
+    ids=["wheel", "sdist", "sdist directory"],
+)
+def test_refuses_an_archive_with_files_that_others_cannot_read(
+    tmp_path: Path, private: str, archive: str, member: str
+) -> None:
+    version = gardenia.__version__
+    checkout = make_checkout(tmp_path, version, private=private)
+
+    result = run_check(checkout, tmp_path)
+
+    assert result.returncode != 0, result.stdout
+    refusal = f"Files in dist/{archive.format(v=version)} that others cannot read: "
+    lines = [line for line in result.stderr.splitlines() if refusal in line]
+    assert len(lines) == 1, result.stderr
+    assert member.format(v=version) in lines[0].split(refusal, 1)[1].split(", ")

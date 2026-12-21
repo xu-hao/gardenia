@@ -29,9 +29,11 @@ agc run --label "Gardenia validation" -- bash scripts/check
    CLI shims, and temporary Git repositories — never touching real `~/.codex` or `CODEX_HOME`,
    `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`).
 2. `python -m build` (sdist and wheel).
-3. `python scripts/verify-wheel.py` (inspecting metadata, entry point, clean wheel
-   contents, and executing `gardenia --version` and `gardenia repo render` from an
-   isolated temporary virtual environment).
+3. `python scripts/verify-wheel.py` (checking both archives against the version in the
+   checkout's `src/gardenia/__init__.py`, refusing any file in them that others cannot
+   read, inspecting metadata, entry point, clean wheel contents, and executing
+   `gardenia --version` and `gardenia repo render` from an isolated temporary virtual
+   environment).
 4. `python -m sphinx -W --keep-going -b html docs docs/_build/html` (strict warning-free
    Read the Docs build).
 

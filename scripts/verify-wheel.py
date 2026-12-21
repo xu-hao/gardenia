@@ -1,8 +1,8 @@
-"""Verify built gardenia distributions at the packaging boundary."""
+"""Verify the gardenia distributions in dist/ against the checkout in the current directory."""
 
 from __future__ import annotations
 
-from importlib.metadata import version
+import ast
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +11,31 @@ import tarfile
 import tempfile
 import zipfile
 
-expected = version("gardenia")
+
+def checkout_version() -> str:
+    """Return `__version__` from src/gardenia/__init__.py, the version that a build of this checkout stamps."""
+
+    init = Path("src/gardenia/__init__.py")
+    for node in ast.parse(init.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and [getattr(target, "id", None) for target in node.targets] == ["__version__"]:
+            value = ast.literal_eval(node.value)
+            assert isinstance(value, str), f"__version__ in {init} is not a string"
+            return value
+    raise AssertionError(f"No __version__ in {init}")
+
+
+def unreadable(members: list[tuple[str, int, bool]]) -> list[str]:
+    """Name, with its mode, each archive member that others cannot read; a directory also needs search permission."""
+
+    named = []
+    for name, mode, is_dir in members:
+        needed = 0o005 if is_dir else 0o004
+        if mode & needed != needed:
+            named.append(f"{name} ({mode & 0o7777:04o})")
+    return named
+
+
+expected = checkout_version()
 wheel = Path("dist") / f"gardenia-{expected}-py3-none-any.whl"
 sdist = Path("dist") / f"gardenia-{expected}.tar.gz"
 
@@ -19,6 +43,8 @@ assert wheel.is_file(), f"Missing wheel: {wheel}"
 assert sdist.is_file(), f"Missing sdist: {sdist}"
 
 with zipfile.ZipFile(wheel) as archive:
+    private = unreadable([(info.filename, info.external_attr >> 16, info.is_dir()) for info in archive.infolist()])
+    assert not private, f"Files in {wheel} that others cannot read: {', '.join(private)}"
     names = archive.namelist()
     for mod in (
         "__init__.py",
@@ -54,6 +80,8 @@ with zipfile.ZipFile(wheel) as archive:
     assert script_lines == ["gardenia = gardenia.cli:main"], f"Unexpected console scripts: {script_lines}"
 
 with tarfile.open(sdist) as archive:
+    private = unreadable([(member.name, member.mode, member.isdir()) for member in archive.getmembers()])
+    assert not private, f"Files in {sdist} that others cannot read: {', '.join(private)}"
     sdist_names = set(archive.getnames())
     for required in (
         f"gardenia-{expected}/README.md",
