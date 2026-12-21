@@ -2095,3 +2095,30 @@ def test_repos_upgrade_package_agrein_refreshes_policy_unless_declared_dependenc
     assert any(call[:2] == ["pip", "install"] and call[-2:] == ["--upgrade", package] for call in uv_calls)
     assert gate_marker.read_text(encoding="utf-8") == "ran\n"
     _assert_no_upgrade_leftovers(tmp_path, env, [host_tool_repo, dep_repo])
+
+
+def test_repos_upgrade_direct_gate_preserves_venv_path_when_profile_resets_path(tmp_path: Path) -> None:
+    """Direct gates run without sourcing login profiles that reset PATH (as Debian's /etc/profile does)."""
+
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    _ensure_bash_in_bin(bin_dir)
+    _install_venv_uv_shim(bin_dir, tmp_path / "uv.jsonl")
+    (home / ".profile").write_text('export PATH="/usr/bin:/bin"\n', encoding="utf-8")
+
+    repo, _ = _init_repo_with_bare_origin(
+        tmp_path,
+        "profile-reset-repo",
+        env,
+        gate_body='#!/usr/bin/env bash\nset -euo pipefail\ntest "$(venv-tool)" = "venv-active"\n',
+        tools="agrein,agroute",
+        extra_files={
+            "pyproject.toml": (
+                '[project]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[project.optional-dependencies]\ntest = ["pytest"]\n'
+            ),
+        },
+    )
+
+    res = _run_upgrade(tmp_path, env, [repo])["profile-reset-repo"]
+    assert res["status"] == "up_to_date"
+    _assert_no_upgrade_leftovers(tmp_path, env, [repo])

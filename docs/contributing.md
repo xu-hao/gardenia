@@ -14,10 +14,14 @@ uv pip install --python /var/tmp/agrein-gardenia-N-venv/bin/python -e '.[test,do
 ```
 
 Run the full validation gate through `agcoord` on Linux. Use `agc repo-config` to
-verify the repository's `agcoord.toml` defaults. Checks and landings run locally with
-4 CPUs and 4 GiB of memory. A check can request tmpfs with `--resource tmpfs=<bytes>`,
-using the configured memory claim and default inode allowance. Pass the command
-explicitly to `agc run`:
+verify the repository's `agcoord.toml` defaults. Default claims are 4 CPUs and 4 GiB of
+memory. `.agcoord/overflow.json` and `.agcoord/Dockerfile` declare the Python 3.12
+toolchain image (with `git` and the `test`, `docs`, and build dependencies from
+`pyproject.toml` and `docs/requirements.txt`) so portable `agc run` checks can overflow
+without a host virtual environment, while `[gate]` keeps `no_overflow = true` so landings
+stay local. A check can request tmpfs with `--resource tmpfs=<bytes>`, using the
+configured memory claim and default inode allowance. Pass the command explicitly to
+`agc run`:
 
 ```sh
 agc run --label "Gardenia validation" -- bash scripts/check
