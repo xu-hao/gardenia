@@ -2,6 +2,10 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- The sdist and wheel are built with `flit_core`, which gives every file in them mode 0644, or 0755 for an executable script, whatever the umask and file modes of the build. With setuptools, a build with umask 077 made files that only their owner could read. The sdist no longer contains `MANIFEST.in`, `setup.cfg`, or `src/gardenia.egg-info/`, and the wheel has no `top_level.txt` (#100).
+
 ## 0.7.1 — 2026-12-21
 
 - Release trials can catch malformed Claude Code dependencies before replacing a working plugin, and final-directory refusals name the release actually fetched (#95).

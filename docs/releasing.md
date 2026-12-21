@@ -5,8 +5,10 @@ name are all `gardenia`. `gardenia` has zero third-party runtime dependencies
 (`dependencies = []`, Python 3.11+ standard library only).
 
 The single version source of truth is `src/gardenia/__init__.py` (`__version__`).
-`pyproject.toml` reads it dynamically via `setuptools`, `gardenia --version` prints it,
-and Sphinx reads the installed distribution version.
+`flit_core` reads it when it builds the sdist and wheel, `gardenia --version` prints it,
+and Sphinx reads the installed distribution version. `flit_core` gives every file in both
+archives mode 0644, or 0755 when its owner can run it, whatever the umask and file modes of
+the checkout that builds them.
 
 ## Release checklist
 
@@ -20,11 +22,16 @@ and Sphinx reads the installed distribution version.
 3. Land the exact release commit through `agc land` with `bash scripts/check` as its
    gate. The gate runs the full hermetic test suite, builds wheel and sdist archives,
    verifies the wheel in a clean temporary virtual environment via
-   `scripts/verify-wheel.py`, and builds Sphinx docs with `-W`.
+   `scripts/verify-wheel.py`, and builds Sphinx docs with `-W`. The script expects the
+   version in `src/gardenia/__init__.py` of the checkout where it runs, whatever version of
+   `gardenia` the running Python has installed, and refuses an archive with a file that
+   others cannot read.
 4. Create an annotated tag `vX.Y.Z` and GitHub release only when explicitly requested.
-5. Never upload a distribution to PyPI unless the owner explicitly authorizes that exact
-   upload. Permission to implement, test, commit, push, merge, tag, or create a GitHub
-   release does not authorize a PyPI upload.
+5. Build the files to upload with `python -m build` in a clean checkout of the tag, and
+   check them there with `python scripts/verify-wheel.py`. Never upload a distribution to
+   PyPI unless the owner explicitly authorizes that exact upload. Permission to implement,
+   test, commit, push, merge, tag, or create a GitHub release does not authorize a PyPI
+   upload.
 
 ## What a plugin's release tag does
 
