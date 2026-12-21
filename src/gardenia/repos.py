@@ -1856,7 +1856,7 @@ def _execute_single_repo_upgrade(
                 ]
             else:
                 bash_exe = shutil.which("bash", path=gate_env.get("PATH")) or shutil.which("bash") or "/bin/bash"
-                gate_cmd = [bash_exe, "-lc", profile.gate]
+                gate_cmd = [bash_exe, "-c", profile.gate]
 
             gate_res = run_cmd(gate_cmd, cwd=wt_dir, timeout=gate_timeout, env=gate_env)
 

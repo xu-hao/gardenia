@@ -126,17 +126,47 @@ def test_gardenia_svg_monochrome_and_provenance_checksum() -> None:
     assert digest in readme_path.read_text(encoding="utf-8")
 
 
+_NON_GIT_IGNORED_DIRS = frozenset({".git", "__pycache__", ".eggs", "build", "dist", ".pytest_cache"})
+
+
 def _copy_working_tree(source: Path, destination: Path, env: dict[str, str]) -> None:
     """Copy what a fresh checkout of the working tree holds: tracked and untracked but not ignored files."""
 
-    listed = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    in_git = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
         cwd=source,
         env=env,
         capture_output=True,
-        check=True,
-    ).stdout.decode("utf-8")
-    for name in sorted(set(filter(None, listed.split("\0")))):
+        text=True,
+    )
+    if in_git.returncode == 0 and in_git.stdout.strip() == "true":
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=source,
+            env=env,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8")
+        rel_paths = sorted(set(filter(None, listed.split("\0"))))
+    else:
+        # Overflow containers and unpacked images omit .git and already exclude ignored files,
+        # while pytest adds caches inside the checkout as it runs.
+        rel_paths = []
+        for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+            rel_dir = Path(dirpath).relative_to(source)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in _NON_GIT_IGNORED_DIRS
+                and not d.endswith(".egg-info")
+                and not d.startswith(".venv")
+                and not (rel_dir == Path("docs") and d == "_build")
+            )
+            for name in sorted(filenames):
+                if name.endswith((".pyc", ".pyo", ".pyd")):
+                    continue
+                rel_paths.append(str(rel_dir / name) if rel_dir != Path(".") else name)
+    for name in rel_paths:
         origin = source / name
         if origin.is_dir() and not origin.is_symlink():
             continue  # a submodule
@@ -174,3 +204,34 @@ def test_repository_dogfoods_gardenia_cleanly(tmp_path: Path) -> None:
         HostInventory(env),
         repo_root=repo_root,
     ) == []
+
+
+def test_copy_working_tree_handles_checkout_without_git_dir(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    source = tmp_path / "no-git-src"
+    (source / "docs" / "_build").mkdir(parents=True)
+    (source / "docs" / "index.md").write_text("# Index\n", encoding="utf-8")
+    (source / "docs" / "_build" / "out.html").write_text("ignored\n", encoding="utf-8")
+    (source / ".pytest_cache").mkdir()
+    (source / ".pytest_cache" / "README.md").write_text("ignored\n", encoding="utf-8")
+    (source / "__pycache__").mkdir()
+    (source / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"ignored")
+    (source / "demo.egg-info").mkdir()
+    (source / "demo.egg-info" / "PKG-INFO").write_text("ignored\n", encoding="utf-8")
+    (source / "AGENTS.md").write_text("rules\n", encoding="utf-8")
+    (source / "CLAUDE.md").symlink_to("AGENTS.md")
+    (source / "stray.pyc").write_bytes(b"ignored")
+
+    destination = tmp_path / "dest"
+    destination.mkdir()
+    _copy_working_tree(source, destination, env)
+
+    assert (destination / "AGENTS.md").read_text(encoding="utf-8") == "rules\n"
+    assert (destination / "CLAUDE.md").is_symlink()
+    assert os.readlink(destination / "CLAUDE.md") == "AGENTS.md"
+    assert (destination / "docs" / "index.md").is_file()
+    assert not (destination / "docs" / "_build").exists()
+    assert not (destination / ".pytest_cache").exists()
+    assert not (destination / "__pycache__").exists()
+    assert not (destination / "demo.egg-info").exists()
+    assert not (destination / "stray.pyc").exists()

@@ -1,0 +1,5 @@
+*
+!pyproject.toml
+!docs
+docs/*
+!docs/requirements.txt
