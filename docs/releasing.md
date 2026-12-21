@@ -6,9 +6,9 @@ name are all `gardenia`. `gardenia` has zero third-party runtime dependencies
 
 The single version source of truth is `src/gardenia/__init__.py` (`__version__`).
 `flit_core` reads it when it builds the sdist and wheel, `gardenia --version` prints it,
-and Sphinx reads the installed distribution version. `flit_core` gives every file in both
-archives mode 0644, or 0755 when its owner can run it, whatever the umask and file modes of
-the checkout that builds them.
+and `docs/conf.py` reads it from the same file for the Sphinx docs. `flit_core` gives
+every file in both archives mode 0644, or 0755 when its owner can run it, whatever the
+umask and file modes of the checkout that builds them.
 
 ## Release checklist
 
