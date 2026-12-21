@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import os
 from pathlib import Path
 import subprocess
@@ -74,10 +75,12 @@ with zipfile.ZipFile(wheel) as archive:
     ]
     assert runtime_deps == [], f"gardenia must have zero runtime dependencies: {runtime_deps}"
 
-    entrypoints = archive.read(f"gardenia-{expected}.dist-info/entry_points.txt").decode("utf-8")
-    assert "gardenia = gardenia.cli:main" in entrypoints
-    script_lines = [line.strip() for line in entrypoints.splitlines() if "=" in line]
-    assert script_lines == ["gardenia = gardenia.cli:main"], f"Unexpected console scripts: {script_lines}"
+    # The entry points specification reads entry_points.txt as configparser does, with "=" as the only delimiter.
+    entry_points = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+    entry_points.optionxform = str
+    entry_points.read_string(archive.read(f"gardenia-{expected}.dist-info/entry_points.txt").decode("utf-8"))
+    groups = {group: dict(entry_points[group]) for group in entry_points.sections()}
+    assert groups == {"console_scripts": {"gardenia": "gardenia.cli:main"}}, f"Unexpected entry points: {groups}"
 
 with tarfile.open(sdist) as archive:
     private = unreadable([(member.name, member.mode, member.isdir()) for member in archive.getmembers()])

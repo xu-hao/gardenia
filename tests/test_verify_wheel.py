@@ -61,7 +61,7 @@ def make_checkout(tmp_path: Path, version: str, *, private: str | None = None) -
     files = dict(modules)
     files[f"{dist_info}/METADATA"] = f"Metadata-Version: 2.4\nName: gardenia\nVersion: {version}\n".encode("utf-8")
     files[f"{dist_info}/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-    files[f"{dist_info}/entry_points.txt"] = b"[console_scripts]\ngardenia = gardenia.cli:main\n"
+    files[f"{dist_info}/entry_points.txt"] = b"[console_scripts]\ngardenia=gardenia.cli:main\n"
     record = "".join(f"{name},{_record_hash(data)},{len(data)}\n" for name, data in files.items())
     files[f"{dist_info}/RECORD"] = f"{record}{dist_info}/RECORD,,\n".encode("utf-8")
     wheel_mode = 0o600 if private == "wheel" else 0o644

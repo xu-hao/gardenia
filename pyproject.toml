@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["flit_core>=3.12,<4"]
+build-backend = "flit_core.buildapi"
 
 [project]
 name = "gardenia"
@@ -35,11 +35,9 @@ Issues = "https://github.com/xu-hao/gardenia/issues"
 Changelog = "https://github.com/xu-hao/gardenia/blob/main/CHANGELOG.md"
 Documentation = "https://gardenia.readthedocs.io/en/latest/"
 
-[tool.setuptools.dynamic]
-version = {attr = "gardenia.__version__"}
-
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.flit.sdist]
+include = ["AGENTS.md", "CHANGELOG.md", "gardenia.toml", ".readthedocs.yaml", "docs/", "scripts/", "tests/"]
+exclude = ["docs/_build/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
