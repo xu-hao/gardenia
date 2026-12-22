@@ -430,7 +430,7 @@ def test_gardenia_params_shape_the_managed_block_and_docs_exemption(tmp_path: Pa
     repo = _repo(tmp_path, env, '[params.gardenia]\nchangelog = false\n')
     no_changelog = _gardenia(tmp_path, env, "repo", "render", "--repo", str(repo))["managed_block"]
     assert "CHANGELOG.md" not in no_changelog
-    assert "add canonical docs for user-facing changes." in no_changelog
+    assert "Add canonical docs for user-facing changes." in no_changelog
     assert "Docs-only changes (every path `README.md`, `AGENTS.md`," in no_changelog
 
     neither = _gardenia(

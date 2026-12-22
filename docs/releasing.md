@@ -12,10 +12,16 @@ umask and file modes of the checkout that builds them.
 
 ## Release checklist
 
-1. Start a release only when every open issue except the release's own carries the `later`
-   label, which marks work the owner deferred. Finish the other open issues first, or
-   ask the owner whether to defer them. `gh issue list --state open --search "-label:later"`
-   lists the issues that still block the release.
+1. Verify release readiness for target version `V` (`X.Y.Z`) using the three-state GitHub
+   milestone rule across all open issues (other than the release's own issue):
+   - **No milestone** (untriaged): blocks release `V`. Finish the issue first or ask the
+     owner to triage it.
+   - **Semantic version milestone `X.Y.Z`**: blocks release `V` when `X.Y.Z <= V`, and does
+     not block `V` when `X.Y.Z > V`.
+   - **`Backlog` milestone**: owner-triaged unscheduled work; never blocks any release.
+
+   Only the owner defers an issue to a later version milestone or `Backlog`. Inspect open
+   issues and their milestones with `gh issue list --state open --json number,title,milestone`.
 2. Bump `__version__` in `src/gardenia/__init__.py` using `MAJOR.MINOR.PATCH` and add a
    dated section in `CHANGELOG.md`. A source commit is a release candidate until
    published; a changelog entry alone does not mean a release is on PyPI.
@@ -26,7 +32,8 @@ umask and file modes of the checkout that builds them.
    version in `src/gardenia/__init__.py` of the checkout where it runs, whatever version of
    `gardenia` the running Python has installed, and refuses an archive with a file that
    others cannot read.
-4. Create an annotated tag `vX.Y.Z` and GitHub release only when explicitly requested.
+4. Create an annotated tag `vX.Y.Z` and GitHub release only when explicitly requested, and
+   close milestone `V` (`X.Y.Z`) on release.
 5. Build the files to upload with `python -m build` in a clean checkout of the tag, and
    check them there with `python scripts/verify-wheel.py`. Never upload a distribution to
    PyPI unless the owner explicitly authorizes that exact upload. Permission to implement,
