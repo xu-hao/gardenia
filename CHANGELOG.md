@@ -4,6 +4,7 @@ All notable changes to `gardenia` are documented in this file.
 
 ## Unreleased
 
+- **Breaking template change:** trim the `<!-- gardenia:begin --> ... <!-- gardenia:end -->` block rendered by `gardenia repo render` and `gardenia repo init` to repository-profile and host-hygiene guardrails only: canonical docs and optional `CHANGELOG.md` entries (`[params.gardenia] changelog`), hermetic test isolation, the documentation-only exemption (`[params.gardenia] docs_exemption`), the direct merge-gate fallback (emitted only when `agcoord` is absent from `tools`), and public-repository privacy. Workflow and release-readiness rules already owned by `agrein` and `agcoord` (issue tracking, `/var/tmp` worktrees, complete check logs, behavioral and failing-test-first TDD phrasing, `agc run` / `agc land <pr>`, live-operation approvals, and the `later`-label release rule) are removed from the `gardenia` block; `docs/releasing.md` now uses three-state GitHub milestones (`no milestone`, semver `X.Y.Z`, and `Backlog`). Run `gardenia repo init` (or `gardenia repos upgrade`) to refresh existing repositories; until then `gardenia repo check` reports older blocks as drifted (#108).
 - `gardenia repos upgrade` runs direct gates (when `agcoord` is not used) with `bash -c` instead of `bash -lc`, so login profiles such as Debian's `/etc/profile` do not reset `PATH` and drop the provisioned virtualenv's `bin/` directory before the gate runs (#106).
 
 ## 0.7.2 — 2026-12-21

@@ -8,20 +8,13 @@ procedures listed in [docs/index.md](docs/index.md), the
 [session handoff](docs/session_handoff_format.md).
 
 <!-- gardenia:begin -->
-- File an issue (`#N — one sentence describing the work`) for each code, test, docs, or packaging
-  change; work in an issue-named `/var/tmp` worktree from `origin/main`, keep the primary checkout
-  read-only, and keep check logs complete (never truncated).
-- Verify behavior at public boundaries with focused tests (bug fixes start with a failing one) and
-  add canonical docs plus a `CHANGELOG.md` entry for user-facing changes. Tests stop and remove all
-  they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`.
+- Add canonical docs plus a `CHANGELOG.md` entry for user-facing changes. Tests stop and remove
+  all they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`.
 - Docs-only changes (every path `README.md`, `CHANGELOG.md`, `AGENTS.md`, Markdown in `docs/`, or
   a `docs/assets/` `.png`/`.svg` with provenance in `docs/assets/README.md`) skip tests and the
   gate; verify the PR file list and diff, then merge via the forge.
-- Gate and land only through `agc run` / `agc land <pr>`.
 - Never put private project names, machine-local paths, or other repositories' issue links in
   tracked files, commits, or pull requests.
-- PyPI uploads and live host or production changes need explicit owner approval per operation.
-- Start a release only when every open issue except the release's own carries the `later` label.
 <!-- gardenia:end -->
 
 <!-- agrein:begin -->

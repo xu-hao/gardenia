@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from conftest import (
     init_git_repo,
     make_isolated_env,
@@ -19,20 +21,13 @@ from gardenia.snippets import BUILTIN_SNIPPETS
 
 DEFAULT_BLOCK = """\
 <!-- gardenia:begin -->
-- File an issue (`#N — one sentence describing the work`) for each code, test, docs, or packaging
-  change; work in an issue-named `/var/tmp` worktree from `origin/main`, keep the primary checkout
-  read-only, and keep check logs complete (never truncated).
-- Verify behavior at public boundaries with focused tests (bug fixes start with a failing one) and
-  add canonical docs plus a `CHANGELOG.md` entry for user-facing changes. Tests stop and remove all
-  they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`.
+- Add canonical docs plus a `CHANGELOG.md` entry for user-facing changes. Tests stop and remove
+  all they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`.
 - Docs-only changes (every path `README.md`, `CHANGELOG.md`, `AGENTS.md`, Markdown in `docs/`, or
   a `docs/assets/` `.png`/`.svg` with provenance in `docs/assets/README.md`) skip tests and the
   gate; verify the PR file list and diff, then merge via the forge.
-- Gate and land only through `agc run` / `agc land <pr>`.
 - Never put private project names, machine-local paths, or other repositories' issue links in
   tracked files, commits, or pull requests.
-- PyPI uploads and live host or production changes need explicit owner approval per operation.
-- Start a release only when every open issue except the release's own carries the `later` label.
 <!-- gardenia:end -->
 """
 
@@ -47,6 +42,22 @@ TOOL_TUTORIAL_FRAGMENTS = (
     "needs_review",
     "ticket-delivery",
     "agc tui",
+)
+
+# Workflow, gate-coordinator, and release-readiness rules owned by agrein/agcoord stay out of the gardenia block.
+DROPPED_WORKFLOW_FRAGMENTS = (
+    "File an issue",
+    "/var/tmp",
+    "primary checkout",
+    "check logs complete",
+    "Verify behavior",
+    "failing one",
+    "Gate and land only through",
+    "agc run",
+    "agc land",
+    "PyPI uploads",
+    "Start a release",
+    "later",
 )
 
 
@@ -64,6 +75,7 @@ def test_repo_render_default_block_is_compact_and_free_of_tool_tutorials(tmp_pat
     assert proc.stdout == DEFAULT_BLOCK
     assert len(DEFAULT_BLOCK.splitlines()) <= 16
     assert not any(fragment in DEFAULT_BLOCK for fragment in TOOL_TUTORIAL_FRAGMENTS)
+    assert not any(fragment in DEFAULT_BLOCK for fragment in DROPPED_WORKFLOW_FRAGMENTS)
 
     data = _render([], tmp_path, env)
     assert data["managed_block"] + "\n" == DEFAULT_BLOCK
@@ -87,25 +99,87 @@ def test_repo_render_follows_profile_parameters_and_tools(tmp_path: Path) -> Non
     )
     block = required["managed_block"]
     assert block.startswith(MANAGED_BEGIN) and block.endswith(MANAGED_END)
-    assert "\n- Gate and land only through `agc run` / `agc land <pr>`.\n" in block
     assert "--resource" not in block
     assert "elsewhere" not in block and "pytest -q" not in block
+    assert "before every merge" not in block
     assert "Docs-only" not in block
     assert required["sibling_blocks"] == ["agrein", "agroute", "agcoord", "hotgate"]
 
     howhard = _render(["--tools", "agrein,howhard"], tmp_path, env)
-    assert "agc run" not in howhard["managed_block"] and "agc land" not in howhard["managed_block"]
     assert "- Run `bash scripts/check` before every merge, and merge via the forge only after it passes.\n" in (
         howhard["managed_block"]
     )
     assert howhard["sibling_blocks"] == ["agrein", "howhard"]
 
     bare = _render(["--no-tools"], tmp_path, env)
+    assert "- Run `bash scripts/check` before every merge, and merge via the forge only after it passes.\n" in (
+        bare["managed_block"]
+    )
     assert bare["sibling_blocks"] == []
     for data in (required, howhard, bare):
         assert not any(fragment in data["managed_block"] for fragment in TOOL_TUTORIAL_FRAGMENTS)
+        assert not any(fragment in data["managed_block"] for fragment in DROPPED_WORKFLOW_FRAGMENTS)
         for name in data["sibling_blocks"]:
             assert f"<!-- {name}:begin -->" not in data["managed_block"]
+
+
+@pytest.mark.parametrize("has_agcoord", [True, False])
+@pytest.mark.parametrize("changelog", [True, False])
+@pytest.mark.parametrize("docs_exemption", [True, False])
+def test_repo_render_matrix_covers_agcoord_changelog_and_docs_exemption(
+    tmp_path: Path, has_agcoord: bool, changelog: bool, docs_exemption: bool
+) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    tools_arg = "agrein,agroute,agcoord" if has_agcoord else "agrein,howhard"
+    data = _render(
+        [
+            "--gate",
+            "make check",
+            "--tools",
+            tools_arg,
+            "--param",
+            f"gardenia.changelog={'true' if changelog else 'false'}",
+            "--param",
+            f"gardenia.docs_exemption={'true' if docs_exemption else 'false'}",
+        ],
+        tmp_path,
+        env,
+    )
+    block = data["managed_block"]
+
+    assert block.startswith(f"{MANAGED_BEGIN}\n") and block.endswith(f"\n{MANAGED_END}")
+    assert not any(fragment in block for fragment in TOOL_TUTORIAL_FRAGMENTS)
+    assert not any(fragment in block for fragment in DROPPED_WORKFLOW_FRAGMENTS)
+
+    if changelog:
+        assert "- Add canonical docs plus a `CHANGELOG.md` entry for user-facing changes." in block
+        assert (
+            "Tests stop and remove\n  all they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, "
+            "`~/.config`, or `~/.local`."
+        ) in block
+    else:
+        assert "- Add canonical docs for user-facing changes." in block
+        assert (
+            "Tests stop and remove all they create and never\n  touch `~/.codex`, `~/.claude`, `~/.gemini`, "
+            "`~/.config`, or `~/.local`."
+        ) in block
+
+    if docs_exemption:
+        assert "- Docs-only changes (" in block
+        assert ("`CHANGELOG.md`" in block.split("- Docs-only changes")[1]) is changelog
+    else:
+        assert "Docs-only" not in block
+
+    if has_agcoord:
+        assert "make check" not in block
+        assert "before every merge" not in block
+    else:
+        assert "\n- Run `make check` before every merge, and merge via the forge only after it passes.\n" in block
+
+    assert (
+        "- Never put private project names, machine-local paths, or other repositories' issue links in\n"
+        "  tracked files, commits, or pull requests."
+    ) in block
 
 
 def test_repo_init_preserves_surrounding_prose_and_passes_strict_check(tmp_path: Path) -> None:

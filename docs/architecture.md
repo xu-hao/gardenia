@@ -123,8 +123,11 @@ synchronizes, and audits the environment around that loop:
   a leftover `agrein` CLI is removed once no client's installed agrein plugin still runs it.
 - **Repository (`gardenia repo`)** — `gardenia repo init` and `gardenia repo check`
   render and verify the delimited `<!-- gardenia:begin --> ... <!-- gardenia:end -->`
-  contract inside `AGENTS.md` (encoding the gate rule and documentation-only exemption
-  from `gardenia.toml` or `[tool.gardenia]`), stamp one sibling block per active plugin
+  contract inside `AGENTS.md` (encoding repository-profile and host-hygiene guardrails —
+  canonical docs and optional `CHANGELOG.md`, hermetic test isolation, the
+  documentation-only exemption, the direct gate fallback when `agcoord` is absent, and
+  public-repository privacy — from `gardenia.toml` or `[tool.gardenia]`), stamp one
+  sibling block per active plugin
   from its `AGENTS.snippet.md` (`agrein`, the `routing` plugin, and `agcoord`), filling in
   any [typed plugin parameters](reference.md#typed-plugin-parameters), maintain
   `CLAUDE.md -> AGENTS.md`, validate optional `{howhard,agroute,agcoord}.toml`

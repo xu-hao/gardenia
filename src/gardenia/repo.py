@@ -441,9 +441,9 @@ def inactive_builtin_tools(profile: RepoProfile) -> tuple[str, ...]:
 def render_managed_block(profile: RepoProfile) -> str:
     """Render the canonical delimited ``<!-- gardenia:begin --> ... <!-- gardenia:end -->`` block.
 
-    The block holds only repository policy. Tool usage instructions live in sibling blocks
-    stamped from each plugin's ``AGENTS.snippet.md``, and gate resource claims live in the
-    gate coordinator's own configuration.
+    The block holds only repository-profile and host-hygiene guardrails. Workflow, routing, and
+    gate/landing rules live in sibling blocks stamped from each plugin's ``AGENTS.snippet.md``,
+    and gate resource claims live in the gate coordinator's own configuration.
     """
 
     profile.validate()
@@ -451,17 +451,10 @@ def render_managed_block(profile: RepoProfile) -> str:
     policy = profile.gardenia_params()
     bullets: list[str] = [
         (
-            "- File an issue (`#N — one sentence describing the work`) for each code, test, docs, or packaging\n"
-            "  change; work in an issue-named `/var/tmp` worktree from `origin/main`, keep the primary checkout\n"
-            "  read-only, and keep check logs complete (never truncated)."
-        ),
-        (
-            "- Verify behavior at public boundaries with focused tests (bug fixes start with a failing one) and\n"
-            "  add canonical docs plus a `CHANGELOG.md` entry for user-facing changes. Tests stop and remove all\n"
-            "  they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`."
+            "- Add canonical docs plus a `CHANGELOG.md` entry for user-facing changes. Tests stop and remove\n"
+            "  all they create and never touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`."
             if policy["changelog"]
-            else "- Verify behavior at public boundaries with focused tests (bug fixes start with a failing one) and\n"
-            "  add canonical docs for user-facing changes. Tests stop and remove all they create and never\n"
+            else "- Add canonical docs for user-facing changes. Tests stop and remove all they create and never\n"
             "  touch `~/.codex`, `~/.claude`, `~/.gemini`, `~/.config`, or `~/.local`."
         ),
     ]
@@ -477,20 +470,12 @@ def render_managed_block(profile: RepoProfile) -> str:
             "  gate; verify the PR file list and diff, then merge via the forge."
         )
 
-    if "agcoord" in profile.tools:
-        bullets.append("- Gate and land only through `agc run` / `agc land <pr>`.")
-    else:
+    if "agcoord" not in profile.tools:
         bullets.append(f"- Run `{gate}` before every merge, and merge via the forge only after it passes.")
 
-    bullets.extend(
-        [
-            (
-                "- Never put private project names, machine-local paths, or other repositories' issue links in\n"
-                "  tracked files, commits, or pull requests."
-            ),
-            "- PyPI uploads and live host or production changes need explicit owner approval per operation.",
-            "- Start a release only when every open issue except the release's own carries the `later` label.",
-        ]
+    bullets.append(
+        "- Never put private project names, machine-local paths, or other repositories' issue links in\n"
+        "  tracked files, commits, or pull requests."
     )
 
     body = "\n".join(bullets)
