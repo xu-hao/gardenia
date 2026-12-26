@@ -130,25 +130,25 @@ def builtin_param_schema(plugin: str) -> dict[str, ParamSpec]:
 GARDENIA_PARAM_SCHEMA: ParamSchema = MappingProxyType(builtin_param_schema("gardenia"))
 
 
-def check_param_names_and_values(params: Any) -> None:
+def check_param_names_and_values(params: Any, *, source: str = "Repo profile") -> None:
     """Validate the schema-independent shape of ``[params.<plugin>]`` tables."""
 
     if not isinstance(params, Mapping):
-        raise GardeniaError("Repo profile 'params' must be a table of [params.<plugin>] tables.")
+        raise GardeniaError(f"{source} 'params' must be a table of [params.<plugin>] tables.")
     for plugin, table in params.items():
         if not isinstance(plugin, str) or not ENTRY_NAME_RE.fullmatch(plugin):
-            raise GardeniaError(f"Repo profile [params] has an invalid plugin name: {plugin!r}.")
+            raise GardeniaError(f"{source} [params] has an invalid plugin name: {plugin!r}.")
         if not isinstance(table, Mapping):
-            raise GardeniaError(f"Repo profile [params.{plugin}] must be a table.")
+            raise GardeniaError(f"{source} [params.{plugin}] must be a table.")
         for key, value in table.items():
             if not isinstance(key, str) or not PARAM_KEY_RE.fullmatch(key):
                 raise GardeniaError(
-                    f"Repo profile [params.{plugin}] has an invalid parameter name {key!r}: "
+                    f"{source} [params.{plugin}] has an invalid parameter name {key!r}: "
                     "use letters, digits, '_', and '-'."
                 )
             if not _is_supported_value(value):
                 raise GardeniaError(
-                    f"Repo profile [params.{plugin}] '{key}' must be a bool, int, finite float, str, or list of str."
+                    f"{source} [params.{plugin}] '{key}' must be a bool, int, finite float, str, or list of str."
                 )
 
 

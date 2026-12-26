@@ -149,6 +149,8 @@ Accepted install sources:
 | `clients` | no | `["codex", "claude", "agy"]` | Clients that should have the plugin. |
 | `cli` | no | unset | Name of a built-in or configured tool, used for CLI-vs-plugin version drift and to refresh the plugin when `host setup` installs or upgrades that tool. A plugin without `cli`, such as the built-in `agrein` plugin, is installed and refreshed like any other and its version is never compared with a CLI. |
 | `channel` | no | [`plugin_channel`](#plugin_channel) | `"default-branch"` or `"release"`, for this plugin only. |
+| `host_snippet` | no | `false` | Keep the plugin's snippet block in each listed client's [user-level instructions](#host-snippets). |
+| `params` | no | `{}` | Values for the plugin's [typed parameters](#typed-plugin-parameters) in that host block, as a `[plugins.params]` table after the entry. Repository blocks never use them. |
 
 From the default branch or a local path, `claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
 
@@ -170,6 +172,52 @@ directory is read from that directory. When neither exists, a built-in plugin (`
 `agroute`, `howhard`, `agcoord`) falls back to the verbatim copy of its snippet shipped
 inside `gardenia`, so an offline host stamps the same block every time. A snippet file
 that exists but is invalid is reported instead of replaced by the fallback.
+
+### Host snippets
+
+```toml
+[[plugins]]
+name = "house-rules"
+source = "git@github.com:<owner>/house-rules.git"
+clients = ["codex", "claude", "agy"]
+host_snippet = true
+
+[plugins.params]        # optional; belongs to the [[plugins]] entry above it
+profile = "strict"
+```
+
+With `host_snippet = true`, `gardenia host setup` renders the plugin's
+[`AGENTS.snippet.md`](#agentssnippetmd-resolution), substitutes `params`, and keeps the result
+between `<!-- <name>:begin -->` and `<!-- <name>:end -->` in a file that every session on the
+workstation reads:
+
+| Client | File |
+| --- | --- |
+| `codex` | `$CODEX_HOME/AGENTS.md` (`CODEX_HOME` defaults to `~/.codex`) |
+| `claude` | `$CLAUDE_CONFIG_DIR/CLAUDE.md` (`CLAUDE_CONFIG_DIR` defaults to `~/.claude`) |
+| `agy` | `rules/AGENTS.md` under the installed plugin's `path` from `agy plugin list --json` |
+
+- A block is written only for a client that lists the plugin as installed, enabled or not. Blocks are
+  written after the plugin steps, and not at all when one of those steps failed.
+- Only the block changes. Text around it, the file's CRLF line ends and permissions, and a symbolic
+  link to the file are kept. A missing file is created with just the block.
+- Malformed markers are reported and the file is left as it is.
+- Setup refuses a file that leads to an `AGENTS.md` or `CLAUDE.md` at the root of a Git repository,
+  so a host block never reaches a repository's own instructions. `repo init` and `repo check` ignore
+  `host_snippet`.
+- `params` must satisfy the plugin's `gardenia.plugin.toml`; a plugin without one takes none. A wrong
+  type in `config.toml` is exit `2` for every command that reads it. A value the installed plugin
+  rejects is an `error` in `host check`, and `host setup` exits `2` before changing anything. When the
+  same run installs or updates that plugin, setup checks the new copy afterwards and fails the block
+  (exit `1`) instead.
+- To remove a block, set `host_snippet = false` (or take the client out of `clients`) and run
+  `gardenia host setup`. Only plugins with a `[[plugins]]` entry are looked at, so do this before
+  deleting an entry: afterwards its block is yours to delete.
+- An Antigravity install replaces the plugin's directory. When the new copy has no `rules/AGENTS.md`,
+  setup puts back the text that was around the block; when it ships one, that file replaces the old
+  text. Keep your own rules outside plugin directories.
+- Codex reads `AGENTS.override.md` in the same directory instead of `AGENTS.md` when that file exists;
+  `gardenia` writes and checks only `AGENTS.md`.
 
 ### Typed plugin parameters
 
@@ -315,7 +363,7 @@ gardenia host check [--clients codex,claude,agy] [--with-agcoord] [--strict] [--
 | `--strict` | Exit `1` on warnings (such as CLI-vs-plugin version drift) as well as errors. |
 | `--json` | Emit `gardenia-check-v1` JSON output. |
 
-Checks performed (items 1, 3, 4, and 6 also cover [configured tools and
+Checks performed (items 1, 3, 4, 6, and 7 also cover [configured tools and
 plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for its listed
 `clients`):
 
@@ -361,6 +409,9 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
    `warning` names an installed copy whose version is not the one of that tag, or that still comes from the other
    channel, and says how to fix it. When the tag is unknown, a `warning` with component `plugin:<name>` gives the
    reason, and the plugin is not reported as up to date.
+7. The [host snippet](#host-snippets) block of each plugin with its own `[[plugins]]` entry, under component
+   `host-snippet:<client>:<plugin>`: an `error` when it is missing, its markers are malformed, or it cannot be
+   rendered or read, and a `warning` when it has drifted or is left over although `host_snippet` is off.
 
 ## `gardenia host setup`
 
@@ -403,6 +454,8 @@ when the same run installs or upgrades that CLI. `--dry-run` plans the same refr
 [the release channel](#the-release-channel) follows its release instead.
 
 Setup manages one Claude Code copy of a plugin: `<plugin>@<plugin>` in the user scope. It leaves that copy disabled when the user disabled it, refreshes it under `--upgrade`, and installs it when no copy of the plugin is listed. `gardenia` reads one listed copy of a plugin, chosen by the id `<plugin>@<plugin>` first, then the user scope, then an enabled copy. When that copy is not `<plugin>@<plugin>` in the user scope (for example a `project` or `local` copy, or a copy from another marketplace such as `<plugin>@fork`), setup plans no install, no update, and no enable for the plugin, and its plan carries one `skip` action that names that copy's id, scope, and version and says that setup manages only `<plugin>@<plugin>` in the user scope. When the user-scoped `<plugin>@<plugin>` copy is listed beside another copy, setup plans it as usual and adds no action for the other copy.
+
+Setup also stamps, refreshes, or removes [host snippet](#host-snippets) blocks, after the plugin steps.
 
 Setup leaves installed plugins disabled on every client, with and without `--upgrade`. Claude Code updates preserve that state. When an Antigravity refresh uninstalls and reinstalls a disabled plugin, setup runs `agy plugin disable <plugin>` afterward; an install over the existing copy preserves the state itself. Codex cannot install another version while keeping a plugin disabled, so setup skips its refresh and says why, naming `codex plugin add <plugin>@<plugin>` to enable and update it. When there is nothing else to do, the plugin gets one `skip` that says it is disabled and was left that way. Missing plugins are still installed and enabled. `host check` reports a disabled plugin and names the client's command to enable it: `claude plugin enable <plugin>@<plugin> --scope user`, `agy plugin enable <plugin>`, or `codex plugin add <plugin>@<plugin>` (which also updates it from its registered marketplace).
 
@@ -1074,6 +1127,9 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
       "howhard": {"source": "xu-hao/howhard", "channel": "release", "wanted_tag": "v6.0.0", "reason": null}
     },
     "clients": {},
+    "host_snippets": [
+      {"client": "claude", "plugin": "house-rules", "path": "/home/user/.claude/CLAUDE.md", "status": "ok"}
+    ],
     "agroute_config": {"path": "/home/user/.config/agroute/config.toml", "exists": true, "valid": true, "agents": {}}
   },
   "repo": {
@@ -1105,6 +1161,9 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
   ]
 }
 ```
+
+`host.host_snippets` lists each [host snippet](#host-snippets) block that is wanted or left over: `status` is `ok`,
+`missing`, `drifted`, `stale`, `malformed`, `unavailable`, or `not-installed` (`path` can then be `null`).
 
 `host.leftover_clis` is keyed by package name and is `{}` when no retired CLI is installed. An
 entry carries `package`, `binary`, `path`, `version` (`null` when it does not answer

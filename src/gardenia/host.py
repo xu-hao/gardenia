@@ -19,6 +19,13 @@ from typing import Any, Callable, Mapping, Sequence
 
 from gardenia import __version__
 from gardenia.clients import ADAPTERS, PluginListings, absolute_client_homes
+from gardenia.host_snippets import (
+    SnippetTarget,
+    inspect_host_snippets,
+    read_surrounding_prose,
+    restore_prose,
+    write_host_snippet,
+)
 from gardenia.models import PACKAGE_TARGET_RE, SCP_SOURCE_RE, classify_source
 from gardenia.models import (
     BUILTIN_PLUGINS,
@@ -49,7 +56,13 @@ from gardenia.models import (
     run_cmd,
     version_lt,
 )
-from gardenia.params import ParamSchema, builtin_param_schema, param_errors, parse_plugin_manifest
+from gardenia.params import (
+    ParamSchema,
+    builtin_param_schema,
+    check_param_names_and_values,
+    param_errors,
+    parse_plugin_manifest,
+)
 from gardenia.releases import Release, fetch_release, held_release, read_release, release_limit, source_problem
 from gardenia.repo import extract_sibling_block, normalize_snippet, render_sibling_block, render_snippet_body
 from gardenia.snippets import BUILTIN_SNIPPETS
@@ -61,7 +74,7 @@ _INSTALLERS = ("uv", "pipx")
 
 HOST_CONFIG_KEYS = frozenset({"plugin_channel", "tools", "plugins"})
 HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_version", "linux_only"})
-HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli", "channel"})
+HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli", "channel", "host_snippet", "params"})
 
 def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return dict(os.environ if env is None else env)
@@ -295,6 +308,16 @@ def _parse_plugin_entry(
         changes["clients"] = tuple(clients)
     if "cli" in item:
         changes["cli"] = _config_string(item, "cli", path)
+    if "host_snippet" in item:
+        if not isinstance(item["host_snippet"], bool):
+            raise _config_error(path, f"'host_snippet' for plugin '{name}' must be a boolean.")
+        changes["host_snippet"] = item["host_snippet"]
+    if "params" in item:
+        try:
+            check_param_names_and_values({name: item["params"]}, source="[[plugins]]")
+        except GardeniaError as exc:
+            raise _config_error(path, exc.message) from exc
+        changes["params"] = item["params"]
     if "channel" in item:
         changes["channel"] = _config_channel(item["channel"], f"'channel' for plugin '{name}'", path)
     spec = PluginSpec(name=name, **changes) if base is None else replace(base, **changes)
@@ -1454,6 +1477,149 @@ def _inspect_agroute_config(
     }
 
 
+def _host_snippet_body(spec: PluginSpec, inventory: HostInventory) -> tuple[str | None, str | None]:
+    """Return the block body of one host snippet with its params, or why there is none."""
+
+    resolution = inventory.resolve_snippet(spec.name)
+    if resolution.body is None:
+        return None, resolution.error
+    schema = resolution.params_schema
+    if schema is None:
+        return None, "its parameter schema is unknown" if spec.params else None
+    problems = param_errors(spec.name, spec.params, schema)
+    if problems:
+        return None, " ".join(problems).rstrip(".")
+    try:
+        return render_snippet_body(spec.name, resolution.body, schema, spec.params), None
+    except GardeniaError as exc:
+        return None, exc.message.rstrip(".")
+
+
+def _host_snippet_targets(
+    config: HostConfig,
+    clients: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    platform: str,
+    with_agcoord: bool,
+    listings: PluginListings,
+) -> list[SnippetTarget]:
+    is_linux = platform.startswith("linux")
+    specs = tuple(
+        replace(spec, host_snippet=False)
+        if _plugin_unsupported_here(spec, config, is_linux=is_linux, with_agcoord=with_agcoord)
+        else spec
+        for spec in config.plugins
+        if spec.name in config.user_plugins
+    )
+    paths = {client: _which(client, env) for client in clients}
+    inventory = HostInventory(env, platform=platform, config=config, listings=listings)
+    return inspect_host_snippets(
+        specs,
+        clients={client: path for client, path in paths.items() if path is not None},
+        env=env,
+        home=_effective_home(env),
+        listings=listings,
+        resolve=partial(_host_snippet_body, inventory=inventory),
+    )
+
+
+def _host_snippet_finding(target: SnippetTarget) -> Finding | None:
+    name, client, path = target.plugin, target.client, target.path
+    remediation = "gardenia host setup"
+    severity = "warning"
+    if target.status == "missing":
+        severity, message = "error", f"{path} is missing the '{name}' block."
+    elif target.status == "drifted":
+        message = f"The '{name}' block in {path} has drifted from the installed plugin's {PLUGIN_SNIPPET_FILENAME}."
+    elif target.status == "stale":
+        message = f"{path} still has a '{name}' block, but host_snippet is not enabled for it on '{client}'."
+    elif target.status == "malformed":
+        severity = "error" if target.wanted else "warning"
+        message = f"{path} has malformed '{name}' block markers."
+        remediation = f"Repair the '{name}' marker pair in {path}, then run: gardenia host setup"
+    elif target.status == "unavailable":
+        severity = "error"
+        message = f"Cannot verify the '{name}' host block for '{client}': {target.detail}."
+        remediation = f"Fix the cause above (plugin '{name}', its [[plugins]] entry, or the file), then run: gardenia host setup"
+    else:
+        return None
+    return Finding(
+        scope="host",
+        severity=severity,
+        component=f"host-snippet:{client}:{name}",
+        message=message,
+        remediation=remediation,
+    )
+
+
+def _require_valid_host_params(
+    config: HostConfig, actions: Sequence[PlannedAction], clients: Sequence[str], inventory: HostInventory
+) -> None:
+    """Refuse params that the installed plugin rejects, unless this run changes the plugin and so maybe its schema."""
+
+    changing = {action.component for action in actions if action.kind != "skip"}
+    for spec in config.plugins:
+        if not spec.host_snippet or set(clients).isdisjoint(spec.clients):
+            continue
+        if changing & {f"release:{spec.name}", *(f"{client}:{spec.name}" for client in spec.clients)}:
+            continue
+        resolution = inventory.resolve_snippet(spec.name)
+        # A copy shipped with gardenia or a source directory says nothing until the plugin is installed.
+        if resolution.body is None or resolution.params_schema is None or not resolution.installed:
+            continue
+        _, problem = _host_snippet_body(spec, inventory)
+        if problem is not None:
+            raise _config_error(config.path, f"[plugins.params] of '{spec.name}': {problem}.")
+
+
+def _sync_host_snippets(
+    targets: Sequence[SnippetTarget], actions: list[PlannedAction], *, dry_run: bool
+) -> bool:
+    """Plan, and unless dry_run write, each block that has to change. Returns False when one could not be."""
+
+    ok = True
+    installing = {action.component for action in actions if action.kind == "command"}
+    for target in targets:
+        name, client = target.plugin, target.client
+        action = PlannedAction(
+            kind="write_file",
+            component=f"host-snippet:{client}:{name}",
+            description="",
+            path=None if target.path is None else str(target.path),
+        )
+        if target.status in ("missing", "drifted", "stale"):
+            verb = {"missing": "Stamp", "drifted": "Refresh", "stale": "Remove"}[target.status]
+            action.description = f"{verb} the '{name}' block in {target.path}."
+            if not dry_run:
+                try:
+                    write_host_snippet(target)
+                    action.status = "executed"
+                except (OSError, UnicodeDecodeError, GardeniaError) as exc:
+                    action.status, ok = "failed", False
+                    action.stderr = exc.message if isinstance(exc, GardeniaError) else str(exc)
+                    action.description += f" Failed: {action.stderr}"
+        elif target.status == "not-installed" and dry_run and f"{client}:{name}" in installing:
+            action.description = f"Stamp the '{name}' block for '{client}' once the plugin is installed."
+        elif target.status == "ok" or target.status == "not-installed":
+            action.kind, action.status = "skip", "skipped"
+            action.description = (
+                f"The '{name}' block in {target.path} is up to date."
+                if target.status == "ok"
+                else f"No '{name}' block for '{client}': the plugin is not known to be installed there."
+            )
+        else:
+            finding = _host_snippet_finding(target)
+            assert finding is not None
+            action.kind, action.description = "skip", f"{finding.message} {finding.remediation}"
+            action.status = "skipped"
+            # A dry run cannot know what the steps before this one will fix.
+            if target.wanted and not dry_run:
+                action.status, ok = "failed", False
+        actions.append(action)
+    return ok
+
+
 def check_host(
     *,
     clients: list[str] | None = None,
@@ -1608,6 +1774,16 @@ def check_host(
         )
         findings.append(_leftover_cli_finding(retired, entry, config_path=config.path))
 
+    snippet_targets = _host_snippet_targets(
+        config,
+        [client for client in target_clients if client in detected_clients],
+        env=effective_env,
+        platform=effective_platform,
+        with_agcoord=with_agcoord,
+        listings=listings,
+    )
+    findings.extend(finding for finding in map(_host_snippet_finding, snippet_targets) if finding is not None)
+
     agroute_config = _inspect_agroute_config(effective_env, findings)
     ok = compute_ok(findings, strict=strict)
 
@@ -1629,6 +1805,7 @@ def check_host(
         },
         "clients": clients_report,
         "agroute_config": agroute_config,
+        "host_snippets": [target.to_dict() for target in snippet_targets],
         "config": config.to_dict(),
     }
 
@@ -2252,6 +2429,21 @@ def setup_host(
                     )
             actions.extend(removals)
 
+    _require_valid_host_params(
+        config, actions, target_clients, HostInventory(effective_env, platform=effective_platform, config=config)
+    )
+    snippet_options = dict(env=effective_env, platform=effective_platform, with_agcoord=with_agcoord)
+    # A reinstall replaces a plugin's directory, so keep what surrounds a block that is inside one.
+    surrounding: list[tuple[str, Path, str]] = []
+    if not dry_run:
+        for item in state["host_snippets"]:
+            component = f"{item['client']}:{item['plugin']}"
+            if item["path"] is None or ADAPTERS[item["client"]].instructions_file(effective_env, _effective_home(effective_env)):
+                continue
+            prose = read_surrounding_prose(Path(item["path"]), item["plugin"])
+            if prose is not None:
+                surrounding.append((component, Path(item["path"]), prose))
+
     # Execute unless --dry-run.
     ok = True
     if not dry_run:
@@ -2306,6 +2498,29 @@ def setup_host(
                     target.write_text(rendered_reserve_toml, encoding="utf-8")
                     action.status = "executed"
 
+    # 7. Host snippet blocks, from what is installed now: a plugin install replaces the files inside the plugin.
+    # Nothing to do, and no client to ask again, when no entry wants a block and the check found none.
+    snippets = bool(state["host_snippets"]) or any(spec.host_snippet for spec in config.plugins)
+    if ok:
+        for component, path, prose in surrounding:
+            if any(action.component == component and action.status == "executed" for action in actions):
+                try:
+                    restore_prose(path, prose)
+                except OSError as exc:
+                    ok = False
+                    actions.append(PlannedAction(
+                        kind="write_file", component=f"host-snippet:{component}", path=str(path), status="failed",
+                        description=f"Restore the text of {path}. Failed: {exc}", stderr=str(exc),
+                    ))
+        if snippets:
+            targets = _host_snippet_targets(config, target_clients, listings={}, **snippet_options)
+            ok = _sync_host_snippets(targets, actions, dry_run=dry_run) and ok
+    elif snippets:
+        actions.append(PlannedAction(
+            kind="skip", component="host-snippet", status="skipped",
+            description=f"Leaving host snippet blocks as they are because a step failed. {_RUN_AGAIN}",
+        ))
+
     return {
         "scope": "host",
         "ok": ok,
@@ -2335,10 +2550,18 @@ class SnippetResolution:
 class HostInventory:
     """Lazily inspected, cached host state shared across repository verifications."""
 
-    def __init__(self, env: Mapping[str, str] | None = None, *, platform: str | None = None) -> None:
+    def __init__(
+        self,
+        env: Mapping[str, str] | None = None,
+        *,
+        platform: str | None = None,
+        config: HostConfig | None = None,
+        listings: PluginListings | None = None,
+    ) -> None:
         self.env = _effective_env(env)
         self.platform = sys.platform if platform is None else platform
-        self.config = load_host_config(self.env)
+        self.config = load_host_config(self.env) if config is None else config
+        self._listings = listings
         self._clients: dict[str, tuple[dict[str, dict[str, Any]], str | None, list[Finding]]] = {}
         self._clis: dict[tuple[str, bool], tuple[dict[str, Any], list[Finding]]] = {}
 
@@ -2354,7 +2577,12 @@ class HostInventory:
                 plugins, error = {}, "not-on-path"
             else:
                 plugins, error = adapter.inspect_plugins(
-                    path, env=self.env, home=_effective_home(self.env), findings=findings, specs=specs
+                    path,
+                    env=self.env,
+                    home=_effective_home(self.env),
+                    findings=findings,
+                    specs=specs,
+                    listings=self._listings,
                 )
             self._clients[client] = (plugins, error, findings)
         return self._clients[client]

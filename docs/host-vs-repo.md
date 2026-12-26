@@ -24,6 +24,7 @@ modules:
 | User-scoped Antigravity plugins | **Per-Host** | `~/.gemini/config/plugins/` | `gardenia host setup --clients agy` / `host check` | All Antigravity sessions |
 | Subscription plans, quota cutoffs & credit reserves | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` | `gardenia host setup --reserve-*` / `host check` | All repos for OS user |
 | User-configured tools & plugins | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` (or `GARDENIA_HOST_CONFIG`) | Read by `gardenia host`, `gardenia check`, `repo init` / `render` / `check`, and `gardenia repos check` / `upgrade` | All repos for OS user |
+| [Host snippet blocks](reference.md#host-snippets) of plugins with `host_snippet = true` | **Per-Host** | `$CODEX_HOME/AGENTS.md`, `$CLAUDE_CONFIG_DIR/CLAUDE.md`, and `rules/AGENTS.md` in the installed Antigravity plugin | `gardenia host setup` / `host check` | All repos for OS user |
 | Checkouts of plugin releases for [the release channel](reference.md#the-release-channel) | **Per-Host** | `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<plugin>/` | Written by `gardenia host setup`; read by `host check`, and by the clients that install from them | All Codex, Claude Code, and Antigravity sessions |
 | Installed plugin `AGENTS.snippet.md` and optional `gardenia.plugin.toml` files | **Per-Host** | Each client's installed plugin root, or a local-directory plugin source (built-in plugins fall back to copies inside `gardenia`) | Read by `repo init`, `repos upgrade`, `gardenia check`, and `repos check`; read by `repo check` / `repo render` to validate `[params]`, where host problems are never fatal | All repos using the plugin or tool |
 | Managed repository registry | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (or `GARDENIA_REPOS_CONFIG`) | `gardenia repos` (`list`, `add`, `remove`, `scan`, `prune`) and primary `repo init` | All fleet sweeps for OS user |
@@ -121,6 +122,14 @@ choices = ["standard", "strict"]
 
 `gardenia` only checks types and substitutes values; what `profile` means stays inside
 `hotgate`. See [Typed plugin parameters](reference.md#typed-plugin-parameters).
+
+### Host-wide standing rules
+
+A plugin whose rules should apply in every repository on one workstation, without any repository
+naming it, sets `host_snippet = true` in its `[[plugins]]` entry. `gardenia host setup` then keeps its
+snippet block in each client's user-level instructions instead. No tracked `AGENTS.md` or
+`gardenia.toml` changes, so private rules stay on the host. See
+[host snippets](reference.md#host-snippets).
 
 ### 3. Opt a repository in
 
