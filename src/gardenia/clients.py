@@ -176,6 +176,17 @@ class ClientAdapter:
     # Whether the client refuses such a file when it does not name an owner.
     marketplace_needs_owner = False
 
+    def instructions_file(self, env: Mapping[str, str], home: Path) -> Path | None:
+        """Return the user-level instruction file that every session reads, or None when the client has none that
+        gardenia writes to and plugin_instructions_file names it per plugin."""
+
+        return None
+
+    def plugin_instructions_file(self, info: Mapping[str, Any]) -> Path | None:
+        """Return the always-on rules file inside an installed plugin, for a client without instructions_file."""
+
+        return None
+
     def version(self, path: str, env: Mapping[str, str]) -> str | None:
         try:
             probe = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
@@ -573,6 +584,10 @@ class ClaudeAdapter(ClientAdapter):
     state_variables = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR")
     marketplace_needs_owner = True
 
+    def instructions_file(self, env: Mapping[str, str], home: Path) -> Path | None:
+        value = env.get("CLAUDE_CONFIG_DIR", "")
+        return (Path.cwd() / value if value else home / ".claude") / "CLAUDE.md"
+
     def _trial_marker(self, trial: Path, places: list[Path], marker: str, env: Mapping[str, str]) -> bool:
         identifier = f"marker@{marker}"
         settings = places[0] / "settings.json"
@@ -767,6 +782,12 @@ class AgyAdapter(ClientAdapter):
     entry_shape = BARE_NAME
     entry_expected = "a name with no whitespace or @"
 
+    def plugin_instructions_file(self, info: Mapping[str, Any]) -> Path | None:
+        # The directory is the one agy plugin list reports; agy 1.6.4 has no variable that moves it. An install
+        # replaces the whole directory, so the file is written after the plugin steps.
+        root = info.get("install_path")
+        return Path(root) / "rules" / "AGENTS.md" if root and os.path.isdir(root) else None
+
     def read_origins(
         self,
         path: str,
@@ -891,6 +912,9 @@ class CodexAdapter(ClientAdapter):
     list_fallback_args = ("plugin", "list", "--json")
     marketplace_files = (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json")
     state_variables = ("CODEX_HOME",)
+
+    def instructions_file(self, env: Mapping[str, str], home: Path) -> Path | None:
+        return _codex_home(env, home) / "AGENTS.md"
 
     def _trial_marker(self, trial: Path, places: list[Path], marker: str, env: Mapping[str, str]) -> bool:
         config = places[0] / "config.toml"

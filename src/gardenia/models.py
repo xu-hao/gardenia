@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import math
 import os
 import re
@@ -70,6 +70,9 @@ class PluginSpec:
     # The plugin's hooks run ``cli``, so it is skipped wherever that CLI is skipped as platform-unsupported.
     requires_cli: bool = False
     channel: str = DEFAULT_BRANCH_CHANNEL
+    # Stamp the plugin's AGENTS.snippet.md, with these params, into each client's user-level instructions.
+    host_snippet: bool = False
+    params: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
 
 @dataclass(frozen=True)

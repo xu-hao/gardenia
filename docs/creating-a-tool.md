@@ -196,6 +196,11 @@ plugins are available across repositories; global instructions would apply even 
 the project has not opted in. The snippet plus `gardenia.toml` selection makes the rule
 reviewable in Git and limits it to the repositories that choose it.
 
+A rule that a workstation owner wants everywhere is the owner's choice, not the plugin's: they set
+[`host_snippet = true`](reference.md#host-snippets) in their `[[plugins]]` entry, and the same snippet
+and parameter manifest are used for their user-level instructions. Ship no `rules/AGENTS.md` for this;
+`gardenia` writes it into the installed Antigravity plugin.
+
 ### Declare typed placeholders
 
 At the plugin root, `gardenia.plugin.toml` describes parameters, not repository values:
