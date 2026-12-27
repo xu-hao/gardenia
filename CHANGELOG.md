@@ -2,12 +2,13 @@
 
 All notable changes to `gardenia` are documented in this file.
 
-## Unreleased
+## 0.8.0 — 2026-12-27
 
 - A `[[plugins]]` entry in the host `config.toml` can set `host_snippet = true`, with optional `[plugins.params]`, to have `gardenia host setup` keep the plugin's `AGENTS.snippet.md` block in each listed client's user-level instructions (Codex `AGENTS.md`, Claude Code `CLAUDE.md`, and `rules/AGENTS.md` in the installed Antigravity plugin), and `gardenia host check` report missing, drifted, malformed, or stale blocks under `"scope": "host"`. Setup changes only the block, removes it when the option is turned off, and never writes a repository's own instruction file (#110).
 - JSON changes: `host check --json` gains `host.host_snippets`, and `host setup --json` can carry actions with component `host-snippet:<client>:<plugin>` (#110).
 - **Breaking template change:** trim the `<!-- gardenia:begin --> ... <!-- gardenia:end -->` block rendered by `gardenia repo render` and `gardenia repo init` to repository-profile and host-hygiene guardrails only: canonical docs and optional `CHANGELOG.md` entries (`[params.gardenia] changelog`), hermetic test isolation, the documentation-only exemption (`[params.gardenia] docs_exemption`), the direct merge-gate fallback (emitted only when `agcoord` is absent from `tools`), and public-repository privacy. Workflow and release-readiness rules already owned by `agrein` and `agcoord` (issue tracking, `/var/tmp` worktrees, complete check logs, behavioral and failing-test-first TDD phrasing, `agc run` / `agc land <pr>`, live-operation approvals, and the `later`-label release rule) are removed from the `gardenia` block; `docs/releasing.md` now uses three-state GitHub milestones (`no milestone`, semver `X.Y.Z`, and `Backlog`). Run `gardenia repo init` (or `gardenia repos upgrade`) to refresh existing repositories; until then `gardenia repo check` reports older blocks as drifted (#108).
 - `gardenia repos upgrade` runs direct gates (when `agcoord` is not used) with `bash -c` instead of `bash -lc`, so login profiles such as Debian's `/etc/profile` do not reset `PATH` and drop the provisioned virtualenv's `bin/` directory before the gate runs (#106).
+- The repository declares an AGCoord overflow image (`.agcoord/overflow.json` and `.agcoord/Dockerfile`: Python 3.12 with `git` and the test, build, and docs dependencies), so a portable `agc run` check can run in an overflow pool without a host virtual environment. Landings stay local (#106).
 
 ## 0.7.2 — 2026-12-21
 
