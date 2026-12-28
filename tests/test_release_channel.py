@@ -340,7 +340,7 @@ def test_the_release_follows_the_cli_that_the_run_leaves_installed(
 def test_a_cli_held_to_the_brokers_line_holds_its_plugin(new_host: NewHost) -> None:
     host = new_host(channel="release")
     host.platform, host.broker_version = "linux", "0.9.3"
-    host.clis["agc"], host.index["agcoord"], host.index["portula"] = "0.9.0", ("agc", "0.9.3"), ("portula", "0.2.0")
+    host.clis["agc"], host.index["agcoord"], host.index["portula"] = "0.9.0", ("agc", "0.9.3"), ("portula", "0.4.0")
     host.add_command("agc")
     host.add_command("agcoord-broker")
     entry = f'source = "{SOURCE}"\ncli = "agcoord"'

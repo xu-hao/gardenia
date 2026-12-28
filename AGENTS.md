@@ -18,16 +18,15 @@ procedures listed in [docs/index.md](docs/index.md), the
 <!-- gardenia:end -->
 
 <!-- agrein:begin -->
-Default top-level implementation intake, first and later requests, to
-workstream-coordinator; honor explicit workflows. Use ticket-delivery before
-changes, epic-queue within epics, bug-investigation for defects, owner-escalation
-for rulings/live approvals, and handoff to wrap up. Delegate non-trivial
-implementation, bug-fix, and independent-review tickets where subagents exist;
-keep read-only questions, ticket upkeep, owner escalations, and explicit
-single-session/no-subagent fallback inline. Briefs name role and owning ticket
-or epic: leaf workers execute directly via ticket-delivery without delegation;
-epic/interior coordinators use epic-queue and dispatch the next level, returning
-child briefs to their parent if nested spawning is unavailable.
+Size intake proportionally: ticket-delivery for a single ticket (with
+bug-investigation for defects), epic-queue for one epic or nested sub-epics,
+project-coordinator for multiple epics, triage, or releases; honor explicit
+workflows. Use owner-escalation for rulings/live approvals, status-report for
+status/ETA, and handoff to wrap up. Delegate non-trivial implementation,
+bug-fix, and review work where subagents exist; keep read-only checks, ticket
+upkeep, escalations, and single-session fallback inline. Briefs name role and
+scope. Respect tracker assignees: claim yours first, update on handoff/park.
+Leaf workers and reviewers work directly (no CLI agents); coordinators dispatch.
 <!-- agrein:end -->
 
 <!-- agroute:begin -->

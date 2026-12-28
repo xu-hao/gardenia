@@ -120,9 +120,9 @@ class ReleaseHost:
             + f'[url "file://{root}/git/port-8443/"]\n  insteadOf = https://git.example.com:8443/\n',
             encoding="utf-8",
         )
-        self.clis = {"howhard": "6.0.0", "agr": "0.7.0"}
+        self.clis = {"howhard": "7.3.3", "agr": "0.18.1"}
         # What uv installs: the binary and the version of each package.
-        self.index = {"howhard": ("howhard", "6.0.0"), "agroute": ("agr", "0.7.0")}
+        self.index = {"howhard": ("howhard", "7.3.3"), "agroute": ("agr", "0.18.1")}
         for name in (client, "uv", *self.clis):
             self.add_command(name)
         self.platform = "darwin"

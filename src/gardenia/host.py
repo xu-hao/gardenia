@@ -338,10 +338,9 @@ def load_host_config(env: Mapping[str, str] | None = None) -> HostConfig:
     path = effective_host_config_path(effective_env)
     if path.is_dir():
         raise _config_error(path, "path is a directory.")
-    if not path.exists():
-        return HostConfig(path=path, exists=False)
+    exists = path.exists()
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = tomllib.loads(path.read_text(encoding="utf-8")) if exists else {}
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise _config_error(path, str(exc)) from exc
 
@@ -363,13 +362,28 @@ def load_host_config(env: Mapping[str, str] | None = None) -> HostConfig:
         plugin = _parse_plugin_entry(
             item, plugins.get(item["name"]), host_channel=host_channel, path=path, env=effective_env
         )
+        plugins[plugin.name] = plugin
+
+    for tool in tools.values():
+        for name in tool.requires_tools:
+            if name not in tools:
+                raise _config_error(path, f"tool '{tool.name}' requires unknown tool '{name}'.")
+            if tools[name].linux_only and not tool.linux_only:
+                raise _config_error(path, f"tool '{tool.name}' requires Linux-only tool '{name}' outside Linux.")
+
+    for plugin in plugins.values():
         if plugin.cli is not None and plugin.cli not in tools:
             raise _config_error(path, f"plugin '{plugin.name}' references unknown tool cli = '{plugin.cli}'.")
-        plugins[plugin.name] = plugin
+        for name in plugin.requires_plugins:
+            if name not in plugins:
+                raise _config_error(path, f"plugin '{plugin.name}' requires unknown plugin '{name}'.")
+            missing = sorted(set(plugin.clients) - set(plugins[name].clients))
+            if missing:
+                raise _config_error(path, f"plugin '{plugin.name}' requires plugin '{name}' on {', '.join(missing)}.")
 
     return HostConfig(
         path=path,
-        exists=True,
+        exists=exists,
         tools=tuple(tools.values()),
         plugins=tuple(plugins.values()),
         plugin_channel=host_channel,
@@ -854,6 +868,13 @@ def _inspect_agcoord_broker(
         "capacities": payload.get("capacities") if isinstance(payload.get("capacities"), dict) else {},
         "resource_bindings": bindings,
     }
+
+
+def _explain_requirement(findings: list[Finding], component: str, explanation: str) -> None:
+    """Keep one diagnosis and the existing repair command for each companion problem."""
+    for index, finding in enumerate(findings):
+        if finding.component == component:
+            findings[index] = replace(finding, message=f"{finding.message} {explanation}")
 
 
 def _evaluate_client_plugins(
@@ -1647,6 +1668,13 @@ def check_host(
             findings=findings,
         )
 
+        clis[spec.name]["requires_tools"] = list(spec.requires_tools)
+
+    for spec in config.tools:
+        if clis[spec.name]["status"] != "skipped":
+            for name in spec.requires_tools:
+                _explain_requirement(findings, name, f"'{spec.name}' requires the '{name}' CLI.")
+
     leftover_clis = _inspect_leftover_clis(config, env=effective_env)
 
     cli_versions = {pkg: info.get("version") for pkg, info in clis.items()}
@@ -1731,8 +1759,10 @@ def check_host(
             client, path, home=home, env=effective_env, findings=findings, specs=specs, listings=listings
         )
         error_command = ADAPTERS[client].failed_listing_command(path, listings)
-        for info in plugins.values():
-            info["from_release"] = None
+        for spec in specs:
+            if spec.name in plugins:
+                plugins[spec.name]["requires_plugins"] = list(spec.requires_plugins)
+                plugins[spec.name]["from_release"] = None
         if follows_releases and err is None:
             err, error_command = ADAPTERS[client].read_origins(path, effective_env, findings, plugins, checkouts)
         # A plugin whose hooks run a CLI that is platform-unsupported here is not expected, so it is neither
@@ -1755,6 +1785,13 @@ def check_host(
                     )
             expected = tuple(spec for spec in specs if spec.name not in unsupported)
             _evaluate_client_plugins(client, plugins, cli_versions, findings, expected, releases, blocked)
+            for spec in expected:
+                info = plugins[spec.name]
+                if info.get("installed") and info.get("enabled"):
+                    for name in spec.requires_plugins:
+                        _explain_requirement(
+                            findings, f"{client}:{name}", f"'{spec.name}' requires the '{name}' plugin on '{client}'."
+                        )
 
         clients_report[client] = {
             "installed": True,
