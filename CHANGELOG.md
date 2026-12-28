@@ -2,7 +2,11 @@
 
 All notable changes to `gardenia` are documented in this file.
 
-## Unreleased
+## 0.9.0 — 2026-12-28
+
+- Run `gardenia host setup` before upgrading Portula to 0.5.0. Setup can keep
+  Portula 0.4.0 because it meets the minimum. To get 0.5.0, upgrade Portula
+  explicitly with the installer that manages it.
 
 - Gardenia now checks that `portula` has the `agroute` and `howhard` CLIs and plugins. Host configuration rejects gaps in client or platform coverage. Host checks name the dependency in companion findings and expose `requires_tools` and `requires_plugins` in JSON.
 - Minimum CLI versions rise to `howhard` 7.3.3, `agroute` 0.18.1 and `portula` 0.4.0. The offline `agrein` block now follows 0.12.0 intake guidance for tickets, epics and projects.
