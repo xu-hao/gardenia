@@ -20,7 +20,7 @@ or `howhard`, and never calls `agc` recursively from inside an already admitted 
 | COORDINATOR (interactive session in primary checkout or epic control plane)              |
 |                                                                                          |
 |  1. Triage, dependency DAG & upfront owner rulings                                       |
-|     -> agrein: workstream-coordinator + ticket-delivery + epic-queue + owner-escalation  |
+|     -> agrein: project-coordinator + ticket-delivery + epic-queue + owner-escalation  |
 |                                                                                          |
 |  2. Filter eligible routes within live subscription quotas & credit reserves             |
 |     -> agr usage                                                                         |
@@ -115,8 +115,8 @@ or `howhard`, and never calls `agc` recursively from inside an already admitted 
 synchronizes, and audits the environment around that loop:
 
 - **Workstation (`gardenia host`)** — `gardenia host setup` and `gardenia host check`
-  ensure `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`), `agc` (`>= 0.10.0` on Linux),
-  `portula` (`>= 0.2.0` on Linux, where it also needs `tmux`), the
+  ensure `howhard` (`>= 7.3.3`), `agr` (`>= 0.18.1`), `agc` (`>= 0.10.0` on Linux),
+  `portula` (`>= 0.4.0` on Linux, where it also needs `tmux`), the
   Linux `agc` broker (preserving active `cgroup-v2` enforcement), user-scoped client
   plugins (`codex`, `claude`, `agy`), and `~/.config/agroute/config.toml` reserves are
   installed and version-aligned. `agrein` is a plugin only, so no CLI is expected for it, and

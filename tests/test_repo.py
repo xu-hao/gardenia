@@ -382,7 +382,7 @@ def test_repo_init_stamps_builtin_blocks_offline_and_follows_profile_changes(tmp
         "# Rules\n\nKeep me.\n\n"
         f"{data['managed_block']}\n\n{_block('agrein')}\n\n{_block('agroute')}\n\n{_block('agcoord')}\n"
     )
-    assert "workstream-coordinator" in text
+    assert "project-coordinator" in text
     assert "handoff to wrap up" in text
     assert "howhard:begin" not in text
     chk = run_cli(["repo", "check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env)

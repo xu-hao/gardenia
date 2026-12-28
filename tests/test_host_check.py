@@ -44,14 +44,14 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
     assert "agrein" not in data["host"]["clis"]
     assert data["host"]["leftover_clis"] == {}
     assert data["host"]["clis"]["portula"]["binary"] == "portula"
-    assert data["host"]["clis"]["portula"]["min_version"] == "0.2.0"
-    assert data["host"]["clis"]["portula"]["version"] == "0.2.0"
+    assert data["host"]["clis"]["portula"]["min_version"] == "0.4.0"
+    assert data["host"]["clis"]["portula"]["version"] == "0.4.0"
     assert data["host"]["clis"]["portula"]["status"] == "ok"
-    assert data["host"]["clis"]["howhard"]["min_version"] == "6.0.0"
-    assert data["host"]["clis"]["howhard"]["version"] == "6.0.0"
+    assert data["host"]["clis"]["howhard"]["min_version"] == "7.3.3"
+    assert data["host"]["clis"]["howhard"]["version"] == "7.3.3"
     assert data["host"]["clis"]["howhard"]["status"] == "ok"
-    assert data["host"]["clis"]["agroute"]["min_version"] == "0.7.0"
-    assert data["host"]["clis"]["agroute"]["version"] == "0.7.0"
+    assert data["host"]["clis"]["agroute"]["min_version"] == "0.18.1"
+    assert data["host"]["clis"]["agroute"]["version"] == "0.18.1"
     assert data["host"]["clis"]["agroute"]["status"] == "ok"
     assert data["host"]["broker"]["mode"] == "cgroup-v2"
     assert data["host"]["broker"]["enforced"] is True
@@ -63,10 +63,10 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
 def test_host_check_takes_codex_versions_from_plugin_list_not_the_cache(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_file = tmp_path / "calls.jsonl"
-    install_healthy_host_shims(bin_dir, home, agr_ver="0.10.0", log_path=log_file)
+    install_healthy_host_shims(bin_dir, home, agr_ver="0.18.1", log_path=log_file)
 
     # Cached copies of agroute at other versions, including a higher one, do not change the version codex lists.
-    for ver in ("0.5.2", "0.9.1", "0.11.0"):
+    for ver in ("0.5.2", "0.9.1", "0.19.0"):
         manifest = home / ".codex" / "plugins" / "cache" / "agroute" / "agroute" / ver / "plugin.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps({"name": "agroute", "version": ver}), encoding="utf-8")
@@ -74,8 +74,8 @@ def test_host_check_takes_codex_versions_from_plugin_list_not_the_cache(tmp_path
     proc = run_cli(["host", "check", "--clients", "codex", "--strict", "--json"], cwd=tmp_path, env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     codex_plugins = json.loads(proc.stdout)["host"]["clients"]["codex"]["plugins"]
-    assert codex_plugins["agroute"]["version"] == "0.10.0"
-    assert codex_plugins["howhard"]["version"] == "6.0.0"
+    assert codex_plugins["agroute"]["version"] == "0.18.1"
+    assert codex_plugins["howhard"]["version"] == "7.3.3"
 
     # Codex is asked for its plugin list and its version, and for nothing else.
     calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines()]
@@ -88,30 +88,30 @@ def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path
     install_healthy_host_shims(
         bin_dir,
         home,
-        howhard_ver="6.0.0",
-        agr_ver="0.7.0",
+        howhard_ver="7.3.3",
+        agr_ver="0.18.1",
         agc_ver="0.10.1",
         # The agrein plugin has no CLI, so its three different versions never count as drift.
         agy_plugins=[
             {"name": "agrein", "enabled": True, "version": "0.8.0"},
             {"name": "agcoord", "enabled": True, "version": "0.9.1"},
-            {"name": "howhard", "enabled": True, "version": "6.0.0"},
-            {"name": "agroute", "enabled": True, "version": "0.7.0"},
-            {"name": "portula", "enabled": True, "version": "0.2.0"},
+            {"name": "howhard", "enabled": True, "version": "7.3.3"},
+            {"name": "agroute", "enabled": True, "version": "0.18.1"},
+            {"name": "portula", "enabled": True, "version": "0.4.0"},
         ],
         claude_plugins=[
             {"id": "agrein@agrein", "version": "0.6.0", "scope": "user", "enabled": True},
             {"id": "agcoord@agcoord", "version": "0.10.1", "scope": "user", "enabled": True},
-            {"id": "howhard@howhard", "version": "6.0.0", "scope": "user", "enabled": True},
-            {"id": "agroute@agroute", "version": "0.7.0", "scope": "user", "enabled": True},
+            {"id": "howhard@howhard", "version": "7.3.3", "scope": "user", "enabled": True},
+            {"id": "agroute@agroute", "version": "0.18.1", "scope": "user", "enabled": True},
             {"id": "portula@portula", "version": "0.1.0", "scope": "user", "enabled": True},
         ],
         codex_versions={
             "agrein": "0.9.1",
             "agcoord": "0.10.1",
-            "howhard": "6.0.0",
+            "howhard": "7.3.3",
             "agroute": "0.5.2",
-            "portula": "0.2.0",
+            "portula": "0.4.0",
         },
     )
 
@@ -134,7 +134,7 @@ def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path
 
 def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
-    # Only install outdated howhard (5.0.0 < 6.0.0); omit agr and agc.
+    # Only install outdated howhard (5.0.0 < 7.3.3); omit agr and agc.
     make_python_shim(
         bin_dir,
         "howhard",
@@ -151,18 +151,18 @@ def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config
     assert proc.returncode == 1
     data = json.loads(proc.stdout)
     assert data["ok"] is False
-    assert data["host"]["clis"]["howhard"]["min_version"] == "6.0.0"
+    assert data["host"]["clis"]["howhard"]["min_version"] == "7.3.3"
     assert data["host"]["clis"]["howhard"]["version"] == "5.0.0"
     assert data["host"]["clis"]["howhard"]["status"] == "outdated"
     assert any(
-        f["component"] == "howhard" and "version 5.0.0 is below minimum 6.0.0" in f["message"]
+        f["component"] == "howhard" and "version 5.0.0 is below minimum 7.3.3" in f["message"]
         for f in data["findings"]
     )
     assert "agrein" not in data["host"]["clis"]
     assert not any(f["component"] == "agrein" for f in data["findings"])
     assert data["host"]["clis"]["portula"]["status"] == "missing"
     assert any(
-        f["component"] == "portula" and "portula >= 0.2.0" in f["message"]
+        f["component"] == "portula" and "portula >= 0.4.0" in f["message"]
         for f in data["findings"]
     )
     assert data["host"]["clis"]["agroute"]["status"] == "missing"
@@ -174,9 +174,9 @@ def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config
 @pytest.mark.parametrize(
     ("shim_kwarg", "component", "installed_version", "min_version"),
     [
-        ("portula_ver", "portula", "0.1.0", "0.2.0"),
-        ("howhard_ver", "howhard", "5.0.0", "6.0.0"),
-        ("agr_ver", "agroute", "0.6.9", "0.7.0"),
+        ("portula_ver", "portula", "0.1.0", "0.4.0"),
+        ("howhard_ver", "howhard", "5.0.0", "7.3.3"),
+        ("agr_ver", "agroute", "0.6.9", "0.18.1"),
     ],
 )
 def test_host_check_rejects_cli_just_below_required_minimum(
@@ -202,6 +202,8 @@ def test_host_check_rejects_cli_just_below_required_minimum(
     errors = [f for f in data["findings"] if f["severity"] == "error"]
     assert [f["component"] for f in errors] == [component]
     assert f"version {installed_version} is below minimum {min_version}" in errors[0]["message"]
+    if component != "portula":
+        assert f"'portula' requires the '{component}' CLI" in errors[0]["message"]
 
 
 def test_host_check_skips_agcoord_on_non_linux_unless_requested(tmp_path: Path) -> None:
@@ -228,7 +230,7 @@ def test_host_check_skips_agcoord_on_non_linux_unless_requested(tmp_path: Path) 
 def test_host_check_skips_portula_plugins_wherever_the_portula_cli_is_skipped(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     # No client has the portula plugin, and the portula CLI is gone too.
-    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0"}
+    healthy = {"agcoord": "0.10.1", "howhard": "7.3.3", "agroute": "0.18.1"}
     install_healthy_host_shims(
         bin_dir,
         home,
@@ -498,7 +500,7 @@ def _agrein_plugin_state(
             id="both",
         ),
         pytest.param(
-            {"uv": {"howhard": "6.0.0"}},
+            {"uv": {"howhard": "7.3.3"}},
             [],
             "remove {path} with the tool that installed it (neither uv nor pipx lists it)",
             id="unmanaged",
@@ -1207,7 +1209,7 @@ def test_host_check_leaves_agrein_cli_to_the_host_config_that_defines_that_tool(
 
 def test_host_check_does_not_compare_agrein_plugin_version_with_a_cli(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
-    healthy = {"agcoord": "0.10.1", "howhard": "6.0.0", "agroute": "0.7.0", "portula": "0.2.0"}
+    healthy = {"agcoord": "0.10.1", "howhard": "7.3.3", "agroute": "0.18.1", "portula": "0.4.0"}
     install_healthy_host_shims(
         bin_dir,
         home,
@@ -1246,3 +1248,24 @@ def test_host_check_keeps_the_leftover_cli_while_a_nameless_codex_agrein_fork_pl
     )
     (finding,) = [f for f in data["findings"] if f["component"] == "agrein"]
     assert "The installed agrein plugin on codex (user 0.8.0 as agrein@fork) still runs it." in finding["message"]
+
+
+@pytest.mark.parametrize("platform, enabled", [("linux", True), ("linux", False), ("darwin", True)])
+def test_portula_companion_findings(tmp_path: Path, platform: str, enabled: bool) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(
+        bin_dir, home,
+        codex_versions={"agrein": "0.12.0", "agcoord": "0.10.1", "portula": "0.4.0", "howhard": "7.3.3"},
+        codex_enabled={"portula": enabled, "howhard": False},
+    )
+    (bin_dir / "agr").unlink()
+    report = check_host(env=env, platform=platform, clients=["codex"])
+    assert report["host"]["clis"]["portula"]["requires_tools"] == ["agroute", "howhard"]
+    plugins = report["host"]["clients"]["codex"]["plugins"]
+    assert plugins["portula"]["requires_plugins"] == ["agroute", "howhard"]
+    findings = {f["component"]: f for f in report["findings"]}
+    assert ("'portula' requires the 'agroute' CLI" in findings["agroute"]["message"]) == (platform == "linux")
+    for name in ("agroute", "howhard"):
+        finding = findings[f"codex:{name}"]
+        assert finding["remediation"]
+        assert (f"'portula' requires the '{name}' plugin" in finding["message"]) == (platform == "linux" and enabled)

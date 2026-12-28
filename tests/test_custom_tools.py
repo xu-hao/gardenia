@@ -112,7 +112,7 @@ def _hotgate_host(
     }
     builtin_agy = [
         {"name": spec.name, "enabled": True, "version": version}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.2.0"), strict=True)
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "7.3.3", "0.18.1", "0.4.0"), strict=True)
     ]
     builtin_claude = [
         {"id": f"{item['name']}@{item['name']}", "version": item["version"], "scope": "user", "enabled": True}
@@ -198,7 +198,7 @@ def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> Non
         "portula": "portula",
     }
     portula = merged.tool("portula")
-    assert portula is not None and (portula.binary, portula.min_version, portula.linux_only) == ("portula", "0.2.0", True)
+    assert portula is not None and (portula.binary, portula.min_version, portula.linux_only) == ("portula", "0.4.0", True)
     assert merged.tool("agrein") is None
     # Only portula's plugin runs its CLI from hooks, so only it is skipped where that CLI is.
     assert {spec.name for spec in merged.plugins if spec.requires_cli} == {"portula"}
@@ -792,7 +792,7 @@ def _builtin_snippet_host(tmp_path: Path) -> tuple[HotgateHost, Path]:
     (root / "AGENTS.snippet.md").write_text("<!-- agrein:begin -->\n- Installed agrein guidance.\n<!-- agrein:end -->\n")
     claude = [
         {"id": f"{spec.name}@{spec.name}", "version": version, "scope": "user", "enabled": True}
-        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "6.0.0", "0.7.0", "0.2.0"), strict=True)
+        for spec, version in zip(BUILTIN_PLUGINS, ("0.9.0", "0.10.1", "7.3.3", "0.18.1", "0.4.0"), strict=True)
     ]
     claude[0]["installPath"] = str(root)
     install_healthy_host_shims(host.bin_dir, host.home, claude_plugins=claude)
@@ -1237,3 +1237,33 @@ def test_agy_staged_remediation_clones_before_install(tmp_path: Path, installed:
         assert remediation.index("git clone") < remediation.index("agy plugin uninstall hotgate") < remediation.index("agy plugin install")
     else:
         assert "agy plugin uninstall" not in remediation
+
+
+@pytest.mark.parametrize("name", ["agroute", "howhard"])
+def test_portula_companions_must_cover_its_clients(tmp_path: Path, name: str) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    override = f'[[plugins]]\nname = "{name}"\nclients = ["claude"]\n'
+    _write_config(env, override)
+    with pytest.raises(GardeniaError, match=f"portula.*requires plugin '{name}'.*codex"):
+        load_host_config(env)
+    _write_config(env, override + '[[plugins]]\nname = "portula"\nclients = ["claude"]\n')
+    config = load_host_config(env)
+    assert config.plugin("portula").requires_plugins == ("agroute", "howhard")
+    assert config.tool("portula").requires_tools == ("agroute", "howhard")
+
+
+def test_portula_companions_must_cover_its_platforms(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    _write_config(env, '[[tools]]\nname = "portula"\nlinux_only = false\n'
+                       '[[tools]]\nname = "agroute"\nlinux_only = true\n')
+    with pytest.raises(GardeniaError, match="portula.*Linux-only.*agroute"):
+        load_host_config(env)
+
+
+@pytest.mark.parametrize("kind", ["tool", "plugin"])
+def test_unknown_builtin_companion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    specs = BUILTIN_TOOLS if kind == "tool" else BUILTIN_PLUGINS
+    monkeypatch.setattr(f"gardenia.host.BUILTIN_{kind.upper()}S", tuple(s for s in specs if s.name != "howhard"))
+    with pytest.raises(GardeniaError, match=f"portula.*unknown {kind} 'howhard'"):
+        load_host_config(env)

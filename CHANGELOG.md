@@ -2,6 +2,11 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- Gardenia now checks that `portula` has the `agroute` and `howhard` CLIs and plugins. Host configuration rejects gaps in client or platform coverage. Host checks name the dependency in companion findings and expose `requires_tools` and `requires_plugins` in JSON.
+- Minimum CLI versions rise to `howhard` 7.3.3, `agroute` 0.18.1 and `portula` 0.4.0. The offline `agrein` block now follows 0.12.0 intake guidance for tickets, epics and projects.
+
 ## 0.8.0 — 2026-12-27
 
 - A `[[plugins]]` entry in the host `config.toml` can set `host_snippet = true`, with optional `[plugins.params]`, to have `gardenia host setup` keep the plugin's `AGENTS.snippet.md` block in each listed client's user-level instructions (Codex `AGENTS.md`, Claude Code `CLAUDE.md`, and `rules/AGENTS.md` in the installed Antigravity plugin), and `gardenia host check` report missing, drifted, malformed, or stale blocks under `"scope": "host"`. Setup changes only the block, removes it when the option is turned off, and never writes a repository's own instruction file (#110).

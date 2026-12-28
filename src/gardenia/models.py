@@ -51,6 +51,7 @@ class CliSpec:
     min_version: str
     linux_only: bool = False
     install_target: str = ""
+    requires_tools: tuple[str, ...] = ()
 
     @property
     def target(self) -> str:
@@ -73,6 +74,7 @@ class PluginSpec:
     # Stamp the plugin's AGENTS.snippet.md, with these params, into each client's user-level instructions.
     host_snippet: bool = False
     params: Mapping[str, Any] = field(default_factory=dict, hash=False)
+    requires_plugins: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,10 +92,12 @@ class RetiredCliSpec:
 
 
 BUILTIN_TOOLS: tuple[CliSpec, ...] = (
-    CliSpec(name="howhard", binary="howhard", min_version="6.0.0", linux_only=False),
-    CliSpec(name="agroute", binary="agr", min_version="0.7.0", linux_only=False),
+    CliSpec(name="howhard", binary="howhard", min_version="7.3.3", linux_only=False),
+    CliSpec(name="agroute", binary="agr", min_version="0.18.1", linux_only=False),
     CliSpec(name="agcoord", binary="agc", min_version="0.10.0", linux_only=True),
-    CliSpec(name="portula", binary="portula", min_version="0.2.0", linux_only=True),
+    CliSpec(
+        name="portula", binary="portula", min_version="0.4.0", linux_only=True, requires_tools=("agroute", "howhard")
+    ),
 )
 
 # agrein is plugin-only: its plugin has no CLI to compare versions with.
@@ -102,7 +106,10 @@ BUILTIN_PLUGINS: tuple[PluginSpec, ...] = (
     PluginSpec(name="agcoord", source=f"{GITHUB_OWNER}/agcoord", cli="agcoord"),
     PluginSpec(name="howhard", source=f"{GITHUB_OWNER}/howhard", cli="howhard"),
     PluginSpec(name="agroute", source=f"{GITHUB_OWNER}/agroute", cli="agroute"),
-    PluginSpec(name="portula", source=f"{GITHUB_OWNER}/portula", cli="portula", requires_cli=True),
+    PluginSpec(
+        name="portula", source=f"{GITHUB_OWNER}/portula", cli="portula", requires_cli=True,
+        requires_plugins=("agroute", "howhard"),
+    ),
 )
 
 RETIRED_TOOLS: tuple[RetiredCliSpec, ...] = (

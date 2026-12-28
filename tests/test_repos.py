@@ -2060,7 +2060,7 @@ def test_repos_upgrade_package_agrein_refreshes_policy_unless_declared_dependenc
     )
     agents_path = host_tool_repo / "AGENTS.md"
     drifted_agents = agents_path.read_text(encoding="utf-8").replace(
-        "workstream-coordinator", "legacy-agrein-wording"
+        "project-coordinator", "legacy-agrein-wording"
     )
     assert drifted_agents != agents_path.read_text(encoding="utf-8")
     agents_path.write_text(drifted_agents, encoding="utf-8")

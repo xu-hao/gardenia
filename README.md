@@ -8,8 +8,8 @@
 
 Scaling coding agents beyond a single chat window takes four things working together:
 
-- **Standardized workflow ([`agrein`](https://github.com/xu-hao/agrein)):** Turns individual agents from ad-hoc sessions into a repeatable production line — workstream coordination, issue-isolated worktrees, bug-first reproduction, dependency DAGs for epics, and clean PR handoffs. It is a plugin only (skills and an `AGENTS.md` block), with no command of its own.
-- **Coordinator continuity ([`portula`](https://github.com/xu-hao/portula)):** Keeps one coordinator going across Codex, Claude Code, and Antigravity in an isolated `tmux` session, with one baton per workstream and a handoff to another host when the active one runs low. Linux only.
+- **Standardized workflow ([`agrein`](https://github.com/xu-hao/agrein)):** Turns individual agents from ad-hoc sessions into a repeatable production line — project and epic coordination, issue-isolated worktrees, bug-first reproduction, dependency DAGs for epics, and clean PR handoffs. It is a plugin only (skills and an `AGENTS.md` block), with no command of its own.
+- **Coordinator continuity ([`portula`](https://github.com/xu-hao/portula)):** Keeps one coordinator going across Codex, Claude Code, and Antigravity in an isolated `tmux` session, with a handoff when the active host runs low on credit. On Linux, it requires the `agroute` and `howhard` CLIs and both plugins on each participating client.
 - **Agent-agnostic routing & token optimization ([`agroute`](https://github.com/xu-hao/agroute) + [`howhard`](https://github.com/xu-hao/howhard)):** Interoperates across coding agents (`Claude Code`, `Codex`, `Antigravity`, and beyond), balances live usage limits, and learns the lightest model and effort level each task actually needs.
 - **Resource management & distributed compute ([`agcoord`](https://github.com/xu-hao/agcoord)):** Enforces local CPU and memory limits, overflows heavy or queued jobs onto remote/cloud runners, and lands concurrent PRs safely through a merge queue.
 
@@ -22,7 +22,7 @@ uv tool install gardenia
 cd /path/to/your/repo && gardenia init
 ```
 
-Open your coding agent (`claude`, `codex`, `agy`, etc.) in that repository (or, on Linux with `tmux`, start a single-baton coordinator session with `portula coord`) and give it a task — your agents handle the rest. To watch live activity, run `portula status` (workstreams & batons), `agr tui` (routing & quotas), or `agc tui` (jobs, compute & merge queue).
+Open your coding agent (`claude`, `codex`, `agy`, etc.) in that repository (or, on Linux with `tmux`, start a coordinator session with `portula coord`) and give it a task — your agents handle the rest. To watch live activity, run `portula tui` or `portula org` (portfolio → project → epic → leaf), `agr tui` (routing & quotas), or `agc tui` (jobs, compute & merge queue).
 
 ## Commands
 

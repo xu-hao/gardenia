@@ -367,8 +367,8 @@ Checks performed (items 1, 3, 4, 6, and 7 also cover [configured tools and
 plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for its listed
 `clients`):
 
-1. Host CLIs on `PATH`: `howhard` (`>= 6.0.0`), `agr` (`>= 0.7.0`), and on Linux `agc`
-   (`>= 0.10.0`) and `portula` (`>= 0.2.0`). `portula` also needs `tmux`, which `gardenia`
+1. Host CLIs on `PATH`: `howhard` (`>= 7.3.3`), `agr` (`>= 0.18.1`), and on Linux `agc`
+   (`>= 0.10.0`) and `portula` (`>= 0.4.0`). `portula` also needs `tmux`, which `gardenia`
    neither installs nor checks. An `agrein` CLI is not expected any more: one found on
    `PATH` is a [leftover](#plugin-only-agrein-and-leftover-clis), reported as a `warning`
    (component `agrein`) that names the clients, and the scope and project of a project-scoped
@@ -501,8 +501,18 @@ A plugin on the release channel ([`plugin_channel`](#plugin_channel), or `channe
 
 ### portula
 
+`portula` requires the `agroute` (`agr`) and `howhard` CLIs and both plugins on every
+client that runs its plugin. When narrowing either companion's `clients`, narrow
+`portula` to the same clients or a subset. Gardenia rejects incompatible coverage
+when loading the host configuration, even for a check restricted by `--clients`.
+
+In `host check --json`, each `host.clis.<name>.requires_tools` and
+`host.clients.<client>.plugins.<name>.requires_plugins` lists the built-in
+dependencies. These arrays are read-only. A companion finding names the dependent
+and retains the repair command and severity. See [companion checks](companions.md).
+
 `portula` takes over coordinator continuity and is part of the default stack. Setup installs
-its CLI (`>= 0.1.0`, Linux only) with the selected installer, and its plugin on every target
+its CLI (`>= 0.4.0`, Linux only) with the selected installer, and its plugin on every target
 client: from the `portula` marketplace as `portula@portula` on Codex and Claude Code, and from
 the GitHub repository on Antigravity. The plugin version equals the CLI version, so a drifted
 plugin is refreshed like the `howhard` or `agcoord` plugin. `--with-agcoord` does not affect
@@ -1110,8 +1120,8 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     "home": "/home/user",
     "detected_clients": ["codex", "claude", "agy"],
     "clis": {
-      "howhard": {"package": "howhard", "install_target": "howhard", "binary": "howhard", "min_version": "6.0.0", "installed": true, "path": "/home/user/.local/bin/howhard", "version": "6.0.0", "status": "ok", "reason": null},
-      "portula": {"package": "portula", "install_target": "portula", "binary": "portula", "min_version": "0.2.0", "installed": true, "path": "/home/user/.local/bin/portula", "version": "0.2.0", "status": "ok", "reason": null}
+      "howhard": {"package": "howhard", "install_target": "howhard", "binary": "howhard", "requires_tools": [], "min_version": "7.3.3", "installed": true, "path": "/home/user/.local/bin/howhard", "version": "7.3.3", "status": "ok", "reason": null},
+      "portula": {"package": "portula", "install_target": "portula", "binary": "portula", "requires_tools": ["agroute", "howhard"], "min_version": "0.4.0", "installed": true, "path": "/home/user/.local/bin/portula", "version": "0.4.0", "status": "ok", "reason": null}
     },
     "leftover_clis": {},
     "broker": {
@@ -1124,7 +1134,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
     },
     "plugins": {
       "agrein": {"source": "xu-hao/agrein", "channel": "default-branch", "wanted_tag": null, "reason": null},
-      "howhard": {"source": "xu-hao/howhard", "channel": "release", "wanted_tag": "v6.0.0", "reason": null}
+      "howhard": {"source": "xu-hao/howhard", "channel": "release", "wanted_tag": "v7.3.3", "reason": null}
     },
     "clients": {},
     "host_snippets": [
