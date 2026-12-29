@@ -1548,13 +1548,25 @@ def test_repos_upgrade_no_upgrade_locks_still_provisions_pyproject_venv_for_gate
     _install_venv_uv_shim(bin_dir, uv_log)
     make_python_shim(bin_dir, "cargo", "import sys\nsys.exit(2)\n", log_path=cargo_log)
 
+    py_posix = Path(sys.executable).as_posix()
+    verify_venv_py = (
+        "import json, os, pathlib, re, sys; "
+        "raw_venv = os.environ['VIRTUAL_ENV']; "
+        "raw_tool = sys.argv[1]; "
+        "raw_tool = (f'{raw_tool[1]}:{raw_tool[2:]}' if (os.name == 'nt' and re.match(r'^/[A-Za-z]/', raw_tool)) else raw_tool); "
+        "venv_dir = pathlib.Path(raw_venv).resolve(); "
+        "tool_path = pathlib.Path(raw_tool).resolve(); "
+        "expected = (venv_dir / ('Scripts' if os.name == 'nt' else 'bin') / tool_path.name).resolve(); "
+        "assert os.path.normcase(str(tool_path)) == os.path.normcase(str(expected)), (tool_path, expected); "
+        "assert (tool_path.stem.lower() == 'venv-tool' if os.name == 'nt' else tool_path.name == 'venv-tool'), tool_path; "
+        f"open({gate_marker.as_posix()!r}, 'a', encoding='utf-8').write(json.dumps({{'venv': str(venv_dir), 'tool': str(tool_path)}}) + '\\n')"
+    )
     gate_body = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         'test -n "${VIRTUAL_ENV:-}"\n'
-        'case "$(command -v venv-tool)" in */venv/bin/venv-tool|*/venv/Scripts/venv-tool) ;; *) exit 1 ;; esac\n'
+        f"'{py_posix}' -c \"{verify_venv_py}\" \"$(command -v venv-tool)\"\n"
         'test "$(venv-tool)" = "venv-active"\n'
-        f"echo ran >> '{gate_marker.as_posix()}'\n"
     )
     repos = [
         _init_repo_with_bare_origin(
@@ -1606,7 +1618,19 @@ def test_repos_upgrade_no_upgrade_locks_still_provisions_pyproject_venv_for_gate
     )
     for entry in gate_only.values():
         assert entry["status"] == "up_to_date"
-    assert gate_marker.read_text(encoding="utf-8").splitlines() == ["ran", "ran"]
+    recorded_runs = [json.loads(line) for line in gate_marker.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(recorded_runs) == 2
+    assert len({os.path.normcase(item["venv"]) for item in recorded_runs}) == 2
+    expected_scripts_dir = "Scripts" if sys.platform == "win32" else "bin"
+    for item in recorded_runs:
+        venv_resolved = Path(item["venv"]).resolve()
+        tool_resolved = Path(item["tool"]).resolve()
+        expected_tool = (venv_resolved / expected_scripts_dir / tool_resolved.name).resolve()
+        assert os.path.normcase(str(tool_resolved)) == os.path.normcase(str(expected_tool))
+        if sys.platform == "win32":
+            assert tool_resolved.stem.lower() == "venv-tool"
+        else:
+            assert tool_resolved.name == "venv-tool"
     _assert_provisioned_without_upgrades()
     _assert_no_upgrade_leftovers(tmp_path, env, repos)
 

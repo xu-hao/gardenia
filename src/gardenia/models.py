@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 from dataclasses import asdict, dataclass, field
+import errno
 import math
 import ntpath
 import os
@@ -460,19 +463,126 @@ def outside_repo_cwd(*, platform: str | None = None) -> str:
     return os.sep if os.name != "nt" else "/"
 
 
-def _clear_readonly_and_retry(func: Any, failed_path: str, _exc_info: Any) -> None:
+def _is_st_link_or_reparse(st: os.stat_result, path: str) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None and is_junction(path):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(file_attrs & reparse_flag)
+
+
+def _is_permission_error(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) or (
+        isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM)
+    )
+
+
+def _repair_non_link_mode(target: str, *, is_dir: bool) -> bool:
+    """Restore owner read/write(/search) bits on a verified non-link, non-reparse entry."""
+
     try:
-        os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
-        func(failed_path)
+        st = os.lstat(target)
     except OSError:
-        pass
+        return False
+    if _is_st_link_or_reparse(st, target):
+        return False
+    mode = (
+        (stat.S_IWRITE | stat.S_IREAD)
+        if os.name == "nt"
+        else (stat.S_IMODE(st.st_mode) | (0o700 if is_dir else 0o600))
+    )
+    try:
+        os.chmod(target, mode)
+    except OSError:
+        return False
+    return True
+
+
+def _remove_link_or_reparse(target: str, *, parent_dir: str | None = None) -> None:
+    """Remove a symlink or Windows junction/reparse point without following or chmodding it."""
+
+    def _try_remove() -> OSError | None:
+        try:
+            os.unlink(target)
+            return None
+        except OSError as unlink_exc:
+            try:
+                os.rmdir(target)
+                return None
+            except OSError as rmdir_exc:
+                return unlink_exc if _is_permission_error(unlink_exc) else rmdir_exc
+
+    err = _try_remove()
+    if err is not None and parent_dir is not None and _is_permission_error(err):
+        if _repair_non_link_mode(parent_dir, is_dir=True):
+            _try_remove()
+
+
+def _rmtree_walk(dir_path: str) -> None:
+    try:
+        scandir_it = os.scandir(dir_path)
+    except OSError as exc:
+        if not (_is_permission_error(exc) and _repair_non_link_mode(dir_path, is_dir=True)):
+            return
+        try:
+            scandir_it = os.scandir(dir_path)
+        except OSError:
+            return
+
+    with scandir_it:
+        entries = list(scandir_it)
+
+    for entry in entries:
+        entry_path = entry.path
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if _is_st_link_or_reparse(st, entry_path):
+            _remove_link_or_reparse(entry_path, parent_dir=dir_path)
+        elif stat.S_ISDIR(st.st_mode):
+            _rmtree_walk(entry_path)
+        else:
+            try:
+                os.unlink(entry_path)
+            except OSError as exc:
+                if _is_permission_error(exc):
+                    _repair_non_link_mode(dir_path, is_dir=True)
+                    _repair_non_link_mode(entry_path, is_dir=False)
+                    with contextlib.suppress(OSError):
+                        os.unlink(entry_path)
+
+    try:
+        os.rmdir(dir_path)
+    except OSError as exc:
+        if _is_permission_error(exc) and _repair_non_link_mode(dir_path, is_dir=True):
+            with contextlib.suppress(OSError):
+                os.rmdir(dir_path)
 
 
 def rmtree_force(path: str | os.PathLike[str]) -> None:
-    """Remove a directory tree best-effort, clearing read-only bits (e.g. Windows Git packfiles)."""
+    """Remove a directory tree best-effort without following or chmodding symlinks or junctions."""
 
-    if os.path.exists(path) or os.path.islink(path):
-        shutil.rmtree(path, onerror=_clear_readonly_and_retry)
+    target = os.fspath(path)
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return
+    if _is_st_link_or_reparse(st, target):
+        _remove_link_or_reparse(target)
+        return
+    if stat.S_ISDIR(st.st_mode):
+        _rmtree_walk(target)
+        return
+    try:
+        os.unlink(target)
+    except OSError as exc:
+        if _is_permission_error(exc) and _repair_non_link_mode(target, is_dir=False):
+            with contextlib.suppress(OSError):
+                os.unlink(target)
 
 
 def quote_cmd_arg(arg: str) -> str:
@@ -602,10 +712,195 @@ def which_executable(binary: str, env: Mapping[str, str], *, platform: str | Non
         if os.name != "nt" and ";" not in raw_path and ":" in raw_path and not WINDOWS_DRIVE_PATH_RE.match(raw_path):
             win_env["PATH"] = raw_path.replace(":", ";")
         return _resolve_windows_executable(binary, win_env)
-    return shutil.which(binary, path=env.get("PATH"))
+    raw_path = env.get("PATH", "")
+    if not raw_path:
+        return None
+    return shutil.which(binary, path=raw_path)
 
 
 _REAL_SUBPROCESS_RUN = subprocess.run
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JobObjectBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JobObjectExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobObjectBasicLimitInformation),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _ThreadEntry32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ThreadID", ctypes.c_uint32),
+        ("th32OwnerProcessID", ctypes.c_uint32),
+        ("tpBasePri", ctypes.c_int32),
+        ("tpDeltaPri", ctypes.c_int32),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+class _WindowsKillJob:
+    """Non-inherited Win32 Job Object with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``."""
+
+    def __init__(self, kernel32: Any, handle: int) -> None:
+        self._k32 = kernel32
+        self._handle: int | None = handle
+
+    def assign(self, process_handle: int) -> bool:
+        if not self._handle:
+            return False
+        ctypes.set_last_error(0)
+        if self._k32.AssignProcessToJobObject(self._handle, process_handle):
+            return True
+        err = ctypes.get_last_error()
+        if err == 5:  # ERROR_ACCESS_DENIED (legacy non-nested job host)
+            self.close()
+            return False
+        self.close()
+        raise OSError(err, "AssignProcessToJobObject failed")
+
+    def terminate(self) -> None:
+        if self._handle:
+            self._k32.TerminateJobObject(self._handle, 1)
+
+    def close(self) -> None:
+        if self._handle:
+            handle = self._handle
+            self._handle = None
+            self._k32.CloseHandle(handle)
+
+
+def _win32_kernel32() -> Any:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    k32.CreateJobObjectW.restype = ctypes.c_void_p
+    k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    k32.SetInformationJobObject.restype = ctypes.c_int
+    k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    k32.AssignProcessToJobObject.restype = ctypes.c_int
+    k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateJobObject.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    k32.Thread32First.restype = ctypes.c_int
+    k32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    k32.Thread32Next.restype = ctypes.c_int
+    k32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenThread.restype = ctypes.c_void_p
+    k32.ResumeThread.argtypes = [ctypes.c_void_p]
+    k32.ResumeThread.restype = ctypes.c_uint32
+    return k32
+
+
+def _create_windows_kill_job() -> _WindowsKillJob | None:
+    if os.name != "nt":
+        return None
+    try:
+        k32 = _win32_kernel32()
+        handle = k32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = _JobObjectExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(handle)
+            return None
+        return _WindowsKillJob(k32, int(handle))
+    except OSError:
+        return None
+
+
+def _resume_windows_process(proc: subprocess.Popen[Any]) -> None:
+    proc_handle = int(proc._handle)  # type: ignore[attr-defined]
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        ntdll.NtResumeProcess.restype = ctypes.c_int32
+        if int(ntdll.NtResumeProcess(proc_handle)) == 0:
+            return
+    except (OSError, AttributeError):
+        pass
+
+    k32 = _win32_kernel32()
+    invalid_handle = ctypes.c_void_p(-1).value
+    ctypes.set_last_error(0)
+    snap = k32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if not snap or snap == invalid_handle:
+        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot failed")
+    resumed = 0
+    try:
+        entry = _ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+        ctypes.set_last_error(0)
+        if not k32.Thread32First(snap, ctypes.byref(entry)):
+            raise OSError(ctypes.get_last_error(), "Thread32First failed")
+        while True:
+            if entry.th32OwnerProcessID == proc.pid:
+                th = k32.OpenThread(0x0002, 0, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if th:
+                    try:
+                        res = k32.ResumeThread(th)
+                        if res != 0xFFFFFFFF:
+                            resumed += 1
+                    finally:
+                        k32.CloseHandle(th)
+            ctypes.set_last_error(0)
+            if not k32.Thread32Next(snap, ctypes.byref(entry)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    if resumed == 0 and proc.poll() is None:
+        raise OSError("Failed to resume any thread for suspended child process")
+
+
+def _close_windows_popen_pipes(proc: Any) -> None:
+    """Close Popen pipes without deadlocking on BufferedReader locks held by live reader threads."""
+
+    stdin_stream = getattr(proc, "stdin", None)
+    if stdin_stream is not None:
+        with contextlib.suppress(OSError):
+            stdin_stream.close()
+    for stream_attr, thread_attr in (("stdout", "stdout_thread"), ("stderr", "stderr_thread")):
+        stream = getattr(proc, stream_attr, None)
+        if stream is None:
+            continue
+        reader = getattr(proc, thread_attr, None)
+        if reader is None or not reader.is_alive():
+            with contextlib.suppress(OSError):
+                stream.close()
 
 
 def _kill_windows_process_tree(pid: int) -> None:
@@ -646,23 +941,51 @@ def run_subprocess_bounded(
 
     runner = subprocess.run if subproc_run is None else subproc_run
     if os.name == "nt" and runner is _REAL_SUBPROCESS_RUN:
-        with subprocess.Popen(
-            run_args,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **run_kwargs,
-        ) as proc:
+        job = _create_windows_kill_job()
+        popen_kwargs = dict(run_kwargs)
+        if job is not None:
+            popen_kwargs["creationflags"] = (
+                int(popen_kwargs.get("creationflags", 0))
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | 0x00000004  # CREATE_SUSPENDED
+            )
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                run_args,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **popen_kwargs,
+            )
+            if job is not None:
+                try:
+                    if not job.assign(int(proc._handle)):  # type: ignore[attr-defined]
+                        job = None
+                    _resume_windows_process(proc)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=1.0)
+                    raise
             try:
                 raw_stdout, raw_stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
+                if job is not None:
+                    job.terminate()
                 _kill_windows_process_tree(proc.pid)
-                proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=0.5)
                 try:
-                    raw_stdout, raw_stderr = proc.communicate(timeout=2.0)
+                    raw_stdout, raw_stderr = proc.communicate(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     raw_stdout, raw_stderr = b"", b""
+                if proc.returncode is None:
+                    proc.returncode = 1
                 raise subprocess.TimeoutExpired(
                     run_args,
                     timeout,
@@ -672,6 +995,11 @@ def run_subprocess_bounded(
             stdout = _decode_subprocess_stream(raw_stdout, errors=errors)
             stderr = _decode_subprocess_stream(raw_stderr, errors=errors)
             return subprocess.CompletedProcess(run_args, proc.returncode, stdout, stderr)
+        finally:
+            if proc is not None:
+                _close_windows_popen_pipes(proc)
+            if job is not None:
+                job.close()
 
     return runner(
         run_args,

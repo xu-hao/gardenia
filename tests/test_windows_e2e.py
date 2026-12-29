@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import threading
+import time
 import tomllib
 from typing import Any
 
@@ -40,6 +45,7 @@ from gardenia.models import (
     outside_repo_cwd,
     rmtree_force,
     run_cmd,
+    run_subprocess_bounded,
     which_executable,
 )
 import gardenia.releases as releases_mod
@@ -442,11 +448,15 @@ def test_portability_regressions_rmtree_force_outside_cwd_hook_scrub_and_mixed_c
     assert drive_targets[0].path == Path(r"C:\Users\alice\claude-cfg") / "CLAUDE.md"
     assert drive_targets[0].status == "not-installed"
 
-    # 6. which_executable resolves against explicit env["PATH"] and env["PATHEXT"] without ambient leakage.
+    # 6. which_executable resolves against explicit env["PATH"] and env["PATHEXT"] without ambient leakage
+    #    (including when "PATH" is completely omitted from env on both POSIX and Windows).
     hermetic_bin = tmp_path / "hermetic-bin"
     hermetic_bin.mkdir()
     make_python_shim(hermetic_bin, "agr", 'print("agr 0.18.1")\n')
+    assert which_executable("git", {}, platform="linux") is None
+    assert which_executable("git", {}, platform="win32") is None
     empty_env = {"PATH": "", "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
+    assert which_executable("agr", empty_env, platform="linux") is None
     assert which_executable("agr", empty_env, platform="win32") is None
     populated_env = {"PATH": str(hermetic_bin), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
     resolved_agr = which_executable("agr", populated_env, platform="win32")
@@ -464,3 +474,302 @@ def test_portability_regressions_rmtree_force_outside_cwd_hook_scrub_and_mixed_c
     assert _resolve_local_source("/srv/checkouts/p", config_dir=tmp_path, env=populated_env, platform="linux") == (
         "/srv/checkouts/p"
     )
+
+
+def test_rmtree_force_preserves_external_symlink_and_junction_targets_and_cleans_mode000(
+    tmp_path: Path,
+) -> None:
+    """Verify rmtree_force never chmods or traverses symlinks/junctions and handles mode-000 dirs."""
+
+    ext_dir = tmp_path / "external-target-dir"
+    ext_dir.mkdir()
+    keep_file = ext_dir / "keep.txt"
+    keep_file.write_text("untouched\n", encoding="utf-8")
+    ro_ext_file = ext_dir / "readonly.txt"
+    ro_ext_file.write_text("stay-readonly\n", encoding="utf-8")
+    ro_ext_file.chmod(stat.S_IREAD)
+
+    ext_bin = tmp_path / "external-script.sh"
+    ext_bin.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    if os.name != "nt":
+        ext_dir.chmod(0o751)
+        ext_bin.chmod(0o755)
+
+    # 1. Root symlink and nested symlinks (including inside a read-only parent directory).
+    can_symlink = True
+    root_link = tmp_path / "root-dir-symlink"
+    try:
+        root_link.symlink_to(ext_dir, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            can_symlink = False
+        else:
+            raise
+
+    if can_symlink:
+        rmtree_force(root_link)
+        assert not root_link.exists() and not root_link.is_symlink()
+        assert ext_dir.is_dir()
+        assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+        if os.name != "nt":
+            assert stat.S_IMODE(ext_dir.stat().st_mode) == 0o751
+
+        nested_tree = tmp_path / "nested-links-tree"
+        locked_parent = nested_tree / "locked-parent"
+        locked_parent.mkdir(parents=True)
+        (locked_parent / "dir-link").symlink_to(ext_dir, target_is_directory=True)
+        (locked_parent / "file-link").symlink_to(ext_bin)
+        if os.name != "nt":
+            locked_parent.chmod(0o500)
+        try:
+            rmtree_force(nested_tree)
+        finally:
+            if locked_parent.exists() and os.name != "nt":
+                locked_parent.chmod(0o700)
+        assert not nested_tree.exists()
+        assert ext_dir.is_dir()
+        assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+        assert ext_bin.is_file()
+        if os.name != "nt":
+            assert stat.S_IMODE(ext_dir.stat().st_mode) == 0o751
+            assert stat.S_IMODE(ext_bin.stat().st_mode) == 0o755
+
+    # 2. Windows directory junctions (root junction and nested junction, critical on Python 3.11 & 3.12).
+    if sys.platform == "win32":
+        root_junc = tmp_path / "root-junction"
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(root_junc), str(ext_dir)],
+            check=True,
+            capture_output=True,
+        )
+        rmtree_force(root_junc)
+        assert not root_junc.exists()
+        assert ext_dir.is_dir()
+        assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+        assert ro_ext_file.read_text(encoding="utf-8") == "stay-readonly\n"
+        assert not (ro_ext_file.stat().st_mode & stat.S_IWRITE)
+
+        junc_tree = tmp_path / "tree-with-junction"
+        (junc_tree / "sub").mkdir(parents=True)
+        nested_junc = junc_tree / "sub" / "nested-junction"
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(nested_junc), str(ext_dir)],
+            check=True,
+            capture_output=True,
+        )
+        rmtree_force(junc_tree)
+        assert not junc_tree.exists()
+        assert ext_dir.is_dir()
+        assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+        assert ro_ext_file.read_text(encoding="utf-8") == "stay-readonly\n"
+        assert not (ro_ext_file.stat().st_mode & stat.S_IWRITE)
+
+    # 3. Simulated Windows reparse point (e.g. Python 3.11 junction where S_ISLNK is False) is never chmodded.
+    fake_st = os.stat_result((stat.S_IFDIR | 0o555, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    assert models_mod._is_st_link_or_reparse(fake_st, "plain-dir") is False
+
+    class FakeReparseStat:
+        st_mode = stat.S_IFDIR | 0o555
+        st_file_attributes = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+
+    assert models_mod._is_st_link_or_reparse(FakeReparseStat(), "win-junction") is True  # type: ignore[arg-type]
+
+
+def test_rmtree_force_cleans_unreadable_mode_000_directory_without_type_error(tmp_path: Path) -> None:
+    """Verify non-root POSIX owned mode-000 directory cleanup never raises TypeError on os.open."""
+
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_tree = tmp_path / "unreadable-tree"
+        secret_dir = unreadable_tree / "mode000-dir"
+        secret_dir.mkdir(parents=True)
+        (secret_dir / "payload.txt").write_text("secret\n", encoding="utf-8")
+        secret_dir.chmod(0o000)
+        try:
+            rmtree_force(unreadable_tree)
+        finally:
+            if secret_dir.exists():
+                secret_dir.chmod(0o700)
+        assert not unreadable_tree.exists()
+
+
+def _terminate_pid_best_effort(pid: int) -> None:
+    if pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x00100000, 0, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            return int(kernel32.WaitForSingleObject(handle, 0)) == 0x00000102  # WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_windows_popen_stream_cleanup_skips_close_when_reader_thread_alive() -> None:
+    """Verify pipe cleanup never blocks in BufferedReader.close() while a reader thread holds its mutex."""
+
+    assert ctypes.sizeof(models_mod._IoCounters) == 48
+    assert ctypes.sizeof(models_mod._ThreadEntry32) == 28
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(models_mod._JobObjectBasicLimitInformation) == 64
+        assert ctypes.sizeof(models_mod._JobObjectExtendedLimitInformation) == 144
+
+    r_fd, w_fd = os.pipe()
+    reader_stream = io.open(r_fd, "rb")
+    started = threading.Event()
+
+    def blocked_reader() -> None:
+        started.set()
+        try:
+            reader_stream.read()
+        except OSError:
+            pass
+        finally:
+            try:
+                reader_stream.close()
+            except OSError:
+                pass
+
+    reader_thread = threading.Thread(target=blocked_reader, daemon=True)
+    reader_thread.start()
+    assert started.wait(timeout=2.0)
+    time.sleep(0.05)
+
+    in_r, in_w = os.pipe()
+    stdin_stream = io.open(in_w, "wb")
+    os.close(in_r)
+
+    class FakeWinPopen:
+        stdin = stdin_stream
+        stdout = reader_stream
+        stderr = None
+        stdout_thread = reader_thread
+        stderr_thread = None
+
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def run_cleanup() -> None:
+        try:
+            models_mod._close_windows_popen_pipes(FakeWinPopen())
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=run_cleanup, daemon=True)
+    worker.start()
+    try:
+        assert done.wait(timeout=1.5), "_close_windows_popen_pipes deadlocked on BufferedReader.close()"
+        assert not errors, errors
+        assert stdin_stream.closed
+        assert not reader_stream.closed
+    finally:
+        os.close(w_fd)
+        reader_thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Native Windows surviving-descendant & Job Object timeout tests")
+def test_windows_native_timeout_surviving_descendant_and_fast_exiting_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify bounded return when tree kill fails AND orphan grandchild cleanup when direct parent exits early."""
+
+    # Scenario A: Both Job Object and taskkill are disabled so a pipe-holding grandchild genuinely survives.
+    # run_subprocess_bounded must still raise TimeoutExpired within a bounded window instead of hanging on pipe close.
+    pid_file_a = tmp_path / "grandchild_a.pid"
+    child_code_a = (
+        "import pathlib, subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file_a)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(30)\n"
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(models_mod, "_kill_windows_process_tree", lambda _pid: None)
+        mp.setattr(models_mod, "_create_windows_kill_job", lambda: None)
+        outcome_a: list[BaseException | None] = []
+
+        def run_a() -> None:
+            try:
+                run_subprocess_bounded([sys.executable, "-c", child_code_a], timeout=1.0)
+                outcome_a.append(None)
+            except BaseException as exc:
+                outcome_a.append(exc)
+
+        t_a = threading.Thread(target=run_a, daemon=True)
+        start_a = time.monotonic()
+        t_a.start()
+        t_a.join(timeout=10.0)
+        elapsed_a = time.monotonic() - start_a
+        grandchild_a_pid = int(pid_file_a.read_text(encoding="utf-8").strip()) if pid_file_a.is_file() else 0
+        try:
+            assert not t_a.is_alive(), "run_subprocess_bounded hung closing pipes with surviving descendant"
+            assert outcome_a and isinstance(outcome_a[0], subprocess.TimeoutExpired)
+            assert grandchild_a_pid > 0
+            assert elapsed_a < 8.0
+        finally:
+            _terminate_pid_best_effort(grandchild_a_pid)
+
+    # Scenario B: Direct child spawns a pipe-holding grandchild and exits immediately (0.02s), while taskkill is
+    # disabled (simulating original PID already gone). The Win32 Job Object must terminate the orphan grandchild.
+    pid_file_b = tmp_path / "grandchild_b.pid"
+    child_code_b = (
+        "import pathlib, subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file_b)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "sys.exit(0)\n"
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(models_mod, "_kill_windows_process_tree", lambda _pid: None)
+        outcome_b: list[BaseException | None] = []
+
+        def run_b() -> None:
+            try:
+                run_subprocess_bounded([sys.executable, "-c", child_code_b], timeout=1.0)
+                outcome_b.append(None)
+            except BaseException as exc:
+                outcome_b.append(exc)
+
+        t_b = threading.Thread(target=run_b, daemon=True)
+        start_b = time.monotonic()
+        t_b.start()
+        t_b.join(timeout=10.0)
+        elapsed_b = time.monotonic() - start_b
+        grandchild_b_pid = int(pid_file_b.read_text(encoding="utf-8").strip()) if pid_file_b.is_file() else 0
+        try:
+            assert not t_b.is_alive(), "run_subprocess_bounded hung after fast parent exit"
+            assert outcome_b and isinstance(outcome_b[0], subprocess.TimeoutExpired)
+            assert elapsed_b < 8.0
+            assert grandchild_b_pid > 0
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and _is_pid_running(grandchild_b_pid):
+                time.sleep(0.05)
+            assert not _is_pid_running(grandchild_b_pid), "Win32 Job Object failed to kill orphan grandchild"
+        finally:
+            _terminate_pid_best_effort(grandchild_b_pid)
