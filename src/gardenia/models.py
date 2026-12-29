@@ -625,6 +625,13 @@ def _kill_windows_process_tree(pid: int) -> None:
         pass
 
 
+def _decode_subprocess_stream(raw: bytes | str | None, *, errors: str = "strict") -> str:
+    if raw is None:
+        return ""
+    text = raw if isinstance(raw, str) else raw.decode("utf-8", errors=errors)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def run_subprocess_bounded(
     run_args: list[str] | str,
     *,
@@ -645,21 +652,25 @@ def run_subprocess_bounded(
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors=errors,
             **run_kwargs,
         ) as proc:
             try:
-                stdout, stderr = proc.communicate(timeout=timeout)
+                raw_stdout, raw_stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 _kill_windows_process_tree(proc.pid)
                 proc.kill()
                 try:
-                    stdout, stderr = proc.communicate(timeout=2.0)
+                    raw_stdout, raw_stderr = proc.communicate(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    stdout, stderr = "", ""
-                raise subprocess.TimeoutExpired(run_args, timeout, output=stdout, stderr=stderr)
+                    raw_stdout, raw_stderr = b"", b""
+                raise subprocess.TimeoutExpired(
+                    run_args,
+                    timeout,
+                    output=_decode_subprocess_stream(raw_stdout, errors="replace"),
+                    stderr=_decode_subprocess_stream(raw_stderr, errors="replace"),
+                )
+            stdout = _decode_subprocess_stream(raw_stdout, errors=errors)
+            stderr = _decode_subprocess_stream(raw_stderr, errors=errors)
             return subprocess.CompletedProcess(run_args, proc.returncode, stdout, stderr)
 
     return runner(

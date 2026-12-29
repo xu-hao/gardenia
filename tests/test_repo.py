@@ -562,14 +562,25 @@ def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(
     #    which linked worktrees share, are leftovers that can be deleted.
     agrein_toml = repo / "agrein.toml"
     agrein_toml.write_text("[policy\nbroken = true\n", encoding="utf-8")
-    subprocess.run(["git", "add", "AGENTS.md", "CLAUDE.md", "gardenia.toml", "agrein.toml"], cwd=repo, env=env, check=True)
+    subprocess.run(
+        ["git", "-c", "core.symlinks=true", "add", "AGENTS.md", "CLAUDE.md", "gardenia.toml", "agrein.toml"],
+        cwd=repo,
+        env=env,
+        check=True,
+    )
     subprocess.run(["git", "commit", "-m", "Add gardenia config and an old agrein.toml"], cwd=repo, env=env, check=True, capture_output=True)
     store_dir = repo / ".git" / "agrein"
     store_dir.mkdir(parents=True)
     (store_dir / "store.json").write_text('{"format": "agrein-store-v1"}\n', encoding="utf-8")
     (store_dir / "topology.sqlite3").write_bytes(b"SQLite format 3\x00")
     wt = tmp_path / "repo-wt"
-    subprocess.run(["git", "worktree", "add", "-b", "feat-agrein", str(wt), "main"], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "core.symlinks=true", "worktree", "add", "-b", "feat-agrein", str(wt), "main"],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
 
     for target in (repo, wt):
         root = target.resolve()
@@ -849,7 +860,10 @@ def test_repo_check_claude_md_import_file_placeholder_and_unrelated_diagnostics(
         assert "gardenia repo init --force-claude-symlink" in finding["remediation"]
 
     # claude_symlink = false reports git_symlink_placeholder without warning.
-    (repo / "gardenia.toml").write_text("claude_symlink = false\n", encoding="utf-8")
+    toml_path = repo / "gardenia.toml"
+    toml_text = toml_path.read_text(encoding="utf-8")
+    assert "claude_symlink = true" in toml_text
+    toml_path.write_text(toml_text.replace("claude_symlink = true", "claude_symlink = false"), encoding="utf-8")
     claude_path.write_text("AGENTS.md", encoding="utf-8")
     disabled_ph = check_repo(repo, strict=True, env=env)
     assert disabled_ph["ok"] is True

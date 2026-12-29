@@ -33,7 +33,15 @@ from gardenia.cli import main as cli_main
 from gardenia.host import _resolve_local_source, check_host, setup_host
 from gardenia.host_snippets import inspect_host_snippets
 import gardenia.models as models_mod
-from gardenia.models import CommandResult, PluginSpec, outside_repo_cwd, rmtree_force, run_cmd, which_executable
+from gardenia.models import (
+    CommandResult,
+    PluginSpec,
+    _decode_subprocess_stream,
+    outside_repo_cwd,
+    rmtree_force,
+    run_cmd,
+    which_executable,
+)
 import gardenia.releases as releases_mod
 from gardenia.repo import RepoProfile, check_repo, init_repo, render_managed_block, render_repo
 from gardenia.repos import effective_log_dir, effective_repos_config_path, effective_worktree_root
@@ -445,7 +453,11 @@ def test_portability_regressions_rmtree_force_outside_cwd_hook_scrub_and_mixed_c
     assert resolved_agr is not None
     assert Path(resolved_agr).name.lower() == ("agr.cmd" if os.name == "nt" else "agr")
 
-    # 7. run_cmd enforces UTF-8 decoding (even on cp1252 Windows locales) and POSIX local sources stay POSIX.
+    # 7. run_cmd enforces UTF-8 decoding on the calling thread (even on Windows binary Popen pipes)
+    #    and POSIX local sources stay POSIX.
+    with pytest.raises(UnicodeDecodeError):
+        _decode_subprocess_stream(b"ok\r\n\xff\n", errors="strict")
+    assert _decode_subprocess_stream(b"ok\r\n\xff\n", errors="replace") == "ok\n\ufffd\n"
     make_python_shim(hermetic_bin, "bad-utf8", 'import sys\nsys.stdout.buffer.write(b"ok\\n\\xff\\n")\n')
     with pytest.raises(UnicodeDecodeError):
         run_cmd(["bad-utf8"], env=populated_env)
