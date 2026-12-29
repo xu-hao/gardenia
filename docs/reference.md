@@ -90,7 +90,7 @@ The built-in tools and plugins can be extended or overridden per host. The path 
 
 1. `$GARDENIA_HOST_CONFIG` (when set and non-empty), else
 2. `${XDG_CONFIG_HOME}/gardenia/config.toml` (when `XDG_CONFIG_HOME` is set), else
-3. `${HOME}/.config/gardenia/config.toml`.
+3. on Windows: `%APPDATA%\gardenia\config.toml` (falling back to `%USERPROFILE%\AppData\Roaming\gardenia\config.toml` when `APPDATA` is unset); on POSIX: `${HOME}/.config/gardenia/config.toml`.
 
 A missing file means built-in defaults only. Unknown keys, wrong types, duplicate names,
 and unsupported sources fail with exit code `2` before any host mutation. See the
@@ -371,19 +371,28 @@ gardenia host check [--clients codex,claude,agy] [--with-agcoord] [--strict] [--
 | `--strict` | Exit `1` on warnings (such as CLI-vs-plugin version drift) as well as errors. |
 | `--json` | Emit `gardenia-check-v1` JSON output. |
 
-Checks performed (items 1, 3, 4, 6, and 7 also cover [configured tools and
+Checks performed (items 1, 4, 5, 7, and 8 also cover [configured tools and
 plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for its listed
 `clients`):
 
-1. Host CLIs on `PATH`: `howhard` (`>= 7.3.3`), `agr` (`>= 0.18.1`), and on Linux `agc`
-   (`>= 0.10.0`) and `portula` (`>= 0.4.0`). `portula` also needs `tmux`, which `gardenia`
-   neither installs nor checks. An `agrein` CLI is not expected any more: one found on
+1. Host CLIs on `PATH`: `howhard` (`>= 7.3.3`), `agr` (`>= 0.18.1`), `portula` (`>= 0.4.0`)
+   on Linux and Windows (skipped on macOS), and `agc` (`>= 0.10.0`) on Linux (or with
+   `--with-agcoord`). An `agrein` CLI is not expected any more: one found on
    `PATH` is a [leftover](#plugin-only-agrein-and-leftover-clis), reported as a `warning`
    (component `agrein`) that names the clients, and the scope and project of a project-scoped
    copy, whose installed agrein plugin still runs it and the command that deals with them
    (a `gardenia host setup` run, or a `claude plugin` or `codex plugin` command for a copy
    setup does not refresh), unless a host config defines a tool of that name.
-2. Linux `agcoord` broker status via `agc --json list --limit 1` (`30s` timeout),
+2. Platform terminal multiplexer (`host.multiplexer`, component `multiplexer`) whenever
+   `portula` applies on the host platform:
+   - On Linux: requires `tmux` on `PATH`; missing `tmux` emits a `host`-scope `error`.
+   - On Windows: requires native `zellij >= 0.44.0` on `PATH` (probed via `zellij --version`
+     with no fallback multiplexer); missing, unreadable, or `< 0.44.0` `zellij` emits a
+     `host`-scope `error` with actionable Windows remediation.
+   - On macOS (`darwin`) or whenever `portula` does not apply (for example when overridden to
+     `linux_only = true` on Windows): reported as `status: "skipped"`,
+     `reason: "platform-unsupported"` with zero findings.
+3. Linux `agcoord` broker status via `agc --json list --limit 1` (`30s` timeout),
    classifying `resource_bindings` into `cgroup-v2` (enforced) vs. `admission-only`
    (user mode) and distinguishing probe timeouts (`reason: "timeout"`, non-destructive
    `agc --json list --limit 1` remediation) from missing or stopped brokers. The broker
@@ -392,7 +401,7 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
    minor release lines are an error (`reason: "version-mismatch"`), because the client
    refuses such a broker and every `agc` command fails. The remediation names the
    reinstall command for the host's installer (`uv`, or `pipx` when `uv` is absent).
-3. User-scoped plugins (`agrein`, `agcoord`, `howhard`, `agroute`, `portula`) per target client:
+4. User-scoped plugins (`agrein`, `agcoord`, `howhard`, `agroute`, `portula`) per target client:
    - `agy`: `agy plugin list --json`.
    - `claude`: `claude plugin list --json`.
    - `codex`: `codex plugin list --json --disable remote_plugin`, the `<pkg>@<pkg>` entry of its `installed` list. Its
@@ -404,20 +413,22 @@ plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for i
      expected: its entry in `host.clients.<client>.plugins` carries `"status": "skipped"`
      and `"reason": "platform-unsupported"`, and it is never reported as missing, disabled, or
      drifted. Only the `portula` plugin is one (see [portula](#portula)).
-4. CLI-vs-plugin version drift (`howhard`, `agroute`, `agcoord`, `portula`) and
+5. CLI-vs-plugin version drift (`howhard`, `agroute`, `agcoord`, `portula`) and
    disabled/missing plugins. The `agrein` plugin has no CLI, so its version is not compared
    with one. A plugin on [the release channel](#the-release-channel) is compared with its release
    instead of with its CLI.
-5. Host `agroute` reserve configuration at `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`
-   (or `AGROUTE_USER_CONFIG` when set): TOML syntax, numeric bounds, and per-agent
+6. Host `agroute` reserve configuration at `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`
+   (on Windows, `%APPDATA%\agroute\config.toml`, falling back to
+   `%USERPROFILE%\AppData\Roaming\agroute\config.toml`; overridden by `AGROUTE_USER_CONFIG`
+   then `XDG_CONFIG_HOME`): TOML syntax, numeric bounds, and per-agent
    summary (`plan`, `enabled`, `host_reserve_pct`, `host_reserve_credit_usd`,
    `min_remaining_credit_usd`, `max_session_used_pct`, `max_weekly_used_pct`,
    `max_tier_used_pct`).
-6. The channel of each plugin and, on [the release channel](#the-release-channel), the tag it should be at. A
+7. The channel of each plugin and, on [the release channel](#the-release-channel), the tag it should be at. A
    `warning` names an installed copy whose version is not the one of that tag, or that still comes from the other
    channel, and says how to fix it. When the tag is unknown, a `warning` with component `plugin:<name>` gives the
    reason, and the plugin is not reported as up to date.
-7. The [host snippet](#host-snippets) block of each plugin with its own `[[plugins]]` entry, under component
+8. The [host snippet](#host-snippets) block of each plugin with its own `[[plugins]]` entry, under component
    `host-snippet:<client>:<plugin>`: an `error` when it is missing, its markers are malformed, or it cannot be
    rendered or read, and a `warning` when it has drifted or is left over although `host_snippet` is off.
 
@@ -479,7 +490,7 @@ A plugin on the release channel ([`plugin_channel`](#plugin_channel), or `channe
 
 **When the release is unknown.** Git gets three attempts of at most 15 seconds each, with pauses of 1 and 2 seconds and its own prompts turned off. If all of them fail, setup plans a `skip` that names the plugin, the address, and the reason, and leaves the installed copy as it is. It does the same when the repository has no release tag, when the linked CLI is missing or its version cannot be read, and when every release is above that CLI. It never installs the default branch instead. A GitHub `owner/repo` source is read over HTTPS; if Git reaches the repository only over SSH, use its `git@github.com:<owner>/<repo>.git` form as the `source`.
 
-**How a client gets it.** Gardenia keeps one checkout for each such plugin, `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<name>/`, and every client installs from that directory. Setup fetches exactly the tag, also with three attempts, and checks that the clients can use it. Two renames then put the new checkout in the place of the old one. All of that happens before any plugin step. If it fails, setup skips the plugin with the reason, and nothing has been removed or replaced. The plugin is still `<name>@<name>`, from the marketplace file in its own repository.
+**How a client gets it.** Gardenia keeps one checkout for each such plugin, `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<name>/` (on Windows, `%LOCALAPPDATA%\gardenia\releases\<name>\`, falling back to `%USERPROFILE%\AppData\Local\gardenia\releases\<name>\`; an absolute `XDG_DATA_HOME` overrides), and every client installs from that directory. Setup fetches exactly the tag, also with three attempts, and checks that the clients can use it. Two renames then put the new checkout in the place of the old one. All of that happens before any plugin step. If it fails, setup skips the plugin with the reason, and nothing has been removed or replaced. The plugin is still `<name>@<name>`, from the marketplace file in its own repository.
 
 **Which releases the clients can use.** Claude Code reads `.claude-plugin/marketplace.json` in the release. Codex reads `.agents/plugins/marketplace.json`, or `.claude-plugin/marketplace.json` when that one does not exist. The file has to give the marketplace the name of the plugin, and name a directory inside the release as the `source` of the plugin. A `source` that leads elsewhere, such as to another repository, would not install what was tagged. Claude Code and Codex then install the release on trial, in an empty temporary directory instead of in your own configuration. When a trial can judge a release and refuses it, setup keeps the working release. Before a switch or first install, it also tries the final checkout directory before removing anything. A release has to serve every client on `PATH` that should have the plugin, also one that `--clients` leaves out, because all of them read the same checkout. A refusal of the staged release keeps the old checkout; a refusal of the final directory leaves the fetched checkout in place. In either case setup skips the plugin before removal and names the client and its reason. To go on without that client, leave it out of `clients` in the plugin's [`[[plugins]]`](#plugins) entry. Setup tries a release after it has fetched it, so `--dry-run` does not show such a skip. [Trial installs](#client-interface-limitations) have a few limits.
 
@@ -520,15 +531,21 @@ dependencies. These arrays are read-only. A companion finding names the dependen
 and retains the repair command and severity. See [companion checks](companions.md).
 
 `portula` takes over coordinator continuity and is part of the default stack. Setup installs
-its CLI (`>= 0.4.0`, Linux only) with the selected installer, and its plugin on every target
-client: from the `portula` marketplace as `portula@portula` on Codex and Claude Code, and from
-the GitHub repository on Antigravity. The plugin version equals the CLI version, so a drifted
-plugin is refreshed like the `howhard` or `agcoord` plugin. `--with-agcoord` does not affect
-`portula`. On other platforms the CLI is skipped as `platform-unsupported`, and so is its
-plugin on every client, because the plugin's hooks run `portula`: the plan has a `skip` action
-per client that names the reason and installs nothing, and `gardenia host check` reports the
-plugin as skipped instead of missing. `portula` needs `tmux`, which `gardenia` neither
-installs nor checks.
+its CLI (`>= 0.4.0`, Linux and Windows) with the selected installer, and its plugin on every
+target client: from the `portula` marketplace as `portula@portula` on Codex and Claude Code,
+and from the GitHub repository on Antigravity. The plugin version equals the CLI version, so a
+drifted plugin is refreshed like the `howhard` or `agcoord` plugin. `--with-agcoord` does not
+affect `portula`. On macOS (`darwin`), or if overridden to `linux_only = true` on a non-Linux
+host, the CLI is skipped as `platform-unsupported`, and so is its plugin on every client,
+because the plugin's hooks run `portula`: the plan has a `skip` action per client that names
+the reason and installs nothing, and `gardenia host check` reports the plugin as skipped
+instead of missing. Whenever `portula` applies, `gardenia host check` also verifies the
+platform terminal multiplexer (`tmux` on Linux, native `zellij >= 0.44.0` on Windows with no
+fallback multiplexer, reported in `host.multiplexer` and failing with a `host`-scope `error`
+when missing, unreadable, or below minimum); `gardenia` checks but does not install the
+multiplexer. Because `portula` applies on both Linux and Windows, narrowing `agroute` or
+`howhard` to `linux_only = true` is rejected unless `portula` is also set to
+`linux_only = true`.
 
 ### Plugin-only agrein and leftover CLIs
 
@@ -681,10 +698,10 @@ Gardenia reads no client's own files for its state. The table lists every other 
 
 | Path or command | Used for | Owner documentation | Decision |
 | --- | --- | --- | --- |
-| `GARDENIA_HOST_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` | Host tools and plugins | This reference (host configuration) | Kept: gardenia's own configuration |
+| `GARDENIA_HOST_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` (Windows: `%APPDATA%\gardenia\config.toml`) | Host tools and plugins | This reference (host configuration) | Kept: gardenia's own configuration |
 | `GARDENIA_REPOS_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` | Registry of managed repositories | This reference (registry schema) | Kept: gardenia's own configuration |
-| `AGROUTE_USER_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` | Host reserves: read by `host check`, written by `host setup --reserve-*` | [agroute configuration](https://github.com/xu-hao/agroute/blob/main/docs/configuration.md) | Kept |
-| `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<plugin>/` | The checkout that clients install a release from, see [the release channel](#the-release-channel). Written and read by `host setup`, read by `host check`. Its `.git/gardenia-release` holds the tag and the id of the tag's Git object. Setup also reads the marketplace files of the release there. For a [trial install](#client-interface-limitations), it makes temporary directories for the client beside the checkout, and writes and removes its own marker there to check whether the client uses them. A relative `XDG_DATA_HOME` is ignored, as the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/) asks | This reference; [Claude Code marketplace reference](https://code.claude.com/docs/en/plugins/marketplace-reference) and [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) (marketplace files) | Kept: gardenia's own |
+| `AGROUTE_USER_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` (Windows: `%APPDATA%\agroute\config.toml`) | Host reserves: read by `host check`, written by `host setup --reserve-*` | [agroute configuration](https://github.com/xu-hao/agroute/blob/main/docs/configuration.md) | Kept |
+| `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<plugin>/` (Windows: `%LOCALAPPDATA%\gardenia\releases\<plugin>\`) | The checkout that clients install a release from, see [the release channel](#the-release-channel). Written and read by `host setup`, read by `host check`. Its `.git/gardenia-release` holds the tag and the id of the tag's Git object. Setup also reads the marketplace files of the release there. For a [trial install](#client-interface-limitations), it makes temporary directories for the client beside the checkout, and writes and removes its own marker there to check whether the client uses them. A relative `XDG_DATA_HOME` is ignored, as the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/) asks | This reference; [Claude Code marketplace reference](https://code.claude.com/docs/en/plugins/marketplace-reference) and [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) (marketplace files) | Kept: gardenia's own |
 | `.git/gardenia-release` in the directory of an installed plugin (that directory is listed below for each client), and for Antigravity whether that directory has a `.git` | Which release a client's copy holds, for [the release channel](#the-release-channel) only | This reference. That a client copies `.git` along is not documented, see the limitations below | Kept: gardenia's own file |
 | `<git-common-dir>/gardenia/gardenia.toml` | Stealth profile of an untracked repository | [Host and repository files](host-vs-repo.md) | Kept: gardenia's own profile |
 | `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs`, or `GARDENIA_LOG_DIR` | Failure logs that `repos upgrade` writes | This reference | Kept: gardenia's own state |
@@ -703,7 +720,7 @@ Gardenia reads no client's own files for its state. The table lists every other 
 | `uv tool list`, `pipx list --json`, and the matching uninstall commands | Leftover `agrein` CLI detection and removal | [uv CLI reference](https://docs.astral.sh/uv/reference/cli/#uv-tool-list) (no output format documented); [pipx JSON output](https://pipx.pypa.io/stable/reference/json-output.html) | Kept (see the limitations below) |
 | Local plugin source directories named in the host configuration | Snippet and manifest for a local plugin | This reference (plugin source) | Kept |
 | Directory listings under a root named on the command line (repository discovery) | Finds managed checkouts under that root, to the depth given | This reference | Kept: an explicit argument |
-| Command-line tools found on `PATH`: `git`, `gh`, `uv`, `pipx`, `cargo`, `bash`, `agr`, `agc`, and the `--version` of each agent CLI | Commands that gardenia documents in this reference | Each tool's own documentation | Kept |
+| Command-line tools found on `PATH`: `git`, `gh`, `uv`, `pipx`, `cargo`, `bash`, `agr`, `agc`, `tmux` (Linux), `zellij --version` (Windows), and the `--version` of each agent CLI | Commands that gardenia documents in this reference | Each tool's own documentation | Kept |
 
 ### Client interface limitations
 
@@ -1151,6 +1168,15 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
       "mode": "cgroup-v2",
       "enforced": true
     },
+    "multiplexer": {
+      "binary": "tmux",
+      "min_version": null,
+      "installed": true,
+      "path": "/usr/bin/tmux",
+      "version": null,
+      "status": "ok",
+      "reason": null
+    },
     "plugins": {
       "agrein": {"source": "xu-hao/agrein", "channel": "default-branch", "wanted_tag": null, "reason": null},
       "howhard": {"source": "xu-hao/howhard", "channel": "release", "wanted_tag": "v7.3.3", "reason": null}
@@ -1190,6 +1216,13 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
   ]
 }
 ```
+
+`host.multiplexer` reports the platform terminal multiplexer check required by `portula`:
+`binary` (`"tmux"` on Linux, `"zellij"` on Windows, `null` when skipped), `min_version`
+(`null` on Linux, `"0.44.0"` on Windows), `installed`, `path`, `version` (probed from
+`zellij --version` on Windows), `status` (`"ok"`, `"missing"`, `"outdated"`, `"error"`, or
+`"skipped"`), and `reason` (`null`, `"not-on-path"`, `"below-min-version"`,
+`"version-probe-failed"`, or `"platform-unsupported"`).
 
 `host.host_snippets` lists each [host snippet](#host-snippets) block that is wanted or left over: `status` is `ok`,
 `missing`, `drifted`, `stale`, `malformed`, `unavailable`, or `not-installed` (`path` can then be `null`).
