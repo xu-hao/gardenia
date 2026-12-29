@@ -117,7 +117,7 @@ def make_python_shim(bin_dir: Path, name: str, body: str, *, log_path: Path | No
         script_path.write_text(script, encoding="utf-8")
         return _write_windows_cmd_wrapper(
             bin_dir / f"{name}.cmd",
-            f'"{_escape_batch(sys.executable)}" "%~dp0{name}.py" %*',
+            f'"{_escape_batch(sys.executable)}" "%~dp0{_escape_batch(name)}.py" %*',
         )
     return write_executable(bin_dir / name, script)
 

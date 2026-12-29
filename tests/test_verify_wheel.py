@@ -6,6 +6,7 @@ import base64
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -38,11 +39,14 @@ def _record_hash(data: bytes) -> str:
     return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
 
 
-def make_checkout(tmp_path: Path, version: str, *, private: str | None = None) -> Path:
+def make_checkout(
+    tmp_path: Path, version: str, *, private: str | None = None, env_dump: Path | None = None
+) -> Path:
     """Write a checkout of gardenia at `version`, with the sdist and wheel that a build of it makes in `dist/`.
 
     Everyone can read every member of both archives, except where `private` says: `"wheel"` and `"sdist"` give the
-    files of that archive mode 0600, and `"sdist directory"` gives the sdist's top directory mode 0700.
+    files of that archive mode 0600, and `"sdist directory"` gives the sdist's top directory mode 0700. When
+    `env_dump` is set, the built wheel's `repo render` command writes its observed `os.environ` there as JSON.
     """
 
     checkout = tmp_path / "checkout"
@@ -54,6 +58,17 @@ def make_checkout(tmp_path: Path, version: str, *, private: str | None = None) -
         if source.name == "__init__.py":
             text, count = re.subn(r'^__version__ = ".*"$', f'__version__ = "{version}"', text, flags=re.MULTILINE)
             assert count == 1
+        if env_dump is not None and source.name == "cli.py":
+            text += (
+                "\n_orig_main = main\n"
+                "def main(argv=None):\n"
+                "    import json as _json, os as _os, sys as _sys\n"
+                "    args = _sys.argv[1:] if argv is None else list(argv)\n"
+                "    if args[:2] == ['repo', 'render']:\n"
+                f"        with open({str(env_dump)!r}, 'w', encoding='utf-8') as _fh:\n"
+                "            _json.dump(dict(_os.environ), _fh)\n"
+                "    return _orig_main(argv)\n"
+            )
         (package / source.name).write_text(text, encoding="utf-8")
         modules[f"gardenia/{source.name}"] = text.encode("utf-8")
 
@@ -163,8 +178,9 @@ def test_isolated_render_env_is_hermetic_on_posix_and_windows(tmp_path: Path) ->
     }
 
     win_home = tmp_path / "win-home"
-    base_env = {
+    full_base_env = {
         "SYSTEMROOT": r"C:\Windows",
+        "WINDIR": r"C:\Windows",
         "COMSPEC": r"C:\Windows\System32\cmd.exe",
         "PATHEXT": ".COM;.EXE;.BAT;.CMD",
         "HOMEDRIVE": "C:",
@@ -175,7 +191,7 @@ def test_isolated_render_env_is_hermetic_on_posix_and_windows(tmp_path: Path) ->
         "TEMP": r"C:\Users\real\AppData\Local\Temp",
         "TMP": r"C:\Users\real\AppData\Local\Temp",
     }
-    env = mod.isolated_render_env(win_home, platform="win32", base_env=base_env)
+    env = mod.isolated_render_env(win_home, platform="win32", base_env=full_base_env)
 
     assert env == {
         "HOME": str(win_home),
@@ -186,10 +202,59 @@ def test_isolated_render_env_is_hermetic_on_posix_and_windows(tmp_path: Path) ->
         "TEMP": str(win_home / "Temp"),
         "TMP": str(win_home / "Temp"),
         "SYSTEMROOT": r"C:\Windows",
+        "WINDIR": r"C:\Windows",
         "COMSPEC": r"C:\Windows\System32\cmd.exe",
         "PATHEXT": ".COM;.EXE;.BAT;.CMD",
     }
-    assert "HOMEDRIVE" not in env and "HOMEPATH" not in env and "WINDIR" not in env
+    assert "HOMEDRIVE" not in env and "HOMEPATH" not in env
     assert (win_home / "AppData" / "Roaming").is_dir()
     assert (win_home / "AppData" / "Local").is_dir()
     assert (win_home / "Temp").is_dir()
+
+    # Runtime keys absent from the parent env (such as WINDIR) are omitted rather than synthesized.
+    win_home_minimal = tmp_path / "win-home-minimal"
+    minimal_base_env = {k: v for k, v in full_base_env.items() if k != "WINDIR"}
+    minimal_env = mod.isolated_render_env(win_home_minimal, platform="win32", base_env=minimal_base_env)
+    assert "WINDIR" not in minimal_env
+    assert minimal_env["SYSTEMROOT"] == r"C:\Windows"
+    assert minimal_env["COMSPEC"] == r"C:\Windows\System32\cmd.exe"
+    assert minimal_env["PATHEXT"] == ".COM;.EXE;.BAT;.CMD"
+
+
+def test_installed_wheel_render_receives_isolated_env(tmp_path: Path) -> None:
+    """The installed wheel's `gardenia repo render` smoke check runs with the isolated environment, not the caller's."""
+
+    env_dump = tmp_path / "render-env.json"
+    checkout = make_checkout(tmp_path, "9.9.9", env_dump=env_dump)
+    env, outer_home, _bin_dir = make_isolated_env(tmp_path)
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PIP_NO_INDEX"] = "1"
+    env["HOMEDRIVE"] = "Z:"
+    env["HOMEPATH"] = r"\Users\leaked"
+    env["GARDENIA_LEAKED_TEST_VAR"] = "must-not-leak"
+
+    result = subprocess.run([sys.executable, str(SCRIPT)], cwd=checkout, env=env, capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert env_dump.is_file(), "installed wheel render did not execute"
+    raw_child = json.loads(env_dump.read_text(encoding="utf-8"))
+    child = {k.upper(): v for k, v in raw_child.items()} if sys.platform == "win32" else raw_child
+
+    child_home = Path(child["HOME"])
+    assert child_home != outer_home
+    assert child_home.name == "home"
+    assert child["PATH"] == child["HOME"]
+    assert "GARDENIA_LEAKED_TEST_VAR" not in child
+    assert "HOMEDRIVE" not in child
+    assert "HOMEPATH" not in child
+    assert "PYTHONPATH" not in child
+
+    if sys.platform == "win32":
+        assert child["USERPROFILE"] == child["HOME"]
+        assert Path(child["APPDATA"]) == child_home / "AppData" / "Roaming"
+        assert Path(child["LOCALAPPDATA"]) == child_home / "AppData" / "Local"
+        assert Path(child["TEMP"]) == child_home / "Temp"
+        assert Path(child["TMP"]) == child_home / "Temp"
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+            if key in env:
+                assert child[key] == env[key]
