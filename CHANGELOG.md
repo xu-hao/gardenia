@@ -4,6 +4,8 @@ All notable changes to `gardenia` are documented in this file.
 
 ## Unreleased
 
+- `gardenia repo init` now falls back to writing a tracked single-line `@AGENTS.md\n` import file for `CLAUDE.md` when symlink creation is denied on Windows (e.g., `WinError 1314`), skips an existing `@AGENTS.md` file idempotently without `--force-claude-symlink`, and preserves the original `CLAUDE.md` file if a forced replacement fails unexpectedly (#120).
+- `gardenia repo check` now accepts either a `CLAUDE.md -> AGENTS.md` symlink (`status: "symlink_to_agents"`) or a single-line `@AGENTS.md` import file (`status: "import_file"`), diagnoses a bare `AGENTS.md` Git `120000` symlink placeholder (`status: "git_symlink_placeholder"`, materialized when `core.symlinks = false`) with Windows Developer Mode / `git config core.symlinks true` or `--force-claude-symlink` remediation, and emits Windows-native `Remove-Item` deletion commands for leftover `agrein` files on Windows (#120).
 - Add Windows subprocess launcher resolution (`PATH` and `PATHEXT` lookup plus safe `.cmd`/`.bat` quoting for spaces, quotes, and `cmd.exe` metacharacters), Windows local path classification (drive-letter, UNC, and backslash paths), shared Windows root and PowerShell quoting helpers, Windows client root resolution (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), PowerShell remediation formatting for `claude`, `codex`, and staged `agy` installs, and Windows-safe CLI action/recovery formatting (#121).
 
 ## 0.9.0 — 2026-12-28

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ from conftest import (
     make_python_shim,
     run_cli,
 )
-from gardenia.models import MANAGED_BEGIN, MANAGED_END
+from gardenia.models import MANAGED_BEGIN, MANAGED_END, GardeniaError
+from gardenia.repo import check_repo, init_repo
 from gardenia.snippets import BUILTIN_SNIPPETS
 
 
@@ -617,3 +619,301 @@ def test_repo_check_reads_only_the_documented_howhard_store_files(tmp_path: Path
     assert howhard["exists"] is True
     assert howhard["payloads_sqlite"] is True
     assert howhard["has_legacy_loose_json"] is False
+
+
+def _make_winerror_1314() -> OSError:
+    err = OSError(errno.EPERM, "A required privilege is not held by the client")
+    err.winerror = 1314  # type: ignore[attr-defined]
+    return err
+
+
+def test_repo_init_windows_symlink_denial_falls_back_to_at_agents_md_and_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+    claude_path = repo / "CLAUDE.md"
+
+    real_symlink_to = Path.symlink_to
+
+    def deny_claude_symlink(self: Path, target: str | os.PathLike[str], target_is_directory: bool = False) -> None:
+        if self == claude_path:
+            raise _make_winerror_1314()
+        real_symlink_to(self, target, target_is_directory=target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", deny_claude_symlink)
+
+    first = init_repo(repo_path=repo, save_config=True, register=False, env=env, platform="win32")
+    assert first["ok"] is True
+    assert first["warnings"] == []
+    assert not claude_path.is_symlink()
+    assert claude_path.read_bytes() == b"@AGENTS.md\n"
+    assert not (repo / "CLAUDE.local.md").exists()
+    claude_action = next(a for a in first["actions"] if a["component"] == "claude-md")
+    assert claude_action["kind"] == "write_file"
+    assert claude_action["status"] == "executed"
+    assert "@AGENTS.md" in claude_action["description"]
+    assert "denied" in claude_action["description"].lower()
+
+    # Re-running without --force-claude-symlink is idempotent and skips cleanly.
+    second = init_repo(repo_path=repo, register=False, env=env, platform="win32")
+    assert second["warnings"] == []
+    second_action = next(a for a in second["actions"] if a["component"] == "claude-md")
+    assert second_action["kind"] == "skip"
+    assert second_action["status"] == "skipped"
+    assert claude_path.read_bytes() == b"@AGENTS.md\n"
+
+    # repo check --strict accepts the @AGENTS.md fallback cleanly.
+    chk = check_repo(repo, strict=True, env=env, platform="win32")
+    assert chk["ok"] is True
+    assert chk["findings"] == []
+    assert chk["repo"]["tracked"]["claude_md"]["status"] == "import_file"
+    assert chk["repo"]["tracked"]["claude_md"]["target"] == "AGENTS.md"
+
+
+def test_repo_init_force_claude_symlink_replaces_and_preserves_on_unexpected_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+    claude_path = repo / "CLAUDE.md"
+    real_symlink_to = Path.symlink_to
+
+    # 1. Existing @AGENTS.md with --force-claude-symlink on Windows with symlink denial falls back cleanly.
+    claude_path.write_bytes(b"@AGENTS.md\r\n")
+
+    def deny_with_winerror(self: Path, target: str | os.PathLike[str], target_is_directory: bool = False) -> None:
+        if self == claude_path:
+            raise _make_winerror_1314()
+        real_symlink_to(self, target, target_is_directory=target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", deny_with_winerror)
+    forced_win = init_repo(
+        repo_path=repo, force_claude_symlink=True, register=False, env=env, platform="win32"
+    )
+    assert forced_win["warnings"] == []
+    assert not claude_path.is_symlink()
+    assert claude_path.read_bytes() == b"@AGENTS.md\n"
+    win_action = next(a for a in forced_win["actions"] if a["component"] == "claude-md")
+    assert win_action["kind"] == "write_file"
+    assert win_action["status"] == "executed"
+
+    # 2. Existing @AGENTS.md with --force-claude-symlink when symlinks are permitted upgrades to symlink.
+    monkeypatch.setattr(Path, "symlink_to", real_symlink_to)
+    forced_posix = init_repo(
+        repo_path=repo, force_claude_symlink=True, register=False, env=env, platform="linux"
+    )
+    assert claude_path.is_symlink()
+    assert os.readlink(claude_path) == "AGENTS.md"
+    posix_action = next(a for a in forced_posix["actions"] if a["component"] == "claude-md")
+    assert posix_action["kind"] == "symlink"
+    assert posix_action["status"] == "executed"
+
+    # 3. Bare Git placeholder "AGENTS.md" is skipped with warning without --force, and replaced with fallback on win32.
+    claude_path.unlink()
+    claude_path.write_text("AGENTS.md", encoding="utf-8")
+    skipped = init_repo(repo_path=repo, register=False, env=env, platform="win32")
+    assert skipped["warnings"]
+    assert claude_path.read_text(encoding="utf-8") == "AGENTS.md"
+
+    def deny_with_permission_error(
+        self: Path, target: str | os.PathLike[str], target_is_directory: bool = False
+    ) -> None:
+        if self == claude_path:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        real_symlink_to(self, target, target_is_directory=target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", deny_with_permission_error)
+    replaced = init_repo(
+        repo_path=repo, force_claude_symlink=True, register=False, env=env, platform="win32"
+    )
+    assert replaced["warnings"] == []
+    assert claude_path.read_bytes() == b"@AGENTS.md\n"
+    rep_action = next(a for a in replaced["actions"] if a["component"] == "claude-md")
+    assert rep_action["kind"] == "write_file"
+    assert rep_action["status"] == "executed"
+
+    # 4. Unexpected OSError during --force-claude-symlink replacement preserves the original file intact.
+    claude_path.write_text("precious custom content\n", encoding="utf-8")
+
+    def fail_unexpectedly(self: Path, target: str | os.PathLike[str], target_is_directory: bool = False) -> None:
+        if self == claude_path:
+            raise OSError(errno.EIO, "Simulated I/O error")
+        real_symlink_to(self, target, target_is_directory=target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", fail_unexpectedly)
+    for plat in ("win32", "linux"):
+        with pytest.raises(OSError, match="Simulated I/O error"):
+            init_repo(repo_path=repo, force_claude_symlink=True, register=False, env=env, platform=plat)
+        assert not claude_path.is_symlink()
+        assert claude_path.read_text(encoding="utf-8") == "precious custom content\n"
+        assert not [p for p in repo.iterdir() if p.name.startswith(".CLAUDE.md.gardenia")]
+
+    # 5. Fallback file write failure after Windows symlink denial restores original CLAUDE.md intact.
+    real_write_text = Path.write_text
+
+    def fail_claude_write_text(self: Path, data: str, *args: object, **kwargs: object) -> int:
+        if self == claude_path:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "symlink_to", deny_with_winerror)
+    monkeypatch.setattr(Path, "write_text", fail_claude_write_text)
+    with pytest.raises(OSError, match="No space left on device"):
+        init_repo(repo_path=repo, force_claude_symlink=True, register=False, env=env, platform="win32")
+    assert not claude_path.is_symlink()
+    assert claude_path.read_text(encoding="utf-8") == "precious custom content\n"
+    assert not [p for p in repo.iterdir() if p.name.startswith(".CLAUDE.md.gardenia")]
+    monkeypatch.setattr(Path, "write_text", real_write_text)
+
+    # 6. Non-matching symlink at CLAUDE.md: skipped without --force, restored on unexpected failure, replaced with --force.
+    monkeypatch.setattr(Path, "symlink_to", real_symlink_to)
+    claude_path.unlink()
+    claude_path.symlink_to("OTHER.md")
+    skip_symlink = init_repo(repo_path=repo, register=False, env=env, platform="linux")
+    assert skip_symlink["warnings"]
+    assert claude_path.is_symlink()
+    assert os.readlink(claude_path) == "OTHER.md"
+
+    monkeypatch.setattr(Path, "symlink_to", fail_unexpectedly)
+    with pytest.raises(OSError, match="Simulated I/O error"):
+        init_repo(repo_path=repo, force_claude_symlink=True, register=False, env=env, platform="linux")
+    assert claude_path.is_symlink()
+    assert os.readlink(claude_path) == "OTHER.md"
+    assert not [p for p in repo.iterdir() if p.name.startswith(".CLAUDE.md.gardenia")]
+
+    monkeypatch.setattr(Path, "symlink_to", real_symlink_to)
+    replaced_symlink = init_repo(repo_path=repo, force_claude_symlink=True, register=False, env=env, platform="linux")
+    assert replaced_symlink["warnings"] == []
+    assert claude_path.is_symlink()
+    assert os.readlink(claude_path) == "AGENTS.md"
+
+    # 7. Existing directory at CLAUDE.md is refused cleanly with exit_code=2 before rename/unlink.
+    claude_path.unlink()
+    claude_path.mkdir()
+    (claude_path / "keep.txt").write_text("keep\n", encoding="utf-8")
+    with pytest.raises(GardeniaError) as exc_info:
+        init_repo(repo_path=repo, force_claude_symlink=True, register=False, env=env, platform="linux")
+    assert exc_info.value.exit_code == 2
+    assert claude_path.is_dir() and not claude_path.is_symlink()
+    assert (claude_path / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_repo_check_claude_md_import_file_placeholder_and_unrelated_diagnostics(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+    init_repo(repo_path=repo, save_config=True, register=False, env=env)
+    claude_path = repo / "CLAUDE.md"
+
+    # 1. @AGENTS.md with LF or CRLF passes strict check cleanly.
+    for payload in (b"@AGENTS.md\n", b"@AGENTS.md\r\n", b"@AGENTS.md"):
+        claude_path.unlink()
+        claude_path.write_bytes(payload)
+        chk = check_repo(repo, strict=True, env=env)
+        assert chk["ok"] is True
+        assert chk["findings"] == []
+        assert chk["repo"]["tracked"]["claude_md"]["status"] == "import_file"
+        assert chk["repo"]["tracked"]["claude_md"]["target"] == "AGENTS.md"
+
+    # 2. Multi-line content (including trailing blank lines) is NOT accepted as a valid import file or placeholder.
+    for non_single_line in ("@AGENTS.md\nextra custom rule\n", "@AGENTS.md\n\n", "AGENTS.md\n\n"):
+        claude_path.write_text(non_single_line, encoding="utf-8")
+        multi = check_repo(repo, strict=True, env=env)
+        assert multi["ok"] is False
+        assert multi["repo"]["tracked"]["claude_md"]["status"] == "regular_file"
+        assert [(f["severity"], f["component"]) for f in multi["findings"]] == [("warning", "claude-md")]
+
+    # 3. Bare "AGENTS.md" Git 120000 symlink placeholder emits actionable warning when claude_symlink = true,
+    #    and reports status without warning when claude_symlink = false or in stealth mode.
+    for raw in ("AGENTS.md", "AGENTS.md\n", "AGENTS.md\r\n"):
+        claude_path.write_text(raw, encoding="utf-8")
+        ph = check_repo(repo, strict=True, env=env)
+        assert ph["ok"] is False
+        assert ph["repo"]["tracked"]["claude_md"]["status"] == "git_symlink_placeholder"
+        claude_findings = [f for f in ph["findings"] if f["component"] == "claude-md"]
+        assert len(claude_findings) == 1
+        finding = claude_findings[0]
+        assert finding["severity"] == "warning"
+        assert "core.symlinks" in finding["message"]
+        assert "Developer Mode" in finding["remediation"]
+        assert "git config core.symlinks true" in finding["remediation"]
+        assert "gardenia repo init --force-claude-symlink" in finding["remediation"]
+
+    # claude_symlink = false reports git_symlink_placeholder without warning.
+    (repo / "gardenia.toml").write_text("claude_symlink = false\n", encoding="utf-8")
+    claude_path.write_text("AGENTS.md", encoding="utf-8")
+    disabled_ph = check_repo(repo, strict=True, env=env)
+    assert disabled_ph["ok"] is True
+    assert disabled_ph["findings"] == []
+    assert disabled_ph["repo"]["tracked"]["claude_md"]["status"] == "git_symlink_placeholder"
+
+    # Stealth mode also reports git_symlink_placeholder without warning.
+    stealth_repo = init_git_repo(tmp_path / "stealth-repo", env)
+    init_repo(repo_path=stealth_repo, stealth=True, register=False, env=env)
+    (stealth_repo / "CLAUDE.md").write_text("AGENTS.md", encoding="utf-8")
+    stealth_ph = check_repo(stealth_repo, strict=True, env=env)
+    assert stealth_ph["ok"] is True
+    assert stealth_ph["findings"] == []
+    assert stealth_ph["repo"]["tracked"]["claude_md"]["status"] == "git_symlink_placeholder"
+
+    # Restore claude_symlink = true for remaining checks.
+    (repo / "gardenia.toml").write_text("claude_symlink = true\n", encoding="utf-8")
+
+    # 4. Unrelated regular file emits warning.
+    claude_path.write_text("unrelated instructions\n", encoding="utf-8")
+    unrel = check_repo(repo, strict=True, env=env)
+    assert unrel["ok"] is False
+    assert unrel["repo"]["tracked"]["claude_md"]["status"] == "regular_file"
+    assert [(f["severity"], f["component"]) for f in unrel["findings"]] == [("warning", "claude-md")]
+
+    # 5. Missing CLAUDE.md emits warning.
+    claude_path.unlink()
+    missing = check_repo(repo, strict=True, env=env)
+    assert missing["ok"] is False
+    assert missing["repo"]["tracked"]["claude_md"]["status"] == "missing"
+    assert [(f["severity"], f["component"]) for f in missing["findings"]] == [("warning", "claude-md")]
+
+    # 6. Symlink to another target emits warning.
+    claude_path.symlink_to("OTHER.md")
+    other = check_repo(repo, strict=True, env=env)
+    assert other["ok"] is False
+    assert other["repo"]["tracked"]["claude_md"]["status"] == "symlink_other"
+    assert other["repo"]["tracked"]["claude_md"]["target"] == "OTHER.md"
+    assert [(f["severity"], f["component"]) for f in other["findings"]] == [("warning", "claude-md")]
+
+
+def test_repo_check_agrein_leftovers_windows_and_posix_remediation(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "proj$x [1] 'o'", env)
+    init_repo(repo_path=repo, save_config=True, register=False, env=env)
+
+    agrein_toml = repo / "agrein.toml"
+    agrein_toml.write_text("mode = 'old'\n", encoding="utf-8")
+    store_dir = repo / ".git" / "agrein"
+    store_dir.mkdir(parents=True)
+    (store_dir / "store.json").write_text("{}\n", encoding="utf-8")
+
+    root = repo.resolve()
+    resolved_toml = (root / "agrein.toml")
+    resolved_store = store_dir.resolve()
+
+    def ps_literal(path: Path) -> str:
+        return "'" + str(path).replace("'", "''") + "'"
+
+    win_chk = check_repo(repo, env=env, platform="win32")
+    win_findings = {f["component"]: f for f in win_chk["findings"]}
+    assert f"git -C {ps_literal(root)} rm agrein.toml" in win_findings["agrein-toml"]["remediation"]
+    assert f"Remove-Item -LiteralPath {ps_literal(resolved_toml)}" in win_findings["agrein-toml"]["remediation"]
+    assert "rm -rf" not in win_findings["agrein-toml"]["remediation"]
+    assert win_findings["agrein-store"]["remediation"].startswith(
+        f"Remove-Item -Recurse -Force -LiteralPath {ps_literal(resolved_store)}"
+    )
+    assert "rm -rf" not in win_findings["agrein-store"]["remediation"]
+
+    import shlex
+
+    posix_chk = check_repo(repo, env=env, platform="linux")
+    posix_findings = {f["component"]: f for f in posix_chk["findings"]}
+    assert f"git -C {shlex.quote(str(root))} rm agrein.toml" in posix_findings["agrein-toml"]["remediation"]
+    assert f"rm {shlex.quote(str(resolved_toml))}" in posix_findings["agrein-toml"]["remediation"]
+    assert posix_findings["agrein-store"]["remediation"].startswith(f"rm -rf {shlex.quote(str(resolved_store))}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -28,6 +29,26 @@ def write_executable(path: Path, content: str) -> Path:
     return path
 
 
+_WINDOWS_RUNTIME_ENV_KEYS = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+
+
+def _escape_batch(value: str) -> str:
+    return value.replace("%", "%%")
+
+
+def _write_windows_cmd_wrapper(path: Path, command: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(f"@echo off\r\n{command}\r\n".encode("utf-8"))
+    return path
+
+
+def remove_shim(bin_dir: Path, name: str) -> None:
+    """Remove a shim (or wrapper) from ``bin_dir`` across POSIX and Windows."""
+
+    for candidate in (bin_dir / name, bin_dir / f"{name}.cmd", bin_dir / f"{name}.py"):
+        candidate.unlink(missing_ok=True)
+
+
 def make_isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
     """Build a strictly isolated (env, home_dir, bin_dir) with zero host tool leakage."""
 
@@ -39,9 +60,14 @@ def make_isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
     # Expose only git inside bin_dir so real agrein/howhard/agr/agc/portula/agy/claude/codex/uv/pipx never leak.
     git_real = shutil.which("git")
     assert git_real is not None, "git must be installed on the test machine"
-    git_link = bin_dir / "git"
-    if not git_link.exists():
-        git_link.symlink_to(git_real)
+    if sys.platform == "win32":
+        git_cmd = bin_dir / "git.cmd"
+        if not git_cmd.exists():
+            _write_windows_cmd_wrapper(git_cmd, f'"{_escape_batch(git_real)}" %*')
+    else:
+        git_link = bin_dir / "git"
+        if not git_link.exists():
+            git_link.symlink_to(git_real)
 
     env = {
         "HOME": str(home),
@@ -53,6 +79,26 @@ def make_isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
+    if sys.platform == "win32":
+        appdata = home / "AppData" / "Roaming"
+        localappdata = home / "AppData" / "Local"
+        temp_dir = tmp_path / "tmp"
+        for directory in (appdata, localappdata, temp_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        env.update(
+            {
+                "USERPROFILE": str(home),
+                "APPDATA": str(appdata),
+                "LOCALAPPDATA": str(localappdata),
+                "TEMP": str(temp_dir),
+                "TMP": str(temp_dir),
+                "TMPDIR": str(temp_dir),
+            }
+        )
+        for key in _WINDOWS_RUNTIME_ENV_KEYS:
+            value = os.environ.get(key)
+            if value is not None:
+                env[key] = value
     return env, home, bin_dir
 
 
@@ -65,6 +111,14 @@ def make_python_shim(bin_dir: Path, name: str, body: str, *, log_path: Path | No
             "    _fh.write(_json.dumps({'argv': _sys.argv}) + '\\n')\n"
         )
     script = header + textwrap.dedent(body).lstrip()
+    if sys.platform == "win32":
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        script_path = bin_dir / f"{name}.py"
+        script_path.write_text(script, encoding="utf-8")
+        return _write_windows_cmd_wrapper(
+            bin_dir / f"{name}.cmd",
+            f'"{_escape_batch(sys.executable)}" "%~dp0{_escape_batch(name)}.py" %*',
+        )
     return write_executable(bin_dir / name, script)
 
 
@@ -468,6 +522,17 @@ def set_plugin_list_mode(home: Path, client: str, *, plain: str = "list", flag: 
     plugin_list_behavior_path(home, client).write_text(json.dumps({"flag": flag, "plain": plain}), encoding="utf-8")
 
 
+def _shim_command_name(argv0: str) -> str:
+    """Normalize an argv[0] path to its shim command name across POSIX and Windows."""
+
+    name = argv0.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    lower = name.lower()
+    for suffix in (".py", ".cmd", ".exe"):
+        if lower.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
 def logged_calls(log_path: Path, client: str) -> list[list[str]]:
     """The arguments of each call that the fake CLI named client received, in order, from the shims' call log."""
 
@@ -476,7 +541,7 @@ def logged_calls(log_path: Path, client: str) -> list[list[str]]:
     calls: list[list[str]] = []
     for line in log_path.read_text(encoding="utf-8").splitlines():
         argv = json.loads(line)["argv"]
-        if Path(argv[0]).name == client:
+        if _shim_command_name(argv[0]) == client:
             calls.append(argv[1:])
     return calls
 
@@ -691,7 +756,7 @@ def install_agcoord_pair(
     older_minor = ".".join(latest_ver.split(".")[:2])
     for installer in ("uv", "pipx"):
         if installer not in installers:
-            (bin_dir / installer).unlink(missing_ok=True)
+            remove_shim(bin_dir, installer)
             continue
         make_python_shim(
             bin_dir,
@@ -712,12 +777,13 @@ def install_agcoord_pair(
 
 def init_git_repo(repo_dir: Path, env: dict[str, str]) -> Path:
     repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, env=env, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, env=env, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, env=env, check=True)
+    git_exe = shutil.which("git", path=env.get("PATH")) or "git"
+    subprocess.run([git_exe, "init", "-b", "main"], cwd=repo_dir, env=env, check=True, capture_output=True)
+    subprocess.run([git_exe, "config", "user.name", "Test User"], cwd=repo_dir, env=env, check=True)
+    subprocess.run([git_exe, "config", "user.email", "test@example.com"], cwd=repo_dir, env=env, check=True)
     (repo_dir / "README.md").write_text("# Sample repo\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, env=env, check=True)
-    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=repo_dir, env=env, check=True, capture_output=True)
+    subprocess.run([git_exe, "add", "README.md"], cwd=repo_dir, env=env, check=True)
+    subprocess.run([git_exe, "commit", "-m", "Initial commit"], cwd=repo_dir, env=env, check=True, capture_output=True)
     return repo_dir
 
 
