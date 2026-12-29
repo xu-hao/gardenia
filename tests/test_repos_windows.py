@@ -384,17 +384,19 @@ def test_windows_native_gate_execution_and_quoted_commands(
     assert "BOOM_WIN" in log_text
 
     # 3. Missing bash on PATH fails clearly without invoking /bin/bash.
-    empty_bin = tmp_path / "empty-bash-bin"
-    empty_bin.mkdir()
+    # Wrap git.exe inside a dedicated directory so PATH never accidentally includes Git's sibling bash.exe.
+    git_only_bin = tmp_path / "git-only-bin"
+    git_only_bin.mkdir()
     git_exe = shutil.which("git")
     assert git_exe is not None
+    (git_only_bin / "git.cmd").write_text(f'@echo off\r\n"{git_exe}" %*\r\n', encoding="utf-8")
     bash_repo = _write_and_commit_repo(
         tmp_path / "win-bash-repo",
         env,
         gate="bash scripts/check",
         tools=["agrein", "agroute"],
     )
-    no_bash_env = {**env, "PATH": str(Path(git_exe).parent)}
+    no_bash_env = {**env, "PATH": str(git_only_bin)}
     bash_res = _execute_single_repo_upgrade(
         str(bash_repo),
         packages=[],
