@@ -564,9 +564,16 @@ def test_rmtree_force_preserves_external_symlink_and_junction_targets_and_cleans
         assert ro_ext_file.read_text(encoding="utf-8") == "stay-readonly\n"
         assert not (ro_ext_file.stat().st_mode & stat.S_IWRITE)
 
-    # 3. Simulated Windows reparse point (e.g. Python 3.11 junction where S_ISLNK is False) is never chmodded.
+    # 3. Simulated Windows reparse point (e.g. Python 3.11 junction where S_ISLNK is False) is never chmodded,
+    #    and a synthetic stat_result whose st_file_attributes is None does not raise TypeError.
     fake_st = os.stat_result((stat.S_IFDIR | 0o555, 0, 0, 1, 0, 0, 0, 0, 0, 0))
     assert models_mod._is_st_link_or_reparse(fake_st, "plain-dir") is False
+
+    class FakeNoneAttrsStat:
+        st_mode = stat.S_IFDIR | 0o555
+        st_file_attributes = None
+
+    assert models_mod._is_st_link_or_reparse(FakeNoneAttrsStat(), "plain-dir") is False  # type: ignore[arg-type]
 
     class FakeReparseStat:
         st_mode = stat.S_IFDIR | 0o555

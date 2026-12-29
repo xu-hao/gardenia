@@ -469,7 +469,7 @@ def _is_st_link_or_reparse(st: os.stat_result, path: str) -> bool:
     is_junction = getattr(os.path, "isjunction", None)
     if is_junction is not None and is_junction(path):
         return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
+    file_attrs = getattr(st, "st_file_attributes", 0) or 0
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return bool(file_attrs & reparse_flag)
 
