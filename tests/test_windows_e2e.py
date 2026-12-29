@@ -599,6 +599,250 @@ def test_rmtree_force_cleans_unreadable_mode_000_directory_without_type_error(tm
         assert not unreadable_tree.exists()
 
 
+def test_rmtree_force_cleans_mode_0400_and_0600_unsearchable_directories(tmp_path: Path) -> None:
+    """Verify non-root POSIX owned mode-0400 and mode-0600 directories (readable without +x) are removed."""
+
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        unsearchable_tree = tmp_path / "unsearchable-tree"
+        dir_400 = unsearchable_tree / "mode0400-dir"
+        dir_600 = unsearchable_tree / "mode0600-dir"
+        dir_400.mkdir(parents=True)
+        dir_600.mkdir(parents=True)
+        (dir_400 / "a.txt").write_text("a\n", encoding="utf-8")
+        (dir_600 / "b.txt").write_text("b\n", encoding="utf-8")
+        dir_400.chmod(0o400)
+        dir_600.chmod(0o600)
+        try:
+            rmtree_force(unsearchable_tree)
+        finally:
+            for d in (dir_400, dir_600):
+                if d.exists():
+                    d.chmod(0o700)
+        assert not unsearchable_tree.exists()
+
+
+def test_rmtree_force_trailing_separator_root_links_preserve_external_target(tmp_path: Path) -> None:
+    """Verify trailing '/' or '/.' on a root symlink or Windows junction never traverses into the target."""
+
+    ext_dir = tmp_path / "ext-trailing-target"
+    ext_dir.mkdir()
+    keep_file = ext_dir / "keep.txt"
+    keep_file.write_text("untouched\n", encoding="utf-8")
+    ro_file = ext_dir / "readonly.txt"
+    ro_file.write_text("stay-readonly\n", encoding="utf-8")
+    ro_file.chmod(stat.S_IREAD)
+    if os.name != "nt":
+        ext_dir.chmod(0o751)
+
+    can_symlink = True
+    probe = tmp_path / "probe-symlink"
+    try:
+        probe.symlink_to(ext_dir, target_is_directory=True)
+        probe.unlink()
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            can_symlink = False
+        else:
+            raise
+
+    if can_symlink:
+        sep = "\\" if os.name == "nt" else "/"
+        for idx, suffix in enumerate((sep, f"{sep}.", "/", "/.")):
+            link = tmp_path / f"root-trailing-link-{idx}"
+            link.symlink_to(ext_dir, target_is_directory=True)
+            rmtree_force(f"{link}{suffix}")
+            assert ext_dir.is_dir()
+            assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+            assert ro_file.read_text(encoding="utf-8") == "stay-readonly\n"
+            if os.name != "nt":
+                assert stat.S_IMODE(ext_dir.stat().st_mode) == 0o751
+            assert not link.exists() and not link.is_symlink()
+
+    if sys.platform == "win32":
+        for idx, suffix in enumerate(("\\", "\\.", "/", "/.")):
+            junc = tmp_path / f"root-trailing-junc-{idx}"
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(junc), str(ext_dir)],
+                check=True,
+                capture_output=True,
+            )
+            rmtree_force(f"{junc}{suffix}")
+            assert not junc.exists()
+            assert ext_dir.is_dir()
+            assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+            assert ro_file.read_text(encoding="utf-8") == "stay-readonly\n"
+            assert not (ro_file.stat().st_mode & stat.S_IWRITE)
+
+
+def test_rmtree_force_concurrent_link_replacement_preserves_external_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify replacing an inspected directory/file with a symlink or junction before descent/chmod is safe."""
+
+    ext_dir = tmp_path / "ext-race-target"
+    ext_dir.mkdir()
+    keep_file = ext_dir / "keep.txt"
+    keep_file.write_text("untouched\n", encoding="utf-8")
+    ro_ext = ext_dir / "readonly.txt"
+    ro_ext.write_text("stay-readonly\n", encoding="utf-8")
+    ro_ext.chmod(stat.S_IREAD)
+    if os.name != "nt":
+        ext_dir.chmod(0o751)
+
+    tree = tmp_path / "race-tree"
+    victim = tree / "victim-subdir"
+    victim.mkdir(parents=True)
+    (victim / "inside.txt").write_text("ephemeral\n", encoding="utf-8")
+
+    def _swap_victim_to_link() -> None:
+        if not victim.exists() or victim.is_symlink():
+            return
+        for child in victim.iterdir():
+            child.unlink()
+        victim.rmdir()
+        if sys.platform == "win32":
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(victim), str(ext_dir)],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            victim.symlink_to(ext_dir, target_is_directory=True)
+
+    # Intercept both os.scandir entry wrapper and os.stat so whichever inspection seam rmtree_force uses,
+    # victim-subdir is replaced by a symlink/junction right after being classified as a real directory
+    # and right before descent opens it.
+    real_scandir = os.scandir
+    real_stat = os.stat
+    swapped = False
+
+    class _SwappingEntry:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+
+        @property
+        def name(self) -> str:
+            return self._inner.name
+
+        @property
+        def path(self) -> str:
+            return self._inner.path
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            nonlocal swapped
+            res = self._inner.stat(follow_symlinks=follow_symlinks)
+            if not swapped and self._inner.name == "victim-subdir":
+                swapped = True
+                _swap_victim_to_link()
+            return res
+
+    class _SwappingScandir:
+        def __init__(self, it: Any) -> None:
+            self._it = it
+            self._entries: list[_SwappingEntry] = []
+
+        def __enter__(self) -> _SwappingScandir:
+            with self._it as entries:
+                self._entries = [_SwappingEntry(e) for e in entries]
+            return self
+
+        def __iter__(self) -> Any:
+            return iter(self._entries)
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    def wrapped_scandir(target: Any = ".") -> Any:
+        return _SwappingScandir(real_scandir(target))
+
+    def wrapped_stat(target: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal swapped
+        res = real_stat(target, *args, **kwargs)
+        if not swapped and os.fspath(target).endswith("victim-subdir"):
+            swapped = True
+            _swap_victim_to_link()
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(models_mod.os, "scandir", wrapped_scandir)
+        mp.setattr(models_mod.os, "stat", wrapped_stat)
+        rmtree_force(tree)
+
+    assert swapped is True
+    assert ext_dir.is_dir()
+    assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+    assert ro_ext.read_text(encoding="utf-8") == "stay-readonly\n"
+    if os.name != "nt":
+        assert stat.S_IMODE(ext_dir.stat().st_mode) == 0o751
+    else:
+        assert not (ro_ext.stat().st_mode & stat.S_IWRITE)
+    assert not tree.exists()
+
+    # Windows-specific attribute-clear race: replace a read-only file with a symlink/junction right before
+    # attribute repair runs, verifying the external read-only file's attributes remain untouched.
+    if sys.platform == "win32":
+        ro_tree = tmp_path / "win-ro-race"
+        ro_tree.mkdir()
+        ro_victim = ro_tree / "ro-victim"
+        ro_victim.write_text("ro\n", encoding="utf-8")
+        ro_victim.chmod(stat.S_IREAD)
+        real_unlink = os.unlink
+        ro_swapped = False
+
+        def wrapped_unlink(p: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal ro_swapped
+            try:
+                real_unlink(p, *args, **kwargs)
+            except PermissionError:
+                if not ro_swapped and str(p).endswith("ro-victim"):
+                    ro_swapped = True
+                    os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                    real_unlink(p)
+                    subprocess.run(
+                        ["cmd.exe", "/d", "/c", "mklink", "/J", str(p), str(ext_dir)],
+                        check=True,
+                        capture_output=True,
+                    )
+                raise
+
+        with monkeypatch.context() as mp:
+            mp.setattr(models_mod.os, "unlink", wrapped_unlink)
+            rmtree_force(ro_tree)
+        assert ro_swapped is True
+        assert not ro_tree.exists()
+        assert keep_file.read_text(encoding="utf-8") == "untouched\n"
+        assert ro_ext.read_text(encoding="utf-8") == "stay-readonly\n"
+        assert not (ro_ext.stat().st_mode & stat.S_IWRITE)
+
+        # File-symlink swap right before attribute repair: ro_ext must remain read-only.
+        file_link_tree = tmp_path / "win-ro-file-link-race"
+        file_link_tree.mkdir()
+        ro_file_victim = file_link_tree / "ro-file-victim"
+        ro_file_victim.write_text("ro\n", encoding="utf-8")
+        ro_file_victim.chmod(stat.S_IREAD)
+        file_link_swapped = False
+
+        def wrapped_unlink_file_link(p: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal file_link_swapped
+            try:
+                real_unlink(p, *args, **kwargs)
+            except PermissionError:
+                if not file_link_swapped and str(p).endswith("ro-file-victim"):
+                    file_link_swapped = True
+                    os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                    real_unlink(p)
+                    Path(p).symlink_to(ro_ext)
+                raise
+
+        with monkeypatch.context() as mp:
+            mp.setattr(models_mod.os, "unlink", wrapped_unlink_file_link)
+            rmtree_force(file_link_tree)
+        assert file_link_swapped is True
+        assert not file_link_tree.exists()
+        assert ro_ext.read_text(encoding="utf-8") == "stay-readonly\n"
+        assert not (ro_ext.stat().st_mode & stat.S_IWRITE)
+
+
 def _terminate_pid_best_effort(pid: int) -> None:
     if pid <= 0:
         return
@@ -642,6 +886,11 @@ def test_windows_popen_stream_cleanup_skips_close_when_reader_thread_alive() -> 
 
     assert ctypes.sizeof(models_mod._IoCounters) == 48
     assert ctypes.sizeof(models_mod._ThreadEntry32) == 28
+    assert ctypes.sizeof(models_mod._ByHandleFileInformation) == 52
+    assert ctypes.sizeof(models_mod._FileBasicInfo) == 40
+    assert models_mod._normalize_rmtree_target("/tmp/demo/link/") == "/tmp/demo/link"
+    assert models_mod._normalize_rmtree_target("/tmp/demo/link/.") == "/tmp/demo/link"
+    assert models_mod._normalize_rmtree_target("/") == "/"
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert ctypes.sizeof(models_mod._JobObjectBasicLimitInformation) == 64
         assert ctypes.sizeof(models_mod._JobObjectExtendedLimitInformation) == 144

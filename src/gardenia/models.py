@@ -463,6 +463,28 @@ def outside_repo_cwd(*, platform: str | None = None) -> str:
     return os.sep if os.name != "nt" else "/"
 
 
+def _normalize_rmtree_target(path: str | os.PathLike[str]) -> str:
+    """Strip trailing separators and ``/.`` segments so root symlinks/junctions are never dereferenced."""
+
+    raw = os.fspath(path)
+    if not raw:
+        return raw
+    mod = ntpath if os.name == "nt" else os.path
+    seps = "/\\" if os.name == "nt" else "/"
+    drive, tail = mod.splitdrive(raw)
+    while True:
+        stripped = tail.rstrip(seps)
+        if not stripped:
+            return drive + (tail[:1] if tail else "")
+        parent, base = mod.split(stripped)
+        if base == ".":
+            if not parent:
+                return drive + "."
+            tail = parent
+            continue
+        return drive + stripped
+
+
 def _is_st_link_or_reparse(st: os.stat_result, path: str) -> bool:
     if stat.S_ISLNK(st.st_mode):
         return True
@@ -480,109 +502,347 @@ def _is_permission_error(exc: BaseException) -> bool:
     )
 
 
-def _repair_non_link_mode(target: str, *, is_dir: bool) -> bool:
-    """Restore owner read/write(/search) bits on a verified non-link, non-reparse entry."""
+def _open_dir_nofollow_posix(name: str, *, dir_fd: int) -> int | None:
+    """Open a verified non-symlink directory relative to ``dir_fd``, repairing mode-000 dirs safely."""
 
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.lstat(target)
-    except OSError:
-        return False
-    if _is_st_link_or_reparse(st, target):
-        return False
-    mode = (
-        (stat.S_IWRITE | stat.S_IREAD)
-        if os.name == "nt"
-        else (stat.S_IMODE(st.st_mode) | (0o700 if is_dir else 0o600))
-    )
-    try:
-        os.chmod(target, mode)
-    except OSError:
-        return False
-    return True
-
-
-def _remove_link_or_reparse(target: str, *, parent_dir: str | None = None) -> None:
-    """Remove a symlink or Windows junction/reparse point without following or chmodding it."""
-
-    def _try_remove() -> OSError | None:
-        try:
-            os.unlink(target)
-            return None
-        except OSError as unlink_exc:
-            try:
-                os.rmdir(target)
-                return None
-            except OSError as rmdir_exc:
-                return unlink_exc if _is_permission_error(unlink_exc) else rmdir_exc
-
-    err = _try_remove()
-    if err is not None and parent_dir is not None and _is_permission_error(err):
-        if _repair_non_link_mode(parent_dir, is_dir=True):
-            _try_remove()
-
-
-def _rmtree_walk(dir_path: str) -> None:
-    try:
-        scandir_it = os.scandir(dir_path)
+        return os.open(name, flags, dir_fd=dir_fd)
     except OSError as exc:
-        if not (_is_permission_error(exc) and _repair_non_link_mode(dir_path, is_dir=True)):
-            return
+        if not _is_permission_error(exc):
+            return None
+
+    pst: os.stat_result
+    if hasattr(os, "O_PATH"):
+        opath_flags = os.O_PATH | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            scandir_it = os.scandir(dir_path)
+            pfd = os.open(name, opath_flags, dir_fd=dir_fd)
         except OSError:
-            return
+            return None
+        try:
+            pst = os.fstat(pfd)
+            if not stat.S_ISDIR(pst.st_mode) or stat.S_ISLNK(pst.st_mode):
+                return None
+            os.chmod(f"/proc/self/fd/{pfd}", stat.S_IMODE(pst.st_mode) | 0o700)
+        except OSError:
+            return None
+        finally:
+            os.close(pfd)
+    else:
+        try:
+            pst = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(pst.st_mode) or stat.S_ISLNK(pst.st_mode):
+                return None
+            if (
+                os.chmod in getattr(os, "supports_dir_fd", set())
+                and os.chmod in getattr(os, "supports_follow_symlinks", set())
+            ):
+                os.chmod(name, stat.S_IMODE(pst.st_mode) | 0o700, dir_fd=dir_fd, follow_symlinks=False)
+            else:
+                return None
+        except OSError:
+            return None
+
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        if not os.path.samestat(pst, os.fstat(fd)):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _rmtree_fd_posix(dir_fd: int) -> None:
+    try:
+        st = os.fstat(dir_fd)
+        if (st.st_mode & 0o700) != 0o700:
+            with contextlib.suppress(OSError):
+                os.fchmod(dir_fd, stat.S_IMODE(st.st_mode) | 0o700)
+        dup_fd = os.dup(dir_fd)
+    except OSError:
+        return
+
+    try:
+        scandir_it = os.scandir(dup_fd)
+    except OSError:
+        os.close(dup_fd)
+        return
 
     with scandir_it:
         entries = list(scandir_it)
 
     for entry in entries:
-        entry_path = entry.path
+        name = entry.name
         try:
-            st = entry.stat(follow_symlinks=False)
+            est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except OSError:
             continue
-        if _is_st_link_or_reparse(st, entry_path):
-            _remove_link_or_reparse(entry_path, parent_dir=dir_path)
-        elif stat.S_ISDIR(st.st_mode):
-            _rmtree_walk(entry_path)
+        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+            child_fd = _open_dir_nofollow_posix(name, dir_fd=dir_fd)
+            if child_fd is not None:
+                try:
+                    _rmtree_fd_posix(child_fd)
+                finally:
+                    os.close(child_fd)
+                with contextlib.suppress(OSError):
+                    os.rmdir(name, dir_fd=dir_fd)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=dir_fd)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dir_fd)
+
+
+def _rmtree_posix(target: str) -> None:
+    parent_dir, base = os.path.split(target)
+    if base in ("", ".", ".."):
+        return
+    try:
+        parent_fd = os.open(parent_dir or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        try:
+            st = os.stat(base, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as exc:
+            if not _is_permission_error(exc):
+                return
+            with contextlib.suppress(OSError):
+                pst = os.fstat(parent_fd)
+                os.fchmod(parent_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+            try:
+                st = os.stat(base, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                return
+
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            root_fd = _open_dir_nofollow_posix(base, dir_fd=parent_fd)
+            if root_fd is not None:
+                try:
+                    _rmtree_fd_posix(root_fd)
+                finally:
+                    os.close(root_fd)
+                try:
+                    os.rmdir(base, dir_fd=parent_fd)
+                except OSError as exc:
+                    if _is_permission_error(exc):
+                        with contextlib.suppress(OSError):
+                            pst = os.fstat(parent_fd)
+                            os.fchmod(parent_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+                            os.rmdir(base, dir_fd=parent_fd)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(base, dir_fd=parent_fd)
         else:
             try:
-                os.unlink(entry_path)
+                os.unlink(base, dir_fd=parent_fd)
             except OSError as exc:
                 if _is_permission_error(exc):
-                    _repair_non_link_mode(dir_path, is_dir=True)
-                    _repair_non_link_mode(entry_path, is_dir=False)
                     with contextlib.suppress(OSError):
-                        os.unlink(entry_path)
+                        pst = os.fstat(parent_fd)
+                        os.fchmod(parent_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+                        os.unlink(base, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+class _FileTime(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _ByHandleFileInformation(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.c_uint32),
+        ("ftCreationTime", _FileTime),
+        ("ftLastAccessTime", _FileTime),
+        ("ftLastWriteTime", _FileTime),
+        ("dwVolumeSerialNumber", ctypes.c_uint32),
+        ("nFileSizeHigh", ctypes.c_uint32),
+        ("nFileSizeLow", ctypes.c_uint32),
+        ("nNumberOfLinks", ctypes.c_uint32),
+        ("nFileIndexHigh", ctypes.c_uint32),
+        ("nFileIndexLow", ctypes.c_uint32),
+    ]
+
+
+class _FileBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("CreationTime", ctypes.c_int64),
+        ("LastAccessTime", ctypes.c_int64),
+        ("LastWriteTime", ctypes.c_int64),
+        ("ChangeTime", ctypes.c_int64),
+        ("FileAttributes", ctypes.c_uint32),
+    ]
+
+
+def _win32_file_kernel32() -> Any:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ByHandleFileInformation)]
+    k32.GetFileInformationByHandle.restype = ctypes.c_int
+    k32.SetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    k32.SetFileInformationByHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    return k32
+
+
+def _open_windows_nofollow_handle(target: str, *, access: int, share: int) -> tuple[Any, int, int] | None:
+    try:
+        k32 = _win32_file_kernel32()
+    except OSError:
+        return None
+    invalid_handle = ctypes.c_void_p(-1).value
+    # OPEN_EXISTING=3, FILE_FLAG_OPEN_REPARSE_POINT=0x00200000, FILE_FLAG_BACKUP_SEMANTICS=0x02000000
+    handle = k32.CreateFileW(target, access, share, None, 3, 0x00200000 | 0x02000000, None)
+    if not handle or handle == invalid_handle:
+        return None
+    info = _ByHandleFileInformation()
+    if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        k32.CloseHandle(handle)
+        return None
+    return k32, int(handle), int(info.dwFileAttributes)
+
+
+def _clear_windows_readonly_nofollow(target: str) -> bool:
+    """Clear ``FILE_ATTRIBUTE_READONLY`` on an open non-following handle, refusing reparse points."""
+
+    # FILE_READ_ATTRIBUTES=0x80, FILE_WRITE_ATTRIBUTES=0x100; share READ|WRITE|DELETE=0x7
+    opened = _open_windows_nofollow_handle(target, access=0x0080 | 0x0100, share=0x07)
+    if opened is None:
+        return False
+    k32, handle, attrs = opened
+    try:
+        if attrs & 0x00000400:  # FILE_ATTRIBUTE_REPARSE_POINT
+            return False
+        if not (attrs & 0x00000001):  # FILE_ATTRIBUTE_READONLY
+            return True
+        basic = _FileBasicInfo()
+        basic.FileAttributes = (attrs & ~0x00000001) or 0x00000080  # FILE_ATTRIBUTE_NORMAL
+        return bool(k32.SetFileInformationByHandle(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)))
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _remove_windows_reparse(target: str) -> None:
+    try:
+        os.unlink(target)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.rmdir(target)
+
+
+def _rmtree_walk_windows(dir_path: str) -> None:
+    # Omit FILE_SHARE_DELETE (share=READ|WRITE=0x3) so dir_path cannot be swapped for a junction/symlink while open.
+    opened = _open_windows_nofollow_handle(dir_path, access=0x0080, share=0x03)
+    if opened is None:
+        return
+    k32, dir_handle, attrs = opened
+    if attrs & 0x00000400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        k32.CloseHandle(dir_handle)
+        _remove_windows_reparse(dir_path)
+        return
+    if not (attrs & 0x00000010):  # FILE_ATTRIBUTE_DIRECTORY
+        k32.CloseHandle(dir_handle)
+        try:
+            os.unlink(dir_path)
+        except OSError as exc:
+            if _is_permission_error(exc) and _clear_windows_readonly_nofollow(dir_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(dir_path)
+        return
+
+    try:
+        try:
+            scandir_it = os.scandir(dir_path)
+        except OSError:
+            return
+        with scandir_it:
+            entries = list(scandir_it)
+
+        for entry in entries:
+            entry_path = entry.path
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _is_st_link_or_reparse(st, entry_path):
+                _remove_windows_reparse(entry_path)
+            elif stat.S_ISDIR(st.st_mode):
+                _rmtree_walk_windows(entry_path)
+            else:
+                try:
+                    os.unlink(entry_path)
+                except OSError as exc:
+                    if _is_permission_error(exc):
+                        if _clear_windows_readonly_nofollow(entry_path):
+                            with contextlib.suppress(OSError):
+                                os.unlink(entry_path)
+                        else:
+                            _remove_windows_reparse(entry_path)
+    finally:
+        k32.CloseHandle(dir_handle)
 
     try:
         os.rmdir(dir_path)
     except OSError as exc:
-        if _is_permission_error(exc) and _repair_non_link_mode(dir_path, is_dir=True):
+        if _is_permission_error(exc) and _clear_windows_readonly_nofollow(dir_path):
             with contextlib.suppress(OSError):
                 os.rmdir(dir_path)
+
+
+def _rmtree_windows(target: str) -> None:
+    _drive, tail = ntpath.splitdrive(target)
+    _parent, base = ntpath.split(tail)
+    if base in ("", ".", ".."):
+        return
+    opened = _open_windows_nofollow_handle(target, access=0x0080, share=0x07)
+    if opened is None:
+        return
+    k32, handle, attrs = opened
+    k32.CloseHandle(handle)
+    if attrs & 0x00000400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        _remove_windows_reparse(target)
+        return
+    if attrs & 0x00000010:  # FILE_ATTRIBUTE_DIRECTORY
+        _rmtree_walk_windows(target)
+        return
+    try:
+        os.unlink(target)
+    except OSError as exc:
+        if _is_permission_error(exc):
+            if _clear_windows_readonly_nofollow(target):
+                with contextlib.suppress(OSError):
+                    os.unlink(target)
+            else:
+                _remove_windows_reparse(target)
 
 
 def rmtree_force(path: str | os.PathLike[str]) -> None:
     """Remove a directory tree best-effort without following or chmodding symlinks or junctions."""
 
-    target = os.fspath(path)
-    try:
-        st = os.lstat(target)
-    except OSError:
+    target = _normalize_rmtree_target(path)
+    if not target:
         return
-    if _is_st_link_or_reparse(st, target):
-        _remove_link_or_reparse(target)
-        return
-    if stat.S_ISDIR(st.st_mode):
-        _rmtree_walk(target)
-        return
-    try:
-        os.unlink(target)
-    except OSError as exc:
-        if _is_permission_error(exc) and _repair_non_link_mode(target, is_dir=False):
-            with contextlib.suppress(OSError):
-                os.unlink(target)
+    if os.name == "nt":
+        _rmtree_windows(target)
+    else:
+        _rmtree_posix(target)
 
 
 def quote_cmd_arg(arg: str) -> str:
