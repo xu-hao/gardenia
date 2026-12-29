@@ -572,6 +572,20 @@ def test_codex_cache_under_a_relative_codex_home_is_reported_as_an_absolute_path
     assert Path(install_path).resolve() == _codex_cache_dir(tmp_path / "custom-codex").resolve()
 
 
+def test_claude_instructions_file_resolves_relative_and_windows_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    assert ADAPTERS["claude"].instructions_file({}, home) == home / ".claude" / "CLAUDE.md"
+    assert ADAPTERS["claude"].instructions_file({"CLAUDE_CONFIG_DIR": "custom-claude"}, home) == (
+        tmp_path / "custom-claude" / "CLAUDE.md"
+    )
+    assert ADAPTERS["claude"].instructions_file(
+        {"CLAUDE_CONFIG_DIR": r"C:\Users\alice\.claude"}, home, platform="win32"
+    ) == Path(r"C:\Users\alice\.claude") / "CLAUDE.md"
+
+
 @pytest.mark.parametrize(
     ("marketplace", "version"),
     [
