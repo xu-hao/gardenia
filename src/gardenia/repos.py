@@ -1166,7 +1166,7 @@ def _provision_pyproject_venv(
     win32 = is_windows(platform)
     scripts_dir = venv_dir / ("Scripts" if win32 else "bin")
     venv_python = scripts_dir / ("python.exe" if win32 else "python")
-    path_sep = ";" if win32 else os.pathsep
+    path_sep = ";" if win32 else ":"
     try:
         install_args = _build_pyproject_install_args(wt_dir, upgrade=upgrade)
     except GardeniaError as exc:
