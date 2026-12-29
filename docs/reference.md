@@ -138,7 +138,7 @@ Accepted install sources:
 | Git over SSH or HTTPS | `git+ssh://git@github.com/<owner>/repo.git`, `git+https://...` | unchanged (`git+` is added to `ssh://` URLs and `https://...git` URLs) |
 | `user@host:path` | `git@github.com:<owner>/repo.git` | `git+ssh://user@host/path` |
 | GitHub `owner/repo` | `<owner>/repo` | `git+https://github.com/<owner>/repo.git` |
-| Local path starting with `/`, `./`, `../`, or `~/` | `../repo` | absolute path (relative paths resolve against the config file's directory); upgrades add `--reinstall` under `uv` |
+| Local path starting with `/`, `./`, `../`, `~/`, or a Windows drive (`C:\...`, `C:/...`), UNC (`\\server\share\...`), or backslash (`\...`, `.\...`, `..\...`, `~\...`) path | `../repo`, `C:\dev\repo` | absolute path (relative paths resolve against the config file's directory); upgrades add `--reinstall` under `uv` |
 
 ### `[[plugins]]`
 
@@ -152,7 +152,7 @@ Accepted install sources:
 | `host_snippet` | no | `false` | Keep the plugin's snippet block in each listed client's [user-level instructions](#host-snippets). |
 | `params` | no | `{}` | Values for the plugin's [typed parameters](#typed-plugin-parameters) in that host block, as a `[plugins.params]` table after the entry. Repository blocks never use them. |
 
-From the default branch or a local path, `claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands.
+From the default branch or a local path, `claude` and `codex` receive `source` with any `git+` prefix removed. `agy` installs local directories and GitHub `owner/repo` or bare `https://github.com/<owner>/<repo>` URLs directly. Other Git URLs, including `.git` URLs, are shallow-cloned into a temporary directory for installation. On refresh the clone completes before the existing plugin is uninstalled, and the checkout is removed afterward. Dry runs only plan these commands. When reporting manual remediation commands (`install` / `upgrade` findings and failed-step recovery), gardenia formats POSIX shell commands on POSIX hosts and PowerShell commands (with single-quoted arguments and `try` / `finally` staging for `agy`) on Windows.
 
 ### `AGENTS.snippet.md` resolution
 
@@ -193,8 +193,8 @@ workstation reads:
 
 | Client | File |
 | --- | --- |
-| `codex` | `$CODEX_HOME/AGENTS.md` (`CODEX_HOME` defaults to `~/.codex`) |
-| `claude` | `$CLAUDE_CONFIG_DIR/CLAUDE.md` (`CLAUDE_CONFIG_DIR` defaults to `~/.claude`) |
+| `codex` | `$CODEX_HOME/AGENTS.md` (`CODEX_HOME` defaults to `~/.codex`, or `%USERPROFILE%\.codex` on Windows) |
+| `claude` | `$CLAUDE_CONFIG_DIR/CLAUDE.md` (`CLAUDE_CONFIG_DIR` defaults to `~/.claude`, or `%USERPROFILE%\.claude` on Windows) |
 | `agy` | `rules/AGENTS.md` under the installed plugin's `path` from `agy plugin list --json` |
 
 - A block is written only for a client that lists the plugin as installed, enabled or not. Blocks are
@@ -459,7 +459,7 @@ Setup also stamps, refreshes, or removes [host snippet](#host-snippets) blocks, 
 
 Setup leaves installed plugins disabled on every client, with and without `--upgrade`. Claude Code updates preserve that state. When an Antigravity refresh uninstalls and reinstalls a disabled plugin, setup runs `agy plugin disable <plugin>` afterward; an install over the existing copy preserves the state itself. Codex cannot install another version while keeping a plugin disabled, so setup skips its refresh and says why, naming `codex plugin add <plugin>@<plugin>` to enable and update it. When there is nothing else to do, the plugin gets one `skip` that says it is disabled and was left that way. Missing plugins are still installed and enabled. `host check` reports a disabled plugin and names the client's command to enable it: `claude plugin enable <plugin>@<plugin> --scope user`, `agy plugin enable <plugin>`, or `codex plugin add <plugin>@<plugin>` (which also updates it from its registered marketplace).
 
-Gardenia reads user plugin state and runs client plugin steps outside any project, from `/`, on every channel. Project settings therefore neither change the plan or report nor get edited. Steps that install, upgrade, or remove a CLI, or set up the broker, keep the caller's directory.
+Gardenia reads user plugin state and runs client plugin steps outside any project, from `/` on POSIX or the drive root on Windows, on every channel. Project settings therefore neither change the plan or report nor get edited. Steps that install, upgrade, or remove a CLI, or set up the broker, keep the caller's directory.
 
 When a client's plugin list cannot be read (the command fails or times out, or its output is malformed), setup plans no plugin command for that client. Each managed plugin gets a `skip` action that says its state is unknown and names the command that shows why, for example `Run 'claude plugin list --json' to see why.` A readable list with no plugins still gets its installs. This holds with and without `--upgrade`, and for any `--clients` subset. A leftover agrein CLI is kept as well.
 

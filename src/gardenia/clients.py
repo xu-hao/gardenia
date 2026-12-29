@@ -10,9 +10,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
-import shlex
 import tempfile
 from typing import Any, Mapping, Sequence
 
@@ -25,7 +24,11 @@ from gardenia.models import (
     RELEASE_CHANNEL,
     SETUP_COMMAND_TIMEOUT_SECONDS,
     classify_source,
+    expand_user_path,
     extract_version,
+    is_windows,
+    outside_repo_cwd,
+    quote_shell_arg,
     run_cmd,
 )
 from gardenia.releases import held_release
@@ -98,9 +101,23 @@ def agy_git_clone_url(plugin: PluginSpec) -> str:
     return plugin.source.removeprefix("git+")
 
 
-def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool) -> str:
-    source = shlex.quote(agy_git_clone_url(plugin))
-    uninstall = f"agy plugin uninstall {shlex.quote(plugin.name)} && " if refresh else ""
+def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool, platform: str | None = None) -> str:
+    source = quote_shell_arg(agy_git_clone_url(plugin), platform=platform)
+    if is_windows(platform):
+        uninstall = (
+            f"agy plugin uninstall {quote_shell_arg(plugin.name, platform=platform)}; "
+            "if ($LASTEXITCODE -eq 0) { agy plugin install (Join-Path $stage 'repo') }"
+            if refresh
+            else "agy plugin install (Join-Path $stage 'repo')"
+        )
+        return (
+            "$stage = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName()); "
+            "New-Item -ItemType Directory -Path $stage | Out-Null; "
+            f"try {{ git clone --depth 1 {source} (Join-Path $stage 'repo'); "
+            f"if ($LASTEXITCODE -eq 0) {{ {uninstall} }} }} "
+            "finally { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }"
+        )
+    uninstall = f"agy plugin uninstall {quote_shell_arg(plugin.name, platform=platform)} && " if refresh else ""
     return (
         "(stage=$(mktemp -d) || exit; trap 'rm -rf \"$stage\"' EXIT; "
         f'git clone --depth 1 {source} "$stage/repo" && '
@@ -108,21 +125,42 @@ def _agy_staged_remediation(plugin: PluginSpec, *, refresh: bool) -> str:
     )
 
 
+def _join_shell_and(first: str, second: str, *, platform: str | None = None) -> str:
+    if is_windows(platform):
+        return f"{first}; if ($LASTEXITCODE -eq 0) {{ {second} }}"
+    return f"{first} && {second}"
+
+
 def absolute_client_homes(env: Mapping[str, str]) -> dict[str, str]:
     """Return env with the clients' own directories made absolute, so that a client finds them from any directory."""
 
-    homes = {name: os.path.abspath(env[name]) for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR") if env.get(name)}
+    homes = {
+        name: os.path.abspath(env[name].strip())
+        for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+        if env.get(name, "").strip()
+    }
     return {**env, **homes}
 
 
-def _codex_home(env: Mapping[str, str], home: Path) -> Path:
+def _resolve_client_dir(
+    env: Mapping[str, str], var: str, default: Path, *, platform: str | None = None
+) -> Path:
+    value = env.get(var, "").strip()
+    if not value:
+        return default
+    expanded = expand_user_path(value, env, platform=platform)
+    if expanded.is_absolute() or (is_windows(platform) and PureWindowsPath(str(expanded)).is_absolute()):
+        return expanded
+    return Path.cwd() / expanded
+
+
+def _codex_home(env: Mapping[str, str], home: Path, *, platform: str | None = None) -> Path:
     """Return Codex's state root: CODEX_HOME when it is set and non-empty, else ~/.codex.
 
     A relative CODEX_HOME is resolved against the current directory, as Codex resolves it, so the root is absolute.
     """
 
-    value = env.get("CODEX_HOME", "")
-    return Path.cwd() / value if value else home / ".codex"
+    return _resolve_client_dir(env, "CODEX_HOME", home / ".codex", platform=platform)
 
 
 def _single_name(value: Any) -> str | None:
@@ -176,7 +214,7 @@ class ClientAdapter:
     # Whether the client refuses such a file when it does not name an owner.
     marketplace_needs_owner = False
 
-    def instructions_file(self, env: Mapping[str, str], home: Path) -> Path | None:
+    def instructions_file(self, env: Mapping[str, str], home: Path, *, platform: str | None = None) -> Path | None:
         """Return the user-level instruction file that every session reads, or None when the client has none that
         gardenia writes to and plugin_instructions_file names it per plugin."""
 
@@ -268,7 +306,9 @@ class ClientAdapter:
         A timeout is not retried, so a list that hangs is unreadable at once.
         """
 
-        payload, error, command = self._read_json(path, env, findings, os.sep, self.list_args, self.list_fallback_args)
+        payload, error, command = self._read_json(
+            path, env, findings, outside_repo_cwd(), self.list_args, self.list_fallback_args
+        )
         if error is not None:
             return None, error, command
         entries = self._entries_of(payload)
@@ -355,7 +395,7 @@ class ClientAdapter:
         """
 
         payload, error, command = self._read_json(
-            path, env, findings, os.sep, ("plugin", "marketplace", "list", "--json")
+            path, env, findings, outside_repo_cwd(), ("plugin", "marketplace", "list", "--json")
         )
         if error is not None:
             return error, command
@@ -448,10 +488,15 @@ class ClientAdapter:
         env = {**env, **{place.name: str(place) for place in places}}
 
         def refused(command: list[str]) -> str | None:
-            result = run_cmd(command, cwd=os.sep, env=env, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, errors="replace")
+            result = run_cmd(command, cwd=outside_repo_cwd(), env=env, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, errors="replace")
             said = " ".join((result.stderr.strip() or result.stdout).split()) or f"exit code {result.returncode}"
             for place in (plugin.source, *places):
-                said = said.replace(f"{place}/", "")
+                place_str = str(place).rstrip("/\\")
+                prefixes = [f"{place_str}{sep}" for sep in dict.fromkeys((os.sep, "/", "\\"))]
+                if "\\" in place_str:
+                    prefixes.append(f"{place_str.replace('\\', '/')}/")
+                for prefix in dict.fromkeys(prefixes):
+                    said = said.replace(prefix, "")
             return None if result.ok else said
 
         marker = "gardenia-trial-" + trial.name.removeprefix(".trial-")
@@ -473,7 +518,7 @@ class ClientAdapter:
         raise NotImplementedError
 
     def _marker_list(self, command: list[str], env: Mapping[str, str]) -> Any:
-        result = run_cmd(command, cwd=os.sep, env=env, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, errors="replace")
+        result = run_cmd(command, cwd=outside_repo_cwd(), env=env, timeout=SETUP_COMMAND_TIMEOUT_SECONDS, errors="replace")
         with contextlib.suppress(ValueError, TypeError):
             return json.loads(result.stdout) if result.ok else None
         return None
@@ -515,10 +560,10 @@ class ClientAdapter:
     def refreshes(self, copy: Mapping[str, Any], pkg: str) -> bool:
         raise NotImplementedError
 
-    def install_remediation(self, plugin: PluginSpec) -> str:
+    def install_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
         raise NotImplementedError
 
-    def upgrade_remediation(self, plugin: PluginSpec) -> str:
+    def upgrade_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
         raise NotImplementedError
 
     def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
@@ -584,9 +629,8 @@ class ClaudeAdapter(ClientAdapter):
     state_variables = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR")
     marketplace_needs_owner = True
 
-    def instructions_file(self, env: Mapping[str, str], home: Path) -> Path | None:
-        value = env.get("CLAUDE_CONFIG_DIR", "")
-        return (Path.cwd() / value if value else home / ".claude") / "CLAUDE.md"
+    def instructions_file(self, env: Mapping[str, str], home: Path, *, platform: str | None = None) -> Path | None:
+        return _resolve_client_dir(env, "CLAUDE_CONFIG_DIR", home / ".claude", platform=platform) / "CLAUDE.md"
 
     def _trial_marker(self, trial: Path, places: list[Path], marker: str, env: Mapping[str, str]) -> bool:
         identifier = f"marker@{marker}"
@@ -676,14 +720,22 @@ class ClaudeAdapter(ClientAdapter):
         # Setup refreshes the user-scoped copy of name@name on Claude Code, and no other copy.
         return copy["id"] == f"{pkg}@{pkg}" and copy["scope"] == "user"
 
-    def install_remediation(self, plugin: PluginSpec) -> str:
+    def install_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
         pkg = plugin.name
-        source = shlex.quote(marketplace_source(plugin))
-        return f"claude plugin marketplace add {source} && claude plugin install {pkg}@{pkg} --scope user"
+        source = quote_shell_arg(marketplace_source(plugin), platform=platform)
+        return _join_shell_and(
+            f"claude plugin marketplace add {source}",
+            f"claude plugin install {pkg}@{pkg} --scope user",
+            platform=platform,
+        )
 
-    def upgrade_remediation(self, plugin: PluginSpec) -> str:
+    def upgrade_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
         pkg = plugin.name
-        return f"claude plugin marketplace update {pkg} && claude plugin update {pkg}@{pkg} --scope user"
+        return _join_shell_and(
+            f"claude plugin marketplace update {pkg}",
+            f"claude plugin update {pkg}@{pkg} --scope user",
+            platform=platform,
+        )
 
     def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         if copy is None or self.refreshes(copy, pkg):
@@ -830,15 +882,19 @@ class AgyAdapter(ClientAdapter):
         # Setup reinstalls the one copy whose name is the plugin's name exactly. A copy that differs only in case stays.
         return copy["id"] == pkg
 
-    def install_remediation(self, plugin: PluginSpec) -> str:
+    def install_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
         if agy_needs_git_staging(plugin.source):
-            return _agy_staged_remediation(plugin, refresh=False)
-        return f"agy plugin install {shlex.quote(agy_source(plugin))}"
+            return _agy_staged_remediation(plugin, refresh=False, platform=platform)
+        return f"agy plugin install {quote_shell_arg(agy_source(plugin), platform=platform)}"
 
-    def upgrade_remediation(self, plugin: PluginSpec) -> str:
+    def upgrade_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
         if agy_needs_git_staging(plugin.source):
-            return _agy_staged_remediation(plugin, refresh=True)
-        return f"agy plugin uninstall {plugin.name} && agy plugin install {shlex.quote(agy_source(plugin))}"
+            return _agy_staged_remediation(plugin, refresh=True, platform=platform)
+        return _join_shell_and(
+            f"agy plugin uninstall {quote_shell_arg(plugin.name, platform=platform) if is_windows(platform) else plugin.name}",
+            f"agy plugin install {quote_shell_arg(agy_source(plugin), platform=platform)}",
+            platform=platform,
+        )
 
     def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         return f"agy plugin enable {pkg}"
@@ -913,8 +969,8 @@ class CodexAdapter(ClientAdapter):
     marketplace_files = (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json")
     state_variables = ("CODEX_HOME",)
 
-    def instructions_file(self, env: Mapping[str, str], home: Path) -> Path | None:
-        return _codex_home(env, home) / "AGENTS.md"
+    def instructions_file(self, env: Mapping[str, str], home: Path, *, platform: str | None = None) -> Path | None:
+        return _codex_home(env, home, platform=platform) / "AGENTS.md"
 
     def _trial_marker(self, trial: Path, places: list[Path], marker: str, env: Mapping[str, str]) -> bool:
         config = places[0] / "config.toml"
@@ -1013,13 +1069,21 @@ class CodexAdapter(ClientAdapter):
         # Disabled Codex copies cannot be refreshed without enabling them.
         return copy["id"] == f"{pkg}@{pkg}" and bool(copy.get("enabled", True))
 
-    def install_remediation(self, plugin: PluginSpec) -> str:
-        source = shlex.quote(marketplace_source(plugin))
-        return f"codex plugin marketplace add {source} && codex plugin add {plugin.name}@{plugin.name}"
+    def install_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
+        source = quote_shell_arg(marketplace_source(plugin), platform=platform)
+        return _join_shell_and(
+            f"codex plugin marketplace add {source}",
+            f"codex plugin add {plugin.name}@{plugin.name}",
+            platform=platform,
+        )
 
-    def upgrade_remediation(self, plugin: PluginSpec) -> str:
+    def upgrade_remediation(self, plugin: PluginSpec, *, platform: str | None = None) -> str:
         pkg = plugin.name
-        return f"codex plugin marketplace upgrade {pkg} && codex plugin add {pkg}@{pkg}"
+        return _join_shell_and(
+            f"codex plugin marketplace upgrade {pkg}",
+            f"codex plugin add {pkg}@{pkg}",
+            platform=platform,
+        )
 
     def enable_remediation(self, pkg: str, copy: Mapping[str, Any] | None = None) -> str:
         return f"codex plugin add {pkg}@{pkg}"

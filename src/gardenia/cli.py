@@ -20,7 +20,15 @@ from gardenia.host import (
     verify_builtin_blocks,
     verify_repo_tools,
 )
-from gardenia.models import CHECK_FORMAT, RELEASE_CHANNEL, Finding, GardeniaError, compute_ok
+from gardenia.models import (
+    CHECK_FORMAT,
+    RELEASE_CHANNEL,
+    Finding,
+    GardeniaError,
+    compute_ok,
+    format_shell_command,
+    is_windows,
+)
 from gardenia.repo import (
     BUILTIN_SIBLING_TOOLS,
     check_repo,
@@ -501,20 +509,73 @@ def _format_repo_human(repo: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _format_actions_human(title: str, actions: list[dict[str, Any]], *, dry_run: bool) -> list[str]:
+def _split_windows_command(command: str) -> list[str]:
+    """Tokenize a PowerShell/Windows command string without treating backslashes as escapes."""
+
+    tokens: list[str] = []
+    current: list[str] = []
+    in_token = False
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and command[i + 1] == "'":
+                    current.append("'")
+                    i += 2
+                    continue
+                quote = None
+            else:
+                current.append(ch)
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+            else:
+                current.append(ch)
+        elif ch.isspace():
+            if in_token:
+                tokens.append("".join(current))
+                current.clear()
+                in_token = False
+        elif ch in ("'", '"'):
+            quote = ch
+            in_token = True
+        else:
+            current.append(ch)
+            in_token = True
+        i += 1
+    if in_token:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _is_plugin_disable_command(command: str, *, platform: str | None = None) -> bool:
+    if is_windows(platform):
+        return _split_windows_command(command)[1:3] == ["plugin", "disable"]
+    try:
+        return shlex.split(command)[1:3] == ["plugin", "disable"]
+    except ValueError:
+        return False
+
+
+def _format_actions_human(
+    title: str, actions: list[dict[str, Any]], *, dry_run: bool, platform: str | None = None
+) -> list[str]:
     prefix = "[dry-run] " if dry_run else ""
     lines = [f"{prefix}{title}:"]
     for action in actions:
         status = action["status"]
         line = f"  [{status}] {action['component']}: {action['description']}"
         if action.get("command"):
-            line += f"\n    $ {shlex.join(action['command'])}"
+            line += f"\n    $ {format_shell_command(action['command'], platform=platform)}"
         elif action.get("path"):
             line += f" ({action['path']})"
         lines.append(line)
         if action.get("recovery"):
             instruction = "Run 'gardenia host setup' again, or run what is left:"
-            if any(shlex.split(command)[1:3] == ["plugin", "disable"] for command in action["recovery"]):
+            if any(_is_plugin_disable_command(command, platform=platform) for command in action["recovery"]):
                 instruction = "Run what is left; another setup run would leave the plugin enabled:"
             lines.append(f"    This step failed. {instruction}")
             lines.extend(f"    $ {command}" for command in action["recovery"])

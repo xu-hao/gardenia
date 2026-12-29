@@ -4,10 +4,16 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import math
+import ntpath
 import os
+from pathlib import Path, PureWindowsPath
 import re
+import shlex
+import shutil
 import subprocess
-from typing import Any, Literal, Mapping
+import sys
+import tempfile
+from typing import Any, Literal, Mapping, Sequence
 
 Scope = Literal["host", "repo"]
 Severity = Literal["error", "warning", "info"]
@@ -250,6 +256,223 @@ def compute_ok(findings: list[Finding], *, strict: bool = False) -> bool:
     return True
 
 
+_POWERSHELL_SAFE_RE = re.compile(r"^[A-Za-z0-9_./:\\=+-]+(?:@[A-Za-z0-9_./:\\=+-]+)*$")
+_CMD_UNSAFE_RE = re.compile(r'[\s"&|^%<>!(),;=]')
+
+
+def is_windows(platform: str | None = None) -> bool:
+    """Return True when the target platform is Windows (``win32``)."""
+
+    return (sys.platform if platform is None else platform) == "win32"
+
+
+def effective_home(env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Resolve the effective user home directory from ``env`` without leaking ambient user state."""
+
+    if is_windows(platform):
+        userprofile = env.get("USERPROFILE")
+        if userprofile and userprofile.strip():
+            return Path(userprofile)
+        homedrive = env.get("HOMEDRIVE")
+        homepath = env.get("HOMEPATH")
+        if homedrive and homedrive.strip() and homepath and homepath.strip():
+            return Path(f"{homedrive}{homepath}")
+    home = env.get("HOME")
+    if home and home.strip():
+        return Path(home)
+    return Path.home()
+
+
+def expand_user_path(raw: str, env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Expand a leading ``~`` against :func:`effective_home` for the target platform."""
+
+    if raw == "~":
+        return effective_home(env, platform=platform)
+    if is_windows(platform):
+        if raw.startswith(("~/", "~\\")):
+            parts = [part for part in re.split(r"[/\\]+", raw[2:]) if part]
+            home = effective_home(env, platform=platform)
+            return home.joinpath(*parts) if parts else home
+        return Path(raw)
+    if raw.startswith("~/"):
+        return effective_home(env, platform=platform) / raw[2:]
+    return Path(raw)
+
+
+def _is_platform_absolute(path: Path, *, platform: str | None = None) -> bool:
+    if path.is_absolute():
+        return True
+    if is_windows(platform):
+        return PureWindowsPath(str(path)).is_absolute()
+    return False
+
+
+def config_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Resolve the per-user configuration root directory."""
+
+    xdg = env.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return expand_user_path(xdg, env, platform=platform)
+    if is_windows(platform):
+        appdata = env.get("APPDATA", "").strip()
+        if appdata:
+            return expand_user_path(appdata, env, platform=platform)
+        return effective_home(env, platform=platform) / "AppData" / "Roaming"
+    return effective_home(env, platform=platform) / ".config"
+
+
+def data_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Resolve the per-user data root directory."""
+
+    raw_xdg = env.get("XDG_DATA_HOME", "").strip()
+    if raw_xdg:
+        xdg = expand_user_path(raw_xdg, env, platform=platform)
+        if _is_platform_absolute(xdg, platform=platform):
+            return xdg
+    if is_windows(platform):
+        localappdata = env.get("LOCALAPPDATA", "").strip()
+        if localappdata:
+            return expand_user_path(localappdata, env, platform=platform)
+        return effective_home(env, platform=platform) / "AppData" / "Local"
+    return effective_home(env, platform=platform) / ".local" / "share"
+
+
+def state_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Resolve the per-user state root directory."""
+
+    xdg = env.get("XDG_STATE_HOME", "").strip()
+    if xdg:
+        return expand_user_path(xdg, env, platform=platform)
+    if is_windows(platform):
+        localappdata = env.get("LOCALAPPDATA", "").strip()
+        if localappdata:
+            return expand_user_path(localappdata, env, platform=platform)
+        return effective_home(env, platform=platform) / "AppData" / "Local"
+    return effective_home(env, platform=platform) / ".local" / "state"
+
+
+def temp_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Resolve the scratch/temp root directory for the target platform."""
+
+    if is_windows(platform):
+        for var in ("TEMP", "TMP", "TMPDIR"):
+            raw = env.get(var, "").strip()
+            if raw:
+                return expand_user_path(raw, env, platform=platform)
+        return Path(tempfile.gettempdir())
+    var_tmp = Path("/var/tmp")
+    if var_tmp.is_dir() and os.access(var_tmp, os.W_OK):
+        return var_tmp
+    return Path(tempfile.gettempdir())
+
+
+def quote_shell_arg(arg: str, *, platform: str | None = None) -> str:
+    """Quote a shell argument for POSIX shells or PowerShell on Windows."""
+
+    if not is_windows(platform):
+        return shlex.quote(arg)
+    if arg and _POWERSHELL_SAFE_RE.fullmatch(arg):
+        return arg
+    return "'" + arg.replace("'", "''") + "'"
+
+
+def format_shell_command(argv: Sequence[str], *, platform: str | None = None) -> str:
+    """Format an argument vector into a printable shell command for the target platform."""
+
+    if not is_windows(platform):
+        return shlex.join(argv)
+    return " ".join(quote_shell_arg(arg, platform=platform) for arg in argv)
+
+
+def outside_repo_cwd(*, platform: str | None = None) -> str:
+    """Return a safe root directory outside any Git repository."""
+
+    if is_windows(platform):
+        return os.path.abspath(os.sep) if sys.platform == "win32" else "C:\\"
+    return os.sep if sys.platform != "win32" else "/"
+
+
+def quote_cmd_arg(arg: str) -> str:
+    """Quote and escape an argument for safe Windows ``cmd.exe /d /s /c`` batch invocation."""
+
+    if not arg:
+        return '""'
+    if not _CMD_UNSAFE_RE.search(arg):
+        return arg
+    parts: list[str] = []
+    chunk: list[str] = []
+
+    def flush_quoted() -> None:
+        if not chunk:
+            return
+        trailing = 0
+        for ch in reversed(chunk):
+            if ch == "\\":
+                trailing += 1
+            else:
+                break
+        parts.append('"' + "".join(chunk) + ("\\" * trailing) + '"')
+        chunk.clear()
+
+    for ch in arg:
+        if ch == '"':
+            flush_quoted()
+            parts.append(r'\^^^"')
+        elif ch == "%":
+            flush_quoted()
+            parts.append("^%")
+        elif ch == "!":
+            flush_quoted()
+            parts.append("^^!")
+        else:
+            chunk.append(ch)
+    flush_quoted()
+    return "".join(parts)
+
+
+def _prepare_windows_cmd_argv(argv: Sequence[str], *, comspec: str = "cmd.exe") -> str:
+    """Build a ``cmd.exe /d /s /c`` command line string for a ``.cmd`` or ``.bat`` launcher."""
+
+    inner = " ".join(quote_cmd_arg(part) for part in argv)
+    return f'{quote_cmd_arg(comspec)} /d /s /c "{inner}"'
+
+
+def _resolve_windows_executable(
+    command: str,
+    env: Mapping[str, str],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+) -> str | None:
+    """Resolve ``command`` against ``env['PATH']`` (and ``env['PATHEXT']`` if overridden)."""
+
+    target = command
+    if cwd is not None and ntpath.dirname(command) and not ntpath.isabs(command):
+        target = ntpath.join(os.fspath(cwd), command)
+    search_path = env.get("PATH", "")
+    if "PATHEXT" in env and env["PATHEXT"] != os.environ.get("PATHEXT"):
+        exts = [ext for ext in env["PATHEXT"].split(";") if ext]
+        suffix = ntpath.splitext(target)[1].upper()
+        if any(suffix == ext.upper() for ext in exts):
+            candidates = [target, *(f"{target}{ext}" for ext in exts)]
+        else:
+            candidates = [*(f"{target}{ext}" for ext in exts), target]
+        if ntpath.dirname(target):
+            for candidate in candidates:
+                found = shutil.which(candidate, path=search_path)
+                if found is not None:
+                    return found
+            return None
+        for directory in search_path.split(";"):
+            if not directory:
+                continue
+            for candidate in candidates:
+                found = shutil.which(candidate, path=directory)
+                if found is not None:
+                    return found
+        return None
+    return shutil.which(target, path=search_path)
+
+
 def run_cmd(
     argv: list[str],
     *,
@@ -264,9 +487,30 @@ def run_cmd(
     """
 
     effective_env = dict(os.environ if env is None else env)
+    run_args: list[str] | str = argv
+    run_kwargs: dict[str, Any] = {}
+    if is_windows() and argv:
+        resolved = _resolve_windows_executable(argv[0], effective_env, cwd=cwd)
+        if resolved is None:
+            return CommandResult(
+                ok=False,
+                returncode=None,
+                stdout="",
+                stderr=f"Executable not found: {argv[0]}",
+                timed_out=False,
+                missing=True,
+            )
+        if Path(resolved).suffix.lower() in {".cmd", ".bat"}:
+            comspec = effective_env.get("COMSPEC") or os.environ.get("COMSPEC") or shutil.which("cmd.exe")
+            run_args = _prepare_windows_cmd_argv([resolved, *argv[1:]], comspec=comspec or "cmd.exe")
+            if comspec and ntpath.isabs(comspec):
+                run_kwargs["executable"] = comspec
+        else:
+            run_args = [resolved, *argv[1:]]
+
     try:
         completed = subprocess.run(
-            argv,
+            run_args,
             cwd=cwd,
             env=effective_env,
             capture_output=True,
@@ -274,6 +518,7 @@ def run_cmd(
             errors=errors,
             timeout=timeout,
             check=False,
+            **run_kwargs,
         )
     except FileNotFoundError as exc:
         return CommandResult(
@@ -307,7 +552,8 @@ def run_cmd(
     )
 
 
-LOCAL_PREFIXES = ("/", "./", "../", "~/")
+LOCAL_PREFIXES = ("/", "./", "../", "~/", "\\", ".\\", "..\\", "~\\")
+WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
 GIT_URL_PREFIXES = ("git+ssh://", "git+https://", "git+file://", "ssh://", "https://", "file://")
 SCP_SOURCE_RE = re.compile(r"^(?P<user>[A-Za-z0-9._-]+)@(?P<host>[A-Za-z0-9.-]+):(?P<path>[^/].*)$")
 GITHUB_SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
@@ -321,7 +567,7 @@ def classify_source(value: str) -> str | None:
 
     if value.startswith("-") or any(ord(char) < 32 for char in value):
         return None
-    if value in (".", "..", "~") or value.startswith(LOCAL_PREFIXES):
+    if value in (".", "..", "~") or value.startswith(LOCAL_PREFIXES) or WINDOWS_DRIVE_PATH_RE.match(value):
         return "local"
     if any(char.isspace() for char in value):
         return None

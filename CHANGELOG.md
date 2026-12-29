@@ -2,6 +2,10 @@
 
 All notable changes to `gardenia` are documented in this file.
 
+## Unreleased
+
+- Add Windows subprocess launcher resolution (`PATH` and `PATHEXT` lookup plus safe `.cmd`/`.bat` quoting for spaces, quotes, and `cmd.exe` metacharacters), Windows local path classification (drive-letter, UNC, and backslash paths), shared Windows root and PowerShell quoting helpers, Windows client root resolution (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), PowerShell remediation formatting for `claude`, `codex`, and staged `agy` installs, and Windows-safe CLI action/recovery formatting (#121).
+
 ## 0.9.0 — 2026-12-28
 
 - Run `gardenia host setup` before upgrading Portula to 0.5.0. Setup can keep
