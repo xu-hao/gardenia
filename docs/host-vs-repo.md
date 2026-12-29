@@ -28,8 +28,8 @@ modules:
 | [Host snippet blocks](reference.md#host-snippets) of plugins with `host_snippet = true` | **Per-Host** | `$CODEX_HOME/AGENTS.md`, `$CLAUDE_CONFIG_DIR/CLAUDE.md`, and `rules/AGENTS.md` in the installed Antigravity plugin | `gardenia host setup` / `host check` | All repos for OS user |
 | Checkouts of plugin releases for [the release channel](reference.md#the-release-channel) | **Per-Host** | `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<plugin>/` (Windows: `%LOCALAPPDATA%\gardenia\releases\<plugin>\`, falling back to `%USERPROFILE%\AppData\Local\gardenia\releases\<plugin>\`; absolute `XDG_DATA_HOME` overrides) | Written by `gardenia host setup`; read by `host check`, and by the clients that install from them | All Codex, Claude Code, and Antigravity sessions |
 | Installed plugin `AGENTS.snippet.md` and optional `gardenia.plugin.toml` files | **Per-Host** | Each client's installed plugin root, or a local-directory plugin source (built-in plugins fall back to copies inside `gardenia`) | Read by `repo init`, `repos upgrade`, `gardenia check`, and `repos check`; read by `repo check` / `repo render` to validate `[params]`, where host problems are never fatal | All repos using the plugin or tool |
-| Managed repository registry | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (or `GARDENIA_REPOS_CONFIG`) | `gardenia repos` (`list`, `add`, `remove`, `scan`, `prune`) and primary `repo init` | All fleet sweeps for OS user |
-| Upgrade sweep failure logs | **Per-Host** | `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs/` (or `GARDENIA_LOG_DIR`) | `gardenia repos upgrade` | Local diagnostics only |
+| Managed repository registry | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (`%APPDATA%\gardenia\repos.toml` on Windows; or `GARDENIA_REPOS_CONFIG`) | `gardenia repos` (`list`, `add`, `remove`, `scan`, `prune`) and primary `repo init` | All fleet sweeps for OS user |
+| Upgrade sweep failure logs | **Per-Host** | `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs/` (`%LOCALAPPDATA%\gardenia\logs\` on Windows; or `GARDENIA_LOG_DIR`) | `gardenia repos upgrade` | Local diagnostics only |
 | Contributor guardrails (managed block + project rules) | **Per-Repo Tracked** | `<repo>/AGENTS.md` | `gardenia repo init` / `repo render` / `repo check` | All contributors via Git |
 | Claude Code root instruction symlink (or `@AGENTS.md` Windows fallback) | **Per-Repo Tracked** | `<repo>/CLAUDE.md -> AGENTS.md` (or single-line `@AGENTS.md`) | `gardenia repo init` / `repo check` | All contributors via Git |
 | Gardenia repository profile | **Per-Repo Tracked** | `<repo>/gardenia.toml` (or `[tool.gardenia]` in `pyproject.toml`) | `gardenia repo init --save-config` / `repo check` | All contributors via Git |
@@ -247,8 +247,10 @@ Under the `agrein` workflow, ticket work happens in temporary linked Git worktre
   directory, from any linked worktree.
 - `gardenia repos upgrade` never mutates any registered repository's primary checkout:
   each repository is evaluated inside a temporary isolated worktree created under
-  `--worktree-root` (default `/var/tmp`) and removed in `finally`, with failure logs
-  persisted under host state (`${XDG_STATE_HOME:-~/.local/state}/gardenia/logs/`).
+  `--worktree-root` (default `/var/tmp` on POSIX, `%TEMP%` / `%TMP%` on Windows) and
+  removed in `finally`, with failure logs persisted under host state
+  (`${XDG_STATE_HOME:-~/.local/state}/gardenia/logs/` on POSIX, `%LOCALAPPDATA%\gardenia\logs\`
+  on Windows).
 
 ### 4. Non-destructive `howhard` legacy payload checks
 

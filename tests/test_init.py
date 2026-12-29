@@ -246,3 +246,43 @@ def test_failed_host_install_stops_repo_execution(tmp_path):
     result = json.loads(proc.stdout)
     assert not result["ok"] and not result["host"]["ok"] and result["repo"] is None
     assert not (repo / "AGENTS.md").exists() and not (repo / "gardenia.toml").exists()
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_gate"),
+    [
+        ("scripts/check.ps1", "powershell -NoProfile -File scripts/check.ps1"),
+        ("scripts/check.cmd", r"scripts\check.cmd"),
+        ("scripts/check.py", "python scripts/check.py"),
+        ("pyproject.toml", "pytest"),
+    ],
+)
+def test_windows_init_defaults_and_gate_detection(
+    tmp_path, monkeypatch, capsys, filename, expected_gate
+):
+    from gardenia import cli as cli_mod
+    from gardenia import repo as repo_mod
+
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "repo", env)
+    target = repo / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("", encoding="utf-8")
+
+    real_detect = repo_mod.detect_default_gate
+    real_init_repo = repo_mod.init_repo
+    monkeypatch.setattr(cli_mod, "detect_default_gate", lambda root: real_detect(root, platform="win32"))
+    monkeypatch.setattr(cli_mod, "init_repo", lambda **kw: real_init_repo(**kw, platform="win32"))
+    for key, val in env.items():
+        monkeypatch.setenv(key, val)
+
+    rc = cli_mod.main(["init", "--repo", str(repo), "--skip-host", "--no-register", "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    res = json.loads(out)
+    assert res["repo"]["profile"]["gate"] == expected_gate
+    assert res["repo"]["profile"]["tools"] == ["agrein", "agroute"]
+    saved = tomllib.loads((repo / "gardenia.toml").read_text(encoding="utf-8"))
+    assert saved["gate"] == expected_gate
+    assert saved["tools"] == ["agrein", "agroute"]
+

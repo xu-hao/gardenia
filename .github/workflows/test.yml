@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[test,docs]"
-      - run: python -m pytest -q tests/test_verify_wheel.py tests/test_docs_version.py tests/test_conftest_windows.py tests/test_windows_platform.py tests/test_host_windows.py
+      - run: python -m pytest -q tests/test_verify_wheel.py tests/test_docs_version.py tests/test_conftest_windows.py tests/test_windows_platform.py tests/test_host_windows.py tests/test_repos_windows.py
       - run: python -c "import pathlib, shutil; [shutil.rmtree(p) for p in ('dist', 'build', 'docs/_build') if pathlib.Path(p).exists()]"
       - run: python -m build
       - run: python scripts/verify-wheel.py

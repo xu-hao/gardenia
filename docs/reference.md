@@ -50,7 +50,7 @@ is preserved. The effective path is `$AGROUTE_USER_CONFIG` if set, otherwise
 
 For a repository without a profile, the first matching row determines the gate.
 
-| File or target | Gate |
+| File or target | Gate (POSIX) |
 | --- | --- |
 | `scripts/check` | `bash scripts/check` |
 | `pyproject.toml`, `pytest.ini`, or `setup.py` | `pytest` |
@@ -59,6 +59,14 @@ For a repository without a profile, the first matching row determines the gate.
 | `go.mod` | `go test ./...` |
 | `Makefile` with a `check:` target, then a `test:` target | `make check` or `make test` |
 | No match | `bash scripts/check` |
+
+On Windows (`win32`), native and cross-platform markers are checked in order:
+`scripts/check.ps1` (`powershell -NoProfile -File scripts/check.ps1`),
+`scripts/check.cmd` (`scripts\check.cmd`), `scripts/check.py` (`python scripts/check.py`),
+`pyproject.toml` / `pytest.ini` / `setup.py` (`pytest`), `Cargo.toml` (`cargo test`),
+`package.json` (`npm test`), `go.mod` (`go test ./...`), `Makefile` (`make check` or
+`make test`), and `scripts/check` (`bash scripts/check`), falling back to
+`powershell -NoProfile -File scripts/check.ps1`.
 
 Without `CHANGELOG.md`, init sets `gardenia.changelog=false` unless explicitly set via
 `--param`. With no selection flags, new profiles use `agrein` and `agroute` (includes
@@ -889,7 +897,7 @@ The host repository registry path resolves as:
 
 1. `$GARDENIA_REPOS_CONFIG` (when set and non-empty), else
 2. `${XDG_CONFIG_HOME}/gardenia/repos.toml` (when `XDG_CONFIG_HOME` is set), else
-3. `${HOME}/.config/gardenia/repos.toml`.
+3. `%APPDATA%\gardenia\repos.toml` on Windows (falling back to `%USERPROFILE%\AppData\Roaming\gardenia\repos.toml`), or `${HOME}/.config/gardenia/repos.toml` on POSIX.
 
 ### Registry subcommands
 
@@ -976,8 +984,8 @@ gardenia repos upgrade \
 | `--land` | disabled | Push the verified candidate commit on `gardenia-upgrade-<timestamp>` to `origin`, open a tracking issue and PR (`Closes #<N>`), and land via [`agc land`](#how-repos-upgrade-invokes-agc) (or `gh pr merge --merge --delete-branch` when the change is a pure policy sync under `--sync-policy`, qualifies under the documentation-only exemption, or does not use `agc`). |
 | `--file-issues` | disabled | When a repository gate fails, open a GitHub issue via `gh` (or reuse an existing open issue with the same upgrade-failure title). |
 | `--gate-timeout SECONDS` | `7200.0` | Timeout in seconds for each repository validation gate and `agc land` invocation (must be finite and `> 0`). |
-| `--worktree-root DIR` | `/var/tmp` (or temp dir) | Base directory for temporary isolated worktrees (cleaned up unconditionally in `finally`). |
-| `--log-dir DIR` | `$GARDENIA_LOG_DIR` or `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs` | Directory where failed gate logs are persisted. |
+| `--worktree-root DIR` | `/var/tmp` (POSIX) or `%TEMP%` / `%TMP%` (Windows) | Base directory for temporary isolated worktrees (cleaned up unconditionally in `finally`). |
+| `--log-dir DIR` | `$GARDENIA_LOG_DIR`, `${XDG_STATE_HOME}/gardenia/logs`, `%LOCALAPPDATA%\gardenia\logs` (Windows), or `~/.local/state/gardenia/logs` (POSIX) | Directory where failed gate logs are persisted. |
 | `--dry-run` | disabled | Inspect target repositories read-only and report planned steps without creating worktrees or running gates. Changed files are unknown at plan time, so the plan always lists the gate even if the real run may bypass it. |
 | `--json` | disabled | Emit `gardenia-repos-upgrade-v1` JSON. |
 
@@ -1005,6 +1013,13 @@ Virtual environment provisioning for `pyproject.toml` repositories without `uv.l
 - When `[project]` is present in `pyproject.toml`, `gardenia` collects every present key among `("test", "docs", "dev")` in `[project.optional-dependencies]` and installs `-e ".[<extras>]"` (or `-e .` when none are defined), together with any requirements from `[dependency-groups]` (`dev`, `test`, `docs`, resolving `{"include-group": ...}` recursively) and `-r docs/requirements.txt` if present and `"docs"` was not already in `[project.optional-dependencies]`.
 - When `[project]` is absent from `pyproject.toml` (PEP 735 tool/plugin repositories), editable installation (`-e .`) is skipped; instead, requirements from present `("dev", "test", "docs")` entries in `[dependency-groups]` (plus `-r docs/requirements.txt` if present) are installed with `uv pip install --python <venv_python>`, adding `--upgrade` only under `--upgrade-locks`.
 - When `uv` is not on `PATH`, the equivalent `python -m venv` and `pip install` commands are used.
+- On Windows, `gardenia` uses `<venv>\Scripts\python.exe` and prepends `<venv>\Scripts` to `PATH` with `;` (instead of `bin/python` and `:`).
+
+Direct gate execution keeps a single `gate` key in `gardenia.toml`:
+
+- On POSIX, `profile.gate` runs via `bash -c <gate>`.
+- On Windows, if `profile.gate` explicitly invokes `bash` (including `bash`, `bash.exe`, `/bin/bash`, or `/usr/bin/env bash`), `gardenia` looks up `bash` on `PATH` and runs `[bash_exe, "-c", profile.gate]`. If `bash` is not available on `PATH`, the upgrade fails with an actionable error recommending a native `gate` in `gardenia.toml` (such as `pytest`) or making `bash` available on `PATH` (it never invokes `/bin/bash` on Windows).
+- Otherwise, `profile.gate` executes natively via `COMSPEC` / `cmd.exe /d /s /c "<gate>"` with `VIRTUAL_ENV` and `<venv>\Scripts` prepended to `PATH`, preserving embedded quotes without `list2cmdline` escaping.
 
 #### How `repos upgrade` invokes `agc`
 

@@ -30,6 +30,7 @@ from gardenia.models import (
     GardeniaError,
     PlannedAction,
     compute_ok,
+    is_windows,
     run_cmd,
 )
 from gardenia.params import (
@@ -123,8 +124,29 @@ def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return dict(os.environ if env is None else env)
 
 
-def detect_default_gate(repo_root: Path) -> str:
+def detect_default_gate(repo_root: Path, *, platform: str | None = None) -> str:
     """Choose the first recognizable validation command for a new profile."""
+
+    if is_windows(platform):
+        for filename, command in (
+            ("scripts/check.ps1", "powershell -NoProfile -File scripts/check.ps1"),
+            ("scripts/check.cmd", r"scripts\check.cmd"),
+            ("scripts/check.py", "python scripts/check.py"),
+            ("pyproject.toml", "pytest"), ("pytest.ini", "pytest"), ("setup.py", "pytest"),
+            ("Cargo.toml", "cargo test"), ("package.json", "npm test"), ("go.mod", "go test ./..."),
+        ):
+            if (repo_root / filename).is_file():
+                return command
+        makefile = repo_root / "Makefile"
+        if makefile.is_file():
+            rules = makefile.read_text(encoding="utf-8", errors="replace")
+            for target in ("check", "test"):
+                if re.search(rf"^{target}[ \t]*:", rules, re.MULTILINE):
+                    return f"make {target}"
+        if (repo_root / "scripts/check").is_file():
+            return "bash scripts/check"
+        return "powershell -NoProfile -File scripts/check.ps1"
+
     for filename, command in (
         ("scripts/check", "bash scripts/check"),
         ("pyproject.toml", "pytest"), ("pytest.ini", "pytest"), ("setup.py", "pytest"),
@@ -1243,6 +1265,14 @@ def check_repo(
 
     cfg = load_repo_config(git_info.root, git_info.git_common_dir)
     profile: RepoProfile = cfg["profile"]
+    config_values = cfg["values"]
+    if is_windows(current_platform) and cfg["source"] == "defaults":
+        profile = replace(
+            profile,
+            gate=detect_default_gate(git_info.root, platform=current_platform),
+            tools=("agrein", "agroute"),
+        )
+        config_values = profile.to_dict()
     stealth: bool = cfg["stealth"]
     if cfg["stealth_ignored"]:
         findings.append(
@@ -1337,7 +1367,7 @@ def check_repo(
                 "source": cfg["source"],
                 "path": cfg["path"],
                 "valid": cfg["valid"],
-                "values": cfg["values"],
+                "values": config_values,
                 "error": cfg["error"],
                 "duplicate_sources": cfg["duplicate_sources"],
             },
@@ -1675,9 +1705,16 @@ def init_repo(
                 exit_code=2,
             )
 
+    base_profile = cfg["profile"]
+    effective_gate = gate
+    if is_windows(current_platform) and cfg["source"] == "defaults":
+        if tools is None and not add_tools:
+            base_profile = replace(base_profile, tools=("agrein", "agroute"))
+        if effective_gate is None:
+            effective_gate = detect_default_gate(git_info.root, platform=current_platform)
     profile = merge_profile_overrides(
-        cfg["profile"],
-        gate=gate,
+        base_profile,
+        gate=effective_gate,
         claude_symlink=claude_symlink,
         tools=tools,
         add_tools=add_tools,
