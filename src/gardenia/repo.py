@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import sys
 import tomllib
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
+import uuid
 
 from gardenia import __version__
 from gardenia.models import (
@@ -766,6 +769,42 @@ def _inspect_optional_toml(path: Path, component: str, findings: list[Finding]) 
     return {"path": str(path), "exists": True, "valid": True, "error": None}
 
 
+CLAUDE_IMPORT_CONTENT = "@AGENTS.md\n"
+
+
+def _read_claude_regular_file_text(path: Path) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _is_claude_import_content(text: str | None) -> bool:
+    if text is None:
+        return False
+    return text.rstrip("\r\n") == "@AGENTS.md"
+
+
+def _is_git_symlink_placeholder(text: str | None) -> bool:
+    if text is None:
+        return False
+    return text.rstrip("\r\n") == "AGENTS.md"
+
+
+def _is_windows_symlink_denial(exc: OSError, current_platform: str) -> bool:
+    if current_platform != "win32":
+        return False
+    if getattr(exc, "winerror", None) == 1314:
+        return True
+    return isinstance(exc, PermissionError) or exc.errno in (errno.EPERM, errno.EACCES)
+
+
+def _quote_windows_path(path: Path) -> str:
+    return f'"{path}"'
+
+
 def _inspect_claude_md(repo_root: Path, profile: RepoProfile, findings: list[Finding]) -> dict[str, Any]:
     claude_path = repo_root / "CLAUDE.md"
     if claude_path.is_symlink():
@@ -785,13 +824,35 @@ def _inspect_claude_md(repo_root: Path, profile: RepoProfile, findings: list[Fin
         return {"path": str(claude_path), "status": "symlink_other", "target": target}
 
     if claude_path.exists():
+        text = _read_claude_regular_file_text(claude_path)
+        if _is_claude_import_content(text):
+            return {"path": str(claude_path), "status": "import_file", "target": "AGENTS.md"}
+        if _is_git_symlink_placeholder(text):
+            if profile.claude_symlink:
+                findings.append(
+                    Finding(
+                        scope="repo",
+                        severity="warning",
+                        component="claude-md",
+                        message=(
+                            "CLAUDE.md is a regular file containing bare 'AGENTS.md' "
+                            "(a Git symlink materialized with core.symlinks = false) rather than "
+                            "a symlink to AGENTS.md or an '@AGENTS.md' import file."
+                        ),
+                        remediation=(
+                            "Enable Windows Developer Mode, run 'git config core.symlinks true && "
+                            "git checkout -- CLAUDE.md', or run 'gardenia repo init --force-claude-symlink'."
+                        ),
+                    )
+                )
+            return {"path": str(claude_path), "status": "git_symlink_placeholder", "target": None}
         if profile.claude_symlink:
             findings.append(
                 Finding(
                     scope="repo",
                     severity="warning",
                     component="claude-md",
-                    message="CLAUDE.md is a regular file rather than a symlink to AGENTS.md.",
+                    message="CLAUDE.md is a regular file rather than a symlink to AGENTS.md or an '@AGENTS.md' import file.",
                     remediation="gardenia repo init --force-claude-symlink  # or set claude_symlink = false in gardenia.toml",
                 )
             )
@@ -810,15 +871,33 @@ def _inspect_claude_md(repo_root: Path, profile: RepoProfile, findings: list[Fin
     return {"path": str(claude_path), "status": "missing", "target": None}
 
 
-def _report_agrein_leftovers(repo_root: Path, git_common_dir: Path, findings: list[Finding]) -> None:
+def _report_agrein_leftovers(
+    repo_root: Path,
+    git_common_dir: Path,
+    findings: list[Finding],
+    *,
+    platform: str | None = None,
+) -> None:
     """Report the files of agrein 0.8.0 and earlier as deletable leftovers, never deleting them.
 
     agrein is plugin-only from 0.9.0: it reads no configuration and keeps no state, so neither
     ``agrein.toml`` nor ``<git-common-dir>/agrein/`` is live any more.
     """
 
+    current_platform = sys.platform if platform is None else platform
+    is_windows = current_platform == "win32"
+
     config_path = repo_root / "agrein.toml"
     if config_path.is_file():
+        toml_remediation = (
+            f"git -C {_quote_windows_path(repo_root)} rm agrein.toml  "
+            f"# or: Remove-Item {_quote_windows_path(config_path)} when it is not tracked"
+            if is_windows
+            else (
+                f"git -C {shlex.quote(str(repo_root))} rm agrein.toml  "
+                f"# or: rm {shlex.quote(str(config_path))} when it is not tracked"
+            )
+        )
         findings.append(
             Finding(
                 scope="repo",
@@ -828,14 +907,16 @@ def _report_agrein_leftovers(repo_root: Path, git_common_dir: Path, findings: li
                     f"{config_path} is a leftover: agrein is plugin-only from 0.9.0 and no longer reads "
                     "configuration. gardenia never deletes it."
                 ),
-                remediation=(
-                    f"git -C {shlex.quote(str(repo_root))} rm agrein.toml  "
-                    f"# or: rm {shlex.quote(str(config_path))} when it is not tracked"
-                ),
+                remediation=toml_remediation,
             )
         )
     store_dir = git_common_dir / "agrein"
     if store_dir.is_dir():
+        store_remediation = (
+            f"Remove-Item -Recurse -Force {_quote_windows_path(store_dir)}  # once no agrein coordinator is running"
+            if is_windows
+            else f"rm -rf {shlex.quote(str(store_dir))}  # once no agrein coordinator is running"
+        )
         findings.append(
             Finding(
                 scope="repo",
@@ -845,7 +926,7 @@ def _report_agrein_leftovers(repo_root: Path, git_common_dir: Path, findings: li
                     f"{store_dir} is leftover agrein state: agrein is plugin-only from 0.9.0 and keeps none, "
                     "and portula ignores it. gardenia never deletes it."
                 ),
-                remediation=f"rm -rf {shlex.quote(str(store_dir))}  # once no agrein coordinator is running",
+                remediation=store_remediation,
             )
         )
 
@@ -1140,9 +1221,11 @@ def check_repo(
     *,
     strict: bool = False,
     env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Perform read-only inspection of tracked repository settings and local ``.git/`` state."""
 
+    current_platform = sys.platform if platform is None else platform
     effective_env = _effective_env(env)
     git_info = resolve_git_repo(repo_path, env=effective_env)
     findings: list[Finding] = []
@@ -1237,7 +1320,7 @@ def check_repo(
         replace(profile, claude_symlink=False) if stealth else profile,
         findings,
     )
-    _report_agrein_leftovers(git_info.root, git_info.git_common_dir, findings)
+    _report_agrein_leftovers(git_info.root, git_info.git_common_dir, findings, platform=current_platform)
     howhard_toml = _inspect_optional_toml(git_info.root / "howhard.toml", "howhard-toml", findings)
     agroute_toml = _inspect_optional_toml(git_info.root / "agroute.toml", "agroute-toml", findings)
     # ``agc`` owns this file's keys, so only its TOML syntax is checked.
@@ -1476,6 +1559,8 @@ def _plan_claude_symlink(
         return _skip("CLAUDE.md symlink to AGENTS.md is already in place.")
     if not claude_path.exists() and not claude_path.is_symlink():
         return _link("Create symlink CLAUDE.md -> AGENTS.md.", replace_existing=False)
+    if not force and _is_claude_import_content(_read_claude_regular_file_text(claude_path)):
+        return _skip("CLAUDE.md '@AGENTS.md' import file is already in place.")
     if force:
         return _link("Replace existing CLAUDE.md with symlink CLAUDE.md -> AGENTS.md.", replace_existing=True)
     warning_msg = (
@@ -1484,6 +1569,44 @@ def _plan_claude_symlink(
     )
     warnings.append(warning_msg)
     return _skip(warning_msg)
+
+
+def _write_claude_link_or_fallback(
+    claude_path: Path,
+    *,
+    replace_existing: bool,
+    current_platform: str,
+    action: PlannedAction,
+) -> None:
+    """Create ``CLAUDE.md -> AGENTS.md``, falling back to ``@AGENTS.md\\n`` on Windows denial."""
+
+    backup_path: Path | None = None
+    if replace_existing and (claude_path.exists() or claude_path.is_symlink()):
+        backup_path = claude_path.parent / f".CLAUDE.md.gardenia-backup-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        os.replace(claude_path, backup_path)
+
+    try:
+        try:
+            claude_path.symlink_to("AGENTS.md")
+            action.status = "executed"
+        except OSError as exc:
+            if not _is_windows_symlink_denial(exc, current_platform):
+                raise
+            claude_path.write_text(CLAUDE_IMPORT_CONTENT, encoding="utf-8", newline="\n")
+            action.kind = "write_file"
+            action.description = (
+                "Write CLAUDE.md '@AGENTS.md' import fallback because symlink creation was denied on Windows."
+            )
+            action.status = "executed"
+    except BaseException:
+        if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
+            if claude_path.exists() or claude_path.is_symlink():
+                claude_path.unlink()
+            os.replace(backup_path, claude_path)
+        raise
+    else:
+        if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
+            backup_path.unlink()
 
 
 def init_repo(
@@ -1502,6 +1625,7 @@ def init_repo(
     register: bool | None = None,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Initialize or update tracked repository files (``AGENTS.md``, ``CLAUDE.md``, ``gardenia.toml``).
 
@@ -1509,6 +1633,7 @@ def init_repo(
     profile under the Git common directory is written; tracked files are never touched.
     """
 
+    current_platform = sys.platform if platform is None else platform
     effective_env = _effective_env(env)
     git_info = resolve_git_repo(repo_path, env=effective_env)
     cfg = load_repo_config(git_info.root, git_info.git_common_dir)
@@ -1715,10 +1840,12 @@ def init_repo(
                 stealth_path.write_text(rendered_toml, encoding="utf-8")
                 action.status = "executed"
             elif action.component == "claude-md" and action.kind == "symlink" and create_symlink:
-                if replace_symlink and (claude_path.exists() or claude_path.is_symlink()):
-                    claude_path.unlink()
-                claude_path.symlink_to("AGENTS.md")
-                action.status = "executed"
+                _write_claude_link_or_fallback(
+                    claude_path,
+                    replace_existing=replace_symlink,
+                    current_platform=current_platform,
+                    action=action,
+                )
             elif action.component == "gardenia-config" and action.kind == "write_file" and rendered_toml is not None:
                 gardenia_toml_path.write_text(rendered_toml, encoding="utf-8")
                 action.status = "executed"

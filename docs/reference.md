@@ -782,10 +782,14 @@ Reports:
 
 - `repo.tracked`: `stealth`, `sibling_blocks` (`present` and `malformed` per expected block), `root`, `is_linked_worktree`, `config` (`gardenia.toml`, `[tool.gardenia]`,
   or `defaults`), `agents_md` (presence, managed block markers, drift vs. rendered block,
-  referenced layers), `claude_md` (`symlink_to_agents`, `symlink_other`, `regular_file`,
-  `missing`), and optional `howhard.toml` / `agroute.toml` / `agcoord.toml` TOML validity
+  referenced layers), `claude_md` (`symlink_to_agents`, `import_file`, `git_symlink_placeholder`,
+  `symlink_other`, `regular_file`, `missing`), and optional `howhard.toml` / `agroute.toml` / `agcoord.toml` TOML validity
   (`howhard_toml`, `agroute_toml`, `agcoord_toml`). Only TOML syntax is checked; `gardenia`
-  never inspects tool-owned keys.
+  never inspects tool-owned keys. Both a `CLAUDE.md -> AGENTS.md` symlink (`symlink_to_agents`)
+  and a single-line `@AGENTS.md` regular file (`import_file`) pass cleanly. A regular file
+  containing bare `AGENTS.md` (`git_symlink_placeholder`, materialized by Git when
+  `core.symlinks = false`) raises a `warning` recommending Windows Developer Mode with
+  `git config core.symlinks true` and re-checkout, or `gardenia repo init --force-claude-symlink`.
 - `repo.local_state`: `git_dir`, `git_common_dir`, `howhard_store` (directory presence,
   `payloads.sqlite3`, and non-destructive counts of legacy loose `requests/*.json` /
   `decisions/*.json`, see [files gardenia reads](#files-gardenia-reads)), and `agroute_store`
@@ -801,8 +805,8 @@ that can be deleted, each as a `warning` with the command that deletes it:
 
 | Component | Present when | Remediation |
 | --- | --- | --- |
-| `agrein-toml` | `agrein.toml` is a file in the repository root | `git -C <root> rm agrein.toml`, or `rm` of the path when it is not tracked |
-| `agrein-store` | `<git-common-dir>/agrein/` is a directory (shared by every linked worktree of the clone) | `rm -rf <git-common-dir>/agrein`, once no agrein coordinator is running |
+| `agrein-toml` | `agrein.toml` is a file in the repository root | `git -C <root> rm agrein.toml`, or `rm` (`Remove-Item` on Windows) of the path when it is not tracked |
+| `agrein-store` | `<git-common-dir>/agrein/` is a directory (shared by every linked worktree of the clone) | `rm -rf <git-common-dir>/agrein` (`Remove-Item -Recurse -Force` on Windows), once no agrein coordinator is running |
 
 `gardenia` never deletes either one. `--strict` fails on the warnings, as it does on any warning.
 
@@ -819,7 +823,7 @@ Shared profile options:
 | --- | --- | --- |
 | `--repo PATH` | current Git top-level | Target Git repository (`repo render` also works outside a Git repo using defaults when `--repo` is omitted). |
 | `--gate CMD` | `bash scripts/check` | Full validation command for checks and landing. |
-| `--claude-symlink` / `--no-claude-symlink` | enabled | Manage `CLAUDE.md -> AGENTS.md`. |
+| `--claude-symlink` / `--no-claude-symlink` | enabled | Manage `CLAUDE.md -> AGENTS.md` (falls back to a tracked single-line `@AGENTS.md` import file when symlink creation is denied on Windows). |
 | `--tools NAMES` | profile `tools`, or `agrein,agroute,agcoord` | Replace the complete plugin list. Comma-separated or repeatable; preserves order and deduplicates flag entries. |
 | `--tool NAME` | no additions | Add a plugin to the current or `--tools` list. Repeatable; existing names are not duplicated. |
 | `--no-tools` | off | Select an empty list. Cannot be combined with `--tool` or `--tools`. |
@@ -834,7 +838,7 @@ Additional `gardenia repo init` options:
 
 | Flag | Description |
 | --- | --- |
-| `--force-claude-symlink` | Replace a non-matching regular file or symlink at `CLAUDE.md`. |
+| `--force-claude-symlink` | Replace a non-matching regular file or symlink (or an existing `@AGENTS.md` import file) at `CLAUDE.md`. On Windows, falls back to `@AGENTS.md` if symlink creation is denied and preserves the existing file if replacement fails unexpectedly. |
 | `--stealth` | Store the profile at `<git-common-dir>/gardenia/gardenia.toml` and modify no tracked file. Allowed in linked worktrees; refused with exit `2` over a tracked profile or with `--save-config` / `--force-claude-symlink`. An existing stealth profile keeps `repo init` in this mode without the flag. |
 | `--save-config` | Write the resolved profile cleanly to `gardenia.toml`. |
 | `--allow-worktree` | Allow running `repo init` inside a linked Git worktree (otherwise refused with exit `2`). |
