@@ -292,18 +292,53 @@ def is_windows(platform: str | None = None) -> bool:
     return (sys.platform if platform is None else platform) == "win32"
 
 
+def get_env_var(env: Mapping[str, str], name: str, *, platform: str | None = None) -> str | None:
+    """Look up ``name`` in ``env``, case-insensitively on Windows with exact-key precedence."""
+
+    if name in env:
+        return env[name]
+    if not is_windows(platform):
+        return None
+    target = name.casefold()
+    for key, value in env.items():
+        if key.casefold() == target:
+            return value
+    return None
+
+
+def normalize_windows_env(env: Mapping[str, str], *, platform: str | None = None) -> dict[str, str]:
+    """Return a copy of ``env`` with Windows keys normalized to uppercase without duplicate variants.
+
+    Exact uppercase keys win over mixed-case variants; otherwise the first seen variant wins.
+    On non-Windows platforms, returns ``dict(env)`` with exact case preserved.
+    """
+
+    if not is_windows(platform):
+        return dict(env)
+    normalized: dict[str, str] = {}
+    exact: dict[str, str] = {}
+    for key, value in env.items():
+        upper = key.upper()
+        if key == upper:
+            exact[upper] = value
+        elif upper not in normalized:
+            normalized[upper] = value
+    normalized.update(exact)
+    return normalized
+
+
 def effective_home(env: Mapping[str, str], *, platform: str | None = None) -> Path:
     """Resolve the effective user home directory from ``env`` without leaking ambient user state."""
 
     if is_windows(platform):
-        userprofile = env.get("USERPROFILE")
+        userprofile = get_env_var(env, "USERPROFILE", platform=platform)
         if userprofile and userprofile.strip():
             return Path(userprofile)
-        homedrive = env.get("HOMEDRIVE")
-        homepath = env.get("HOMEPATH")
+        homedrive = get_env_var(env, "HOMEDRIVE", platform=platform)
+        homepath = get_env_var(env, "HOMEPATH", platform=platform)
         if homedrive and homedrive.strip() and homepath and homepath.strip():
             return Path(f"{homedrive}{homepath}")
-    home = env.get("HOME")
+    home = get_env_var(env, "HOME", platform=platform)
     if home and home.strip():
         return Path(home)
     return Path.home()
@@ -336,11 +371,11 @@ def _is_platform_absolute(path: Path, *, platform: str | None = None) -> bool:
 def config_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
     """Resolve the per-user configuration root directory."""
 
-    xdg = env.get("XDG_CONFIG_HOME", "").strip()
+    xdg = (get_env_var(env, "XDG_CONFIG_HOME", platform=platform) or "").strip()
     if xdg:
         return expand_user_path(xdg, env, platform=platform)
     if is_windows(platform):
-        appdata = env.get("APPDATA", "").strip()
+        appdata = (get_env_var(env, "APPDATA", platform=platform) or "").strip()
         if appdata:
             return expand_user_path(appdata, env, platform=platform)
         return effective_home(env, platform=platform) / "AppData" / "Roaming"
@@ -350,13 +385,13 @@ def config_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
 def data_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
     """Resolve the per-user data root directory."""
 
-    raw_xdg = env.get("XDG_DATA_HOME", "").strip()
+    raw_xdg = (get_env_var(env, "XDG_DATA_HOME", platform=platform) or "").strip()
     if raw_xdg:
         xdg = expand_user_path(raw_xdg, env, platform=platform)
         if _is_platform_absolute(xdg, platform=platform):
             return xdg
     if is_windows(platform):
-        localappdata = env.get("LOCALAPPDATA", "").strip()
+        localappdata = (get_env_var(env, "LOCALAPPDATA", platform=platform) or "").strip()
         if localappdata:
             return expand_user_path(localappdata, env, platform=platform)
         return effective_home(env, platform=platform) / "AppData" / "Local"
@@ -366,11 +401,11 @@ def data_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
 def state_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
     """Resolve the per-user state root directory."""
 
-    xdg = env.get("XDG_STATE_HOME", "").strip()
+    xdg = (get_env_var(env, "XDG_STATE_HOME", platform=platform) or "").strip()
     if xdg:
         return expand_user_path(xdg, env, platform=platform)
     if is_windows(platform):
-        localappdata = env.get("LOCALAPPDATA", "").strip()
+        localappdata = (get_env_var(env, "LOCALAPPDATA", platform=platform) or "").strip()
         if localappdata:
             return expand_user_path(localappdata, env, platform=platform)
         return effective_home(env, platform=platform) / "AppData" / "Local"
@@ -382,7 +417,7 @@ def temp_root(env: Mapping[str, str], *, platform: str | None = None) -> Path:
 
     if is_windows(platform):
         for var in ("TEMP", "TMP", "TMPDIR"):
-            raw = env.get(var, "").strip()
+            raw = (get_env_var(env, var, platform=platform) or "").strip()
             if raw:
                 return expand_user_path(raw, env, platform=platform)
         return Path(tempfile.gettempdir())
@@ -504,12 +539,13 @@ def _resolve_windows_executable(
     if dirname:
         search_dirs = [dirname]
     else:
-        search_path = env.get("PATH", "")
+        search_path = get_env_var(env, "PATH", platform="win32") or ""
         if not search_path:
             return None
         search_dirs = [directory for directory in search_path.split(";") if directory]
 
-    pathext_raw = env["PATHEXT"] if "PATHEXT" in env else _WINDOWS_DEFAULT_PATHEXT
+    pathext_val = get_env_var(env, "PATHEXT", platform="win32")
+    pathext_raw = pathext_val if pathext_val is not None else _WINDOWS_DEFAULT_PATHEXT
     exts = [ext for ext in pathext_raw.split(";") if ext]
     suffix = target_mod.splitext(bare)[1].upper()
     ext_candidates = [f"{bare}{ext}" for ext in exts]
@@ -546,7 +582,7 @@ def run_cmd(
     Output that is not valid text raises UnicodeDecodeError, unless ``errors`` names another way to decode it.
     """
 
-    effective_env = dict(os.environ if env is None else env)
+    effective_env = normalize_windows_env(os.environ if env is None else env)
     run_args: list[str] | str = argv
     run_kwargs: dict[str, Any] = {}
     if is_windows() and argv:
@@ -561,7 +597,11 @@ def run_cmd(
                 missing=True,
             )
         if Path(resolved).suffix.lower() in {".cmd", ".bat"}:
-            comspec = effective_env.get("COMSPEC") or os.environ.get("COMSPEC") or shutil.which("cmd.exe")
+            comspec = (
+                effective_env.get("COMSPEC")
+                or get_env_var(os.environ, "COMSPEC", platform="win32")
+                or shutil.which("cmd.exe")
+            )
             run_args = _prepare_windows_cmd_argv([resolved, *argv[1:]], comspec=comspec or "cmd.exe")
             if comspec and ntpath.isabs(comspec):
                 run_kwargs["executable"] = comspec

@@ -27,7 +27,9 @@ from gardenia.models import (
     classify_source,
     expand_user_path,
     extract_version,
+    get_env_var,
     is_windows,
+    normalize_windows_env,
     outside_repo_cwd,
     quote_shell_arg,
     run_cmd,
@@ -132,34 +134,47 @@ def _join_shell_and(first: str, second: str, *, platform: str | None = None) -> 
     return f"{first} && {second}"
 
 
+def _resolve_client_path(raw: str, env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Resolve a non-empty client directory override (tilde, absolute, or relative) for ``platform``."""
+
+    expanded = expand_user_path(raw, env, platform=platform)
+    raw_expanded = str(expanded)
+    if is_windows(platform):
+        win_path = PureWindowsPath(raw_expanded)
+        if win_path.is_absolute():
+            return Path(ntpath.normpath(raw_expanded))
+        if expanded.is_absolute():
+            return Path(os.path.normpath(raw_expanded))
+        if os.name == "nt":
+            return Path(os.path.normpath(os.path.abspath(expanded)))
+        parts = [part for part in win_path.parts if part not in ("\\", "/")]
+        joined = Path.cwd().joinpath(*parts) if parts else Path.cwd()
+        return Path(os.path.normpath(str(joined)))
+    if expanded.is_absolute():
+        return Path(os.path.normpath(raw_expanded))
+    return Path(os.path.normpath(os.path.abspath(expanded)))
+
+
 def absolute_client_homes(env: Mapping[str, str], *, platform: str | None = None) -> dict[str, str]:
     """Return env with the clients' own directories made absolute, so that a client finds them from any directory."""
 
+    base = normalize_windows_env(env, platform=platform)
     homes: dict[str, str] = {}
     for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
-        raw = env.get(name, "").strip()
+        raw = base.get(name, "").strip()
         if not raw:
             continue
-        expanded = expand_user_path(raw, env, platform=platform)
-        if is_windows(platform) and PureWindowsPath(str(expanded)).is_absolute():
-            homes[name] = ntpath.normpath(str(expanded))
-        elif expanded.is_absolute():
-            homes[name] = os.path.normpath(str(expanded))
-        else:
-            homes[name] = os.path.abspath(expanded)
-    return {**env, **homes}
+        homes[name] = str(_resolve_client_path(raw, base, platform=platform))
+    return {**base, **homes}
 
 
 def _resolve_client_dir(
     env: Mapping[str, str], var: str, default: Path, *, platform: str | None = None
 ) -> Path:
-    value = env.get(var, "").strip()
+    value = (get_env_var(env, var, platform=platform) or "").strip()
     if not value:
         return default
-    expanded = expand_user_path(value, env, platform=platform)
-    if expanded.is_absolute() or (is_windows(platform) and PureWindowsPath(str(expanded)).is_absolute()):
-        return expanded
-    return Path.cwd() / expanded
+    return _resolve_client_path(value, env, platform=platform)
 
 
 def _codex_home(env: Mapping[str, str], home: Path, *, platform: str | None = None) -> Path:

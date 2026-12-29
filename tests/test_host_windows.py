@@ -23,7 +23,7 @@ from conftest import (
 )
 import pytest
 
-from gardenia.clients import absolute_client_homes
+from gardenia.clients import ADAPTERS, absolute_client_homes
 from gardenia.host import (
     HostInventory,
     _commands_left,
@@ -36,7 +36,14 @@ from gardenia.host import (
     release_checkouts,
     setup_host,
 )
-from gardenia.models import PlannedAction
+from gardenia.models import (
+    PlannedAction,
+    config_root,
+    data_root,
+    effective_home,
+    state_root,
+    temp_root,
+)
 
 _CLI_WIN_PLATFORM: str | None = None if sys.platform == "win32" else "win32"
 
@@ -542,3 +549,229 @@ def test_windows_leftover_cli_and_plugin_remediations_use_powershell(tmp_path: P
     drift_rem = by_comp["agy:portula"]["remediation"]
     assert "agy plugin uninstall portula; if ($LASTEXITCODE -eq 0) { agy plugin install https://github.com/xu-hao/portula }" == drift_rem
     assert "&&" not in drift_rem
+
+
+def test_windows_zellij_launch_oserror_reports_host_error_without_crashing(tmp_path: Path) -> None:
+    env, home, bin_dir = _win_env_base(tmp_path)
+    install_healthy_host_shims(bin_dir, home, tmux_installed=False, zellij_ver=None)
+    install_installer_shim(bin_dir, "uv")
+    remove_shim(bin_dir, "agc")
+
+    # Plant an existing corrupt/non-runnable zellij executable so process launch raises OSError (WinError 193 / ENOEXEC).
+    if sys.platform == "win32":
+        corrupt = bin_dir / "zellij.exe"
+        corrupt.write_bytes(b"not a valid PE executable")
+    else:
+        corrupt = bin_dir / "zellij"
+        corrupt.write_bytes(b"\x7fELF\x00corrupt-binary")
+        corrupt.chmod(0o755)
+
+    checked_proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform=_CLI_WIN_PLATFORM)
+    assert checked_proc.returncode == 1, checked_proc.stdout + checked_proc.stderr
+    data = json.loads(checked_proc.stdout)
+    assert data["ok"] is False
+    mux = data["host"]["multiplexer"]
+    assert mux["binary"] == "zellij"
+    assert mux["min_version"] == "0.44.0"
+    assert mux["installed"] is True
+    assert mux["version"] is None
+    assert mux["status"] == "error"
+    assert mux["reason"] == "version-probe-failed"
+    mux_findings = [f for f in data["findings"] if f["component"] == "multiplexer"]
+    assert len(mux_findings) == 1
+    assert mux_findings[0]["scope"] == "host"
+    assert mux_findings[0]["severity"] == "error"
+    assert "0.44.0" in mux_findings[0]["remediation"]
+
+    # setup_host performs an initial check_host and must also survive a corrupt zellij launch failure.
+    planned = setup_host(clients=["codex"], broker="skip", dry_run=True, env=env, platform="win32")
+    assert planned["ok"] is True
+
+
+def test_windows_mixed_case_env_mappings_resolve_roots_executables_and_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+
+    win_home = tmp_path / "win-home"
+    appdata = tmp_path / "roaming"
+    localappdata = tmp_path / "local"
+    temp_dir = tmp_path / "temp-dir"
+    for directory in (win_home, appdata, localappdata, temp_dir):
+        directory.mkdir(parents=True)
+
+    mixed_roots = {
+        "UserProfile": str(win_home),
+        "AppData": str(appdata),
+        "LocalAppData": str(localappdata),
+        "Temp": str(temp_dir),
+    }
+    assert effective_home(mixed_roots, platform="win32") == win_home
+    assert config_root(mixed_roots, platform="win32") == appdata
+    assert data_root(mixed_roots, platform="win32") == localappdata
+    assert state_root(mixed_roots, platform="win32") == localappdata
+    assert temp_root(mixed_roots, platform="win32") == temp_dir
+    assert effective_host_config_path(mixed_roots, platform="win32") == appdata / "gardenia" / "config.toml"
+    assert effective_agroute_config_path(mixed_roots, platform="win32") == appdata / "agroute" / "config.toml"
+    assert release_checkouts(mixed_roots, platform="win32") == localappdata / "gardenia" / "releases"
+
+    # Exact-case uppercase key takes precedence over a mixed-case variant on Windows.
+    exact_home = tmp_path / "exact-home"
+    exact_home.mkdir()
+    assert effective_home({"UserProfile": str(win_home), "USERPROFILE": str(exact_home)}, platform="win32") == exact_home
+    assert effective_home({"USERPROFILE": str(exact_home), "UserProfile": str(win_home)}, platform="win32") == exact_home
+
+    # POSIX lookups stay strictly case-sensitive.
+    assert effective_home({"Home": str(win_home)}, platform="linux") != win_home
+    posix_homes = absolute_client_homes({"Codex_Home": "rel-codex"}, platform="linux")
+    assert "CODEX_HOME" not in posix_homes and posix_homes["Codex_Home"] == "rel-codex"
+
+    # Mixed-case Path and Pathext resolve executables without leaking ambient PATHEXT.
+    only_exe = tmp_path / "only-exe"
+    only_exe.mkdir()
+    exe = only_exe / "zellij.exe"
+    if sys.platform == "win32":
+        shutil.copy2(sys.executable, exe)
+    else:
+        exe.write_text("#!/bin/sh\necho zellij 0.44.0\n", encoding="utf-8")
+        exe.chmod(0o755)
+    assert _which("zellij", {"Path": str(only_exe), "Pathext": ".CMD"}, platform="win32") is None
+    found_mixed = _which("zellij", {"Path": str(only_exe), "Pathext": ".EXE;.CMD"}, platform="win32")
+    assert found_mixed is not None and Path(found_mixed).name.lower() == "zellij.exe"
+    # Exact uppercase PATHEXT beats mixed-case Pathext.
+    assert _which("zellij", {"Path": str(only_exe), "Pathext": ".EXE", "PATHEXT": ".CMD"}, platform="win32") is None
+
+    # End-to-end check_host + setup_host with an explicit mixed-case Windows env mapping.
+    base_env, home, bin_dir = _win_env_base(tmp_path / "host")
+    install_healthy_host_shims(bin_dir, home)
+    install_installer_shim(bin_dir, "uv")
+    remove_shim(bin_dir, "agc")
+
+    codex_dir = tmp_path / "host" / "custom-codex"
+    claude_dir = tmp_path / "host" / "custom-claude"
+    shutil.copytree(home / ".codex", codex_dir)
+    claude_dir.mkdir()
+
+    plugin_src = tmp_path / "host" / "rules-src"
+    plugin_src.mkdir()
+    (plugin_src / "AGENTS.snippet.md").write_text("- Mixed-case env rule.\n", encoding="utf-8")
+
+    host_appdata = home / "AppData" / "Roaming"
+    host_cfg = host_appdata / "gardenia" / "config.toml"
+    host_cfg.parent.mkdir(parents=True, exist_ok=True)
+    host_cfg.write_text(
+        f'[[plugins]]\nname = "rules"\nsource = {json.dumps(str(plugin_src))}\n'
+        'clients = ["codex", "claude"]\nhost_snippet = true\n',
+        encoding="utf-8",
+    )
+    add_codex_plugin(home, "rules@rules", version="1.0.0")
+    codex_cache = codex_dir / "plugins" / "cache" / "rules" / "rules" / "1.0.0"
+    codex_cache.mkdir(parents=True, exist_ok=True)
+    (codex_cache / "AGENTS.snippet.md").write_text("- Mixed-case env rule.\n", encoding="utf-8")
+    claude_state = home / "fake-claude-plugin-list.json"
+    claude_data = json.loads(claude_state.read_text(encoding="utf-8"))
+    claude_data["plugins"].append(
+        {"id": "rules@rules", "version": "1.0.0", "scope": "user", "enabled": True, "installPath": str(plugin_src)}
+    )
+    claude_state.write_text(json.dumps(claude_data), encoding="utf-8")
+
+    mixed_env: dict[str, str] = {
+        "Path": base_env["PATH"],
+        "UserProfile": str(home),
+        "AppData": str(host_appdata),
+        "LocalAppData": base_env["LOCALAPPDATA"],
+        "Temp": base_env["TEMP"],
+        "Codex_Home": str(codex_dir),
+        "Claude_Config_Dir": str(claude_dir),
+        "Git_Config_NoSystem": "1",
+        "Git_Config_Global": base_env["GIT_CONFIG_GLOBAL"],
+    }
+    for key, mixed_key in (("SYSTEMROOT", "SystemRoot"), ("WINDIR", "WinDir"), ("COMSPEC", "ComSpec"), ("PATHEXT", "Pathext")):
+        if key in base_env:
+            mixed_env[mixed_key] = base_env[key]
+
+    checked = check_host(clients=["codex", "claude"], env=mixed_env, platform="win32")
+    normalized_env = absolute_client_homes({**mixed_env, "PATH": base_env["PATH"]}, platform="win32")
+    assert "PATH" in normalized_env and "Path" not in normalized_env
+    assert "CODEX_HOME" in normalized_env and "Codex_Home" not in normalized_env
+    assert "CLAUDE_CONFIG_DIR" in normalized_env and "Claude_Config_Dir" not in normalized_env
+    assert checked["host"]["config"]["path"] == str(host_cfg)
+    assert checked["host"]["multiplexer"]["status"] == "ok"
+    assert checked["host"]["clients"]["codex"]["plugins"]["rules"]["install_path"] == str(codex_cache)
+    assert {item["client"]: item["path"] for item in checked["host"]["host_snippets"]} == {
+        "codex": str(codex_dir / "AGENTS.md"),
+        "claude": str(claude_dir / "CLAUDE.md"),
+    }
+
+    setup = setup_host(clients=["codex", "claude"], broker="skip", reserve_pct=5.0, env=mixed_env, platform="win32")
+    assert setup["ok"] is True, setup["actions"]
+    assert (codex_dir / "AGENTS.md").is_file()
+    assert (claude_dir / "CLAUDE.md").is_file()
+    assert (host_appdata / "agroute" / "config.toml").is_file()
+    assert check_host(clients=["codex", "claude"], strict=True, env=mixed_env, platform="win32")["ok"] is True
+
+
+def test_windows_relative_backslash_client_homes_in_check_setup_and_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, home, bin_dir = _win_env_base(tmp_path)
+    install_healthy_host_shims(bin_dir, home)
+    install_installer_shim(bin_dir, "uv")
+    remove_shim(bin_dir, "agc")
+
+    work_dir = tmp_path / "workspace" / "sub"
+    work_dir.mkdir(parents=True)
+    monkeypatch.chdir(work_dir)
+
+    codex_dir = work_dir / "state" / "codex"
+    claude_dir = tmp_path / "workspace" / "claude"
+    shutil.copytree(home / ".codex", codex_dir)
+    claude_dir.mkdir()
+
+    plugin_src = tmp_path / "rules-src"
+    plugin_src.mkdir()
+    (plugin_src / "AGENTS.snippet.md").write_text("- Relative Windows client home rule.\n", encoding="utf-8")
+
+    cfg = Path(env["APPDATA"]) / "gardenia" / "config.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        f'[[plugins]]\nname = "rules"\nsource = {json.dumps(str(plugin_src))}\n'
+        'clients = ["codex", "claude"]\nhost_snippet = true\n',
+        encoding="utf-8",
+    )
+    add_codex_plugin(home, "rules@rules", version="1.0.0")
+    codex_cache = codex_dir / "plugins" / "cache" / "rules" / "rules" / "1.0.0"
+    codex_cache.mkdir(parents=True, exist_ok=True)
+    (codex_cache / "AGENTS.snippet.md").write_text("- Relative Windows client home rule.\n", encoding="utf-8")
+    claude_state = home / "fake-claude-plugin-list.json"
+    claude_data = json.loads(claude_state.read_text(encoding="utf-8"))
+    claude_data["plugins"].append(
+        {"id": "rules@rules", "version": "1.0.0", "scope": "user", "enabled": True, "installPath": str(plugin_src)}
+    )
+    claude_state.write_text(json.dumps(claude_data), encoding="utf-8")
+
+    rel_env = {**env, "CODEX_HOME": r".\state\codex", "CLAUDE_CONFIG_DIR": r"..\claude"}
+
+    normalized = absolute_client_homes(rel_env, platform="win32")
+    assert Path(normalized["CODEX_HOME"]) == codex_dir
+    assert Path(normalized["CLAUDE_CONFIG_DIR"]) == claude_dir
+    assert ADAPTERS["codex"].instructions_file(rel_env, home, platform="win32") == codex_dir / "AGENTS.md"
+    assert ADAPTERS["claude"].instructions_file(rel_env, home, platform="win32") == claude_dir / "CLAUDE.md"
+
+    inv = HostInventory(rel_env, platform="win32")
+    resolved = inv.resolve_snippet("rules")
+    assert resolved.origin == "codex"
+    assert resolved.path == str(codex_cache / "AGENTS.snippet.md")
+
+    checked = check_host(clients=["codex", "claude"], env=rel_env, platform="win32")
+    assert checked["host"]["clients"]["codex"]["plugins"]["rules"]["install_path"] == str(codex_cache)
+    assert {item["client"]: item["path"] for item in checked["host"]["host_snippets"]} == {
+        "codex": str(codex_dir / "AGENTS.md"),
+        "claude": str(claude_dir / "CLAUDE.md"),
+    }
+
+    setup = setup_host(clients=["codex", "claude"], broker="skip", env=rel_env, platform="win32")
+    assert setup["ok"] is True, setup["actions"]
+    assert (codex_dir / "AGENTS.md").is_file()
+    assert (claude_dir / "CLAUDE.md").is_file()
+    assert check_host(clients=["codex", "claude"], strict=True, env=rel_env, platform="win32")["ok"] is True

@@ -363,7 +363,7 @@ gardenia host check [--clients codex,claude,agy] [--with-agcoord] [--strict] [--
 | `--strict` | Exit `1` on warnings (such as CLI-vs-plugin version drift) as well as errors. |
 | `--json` | Emit `gardenia-check-v1` JSON output. |
 
-Checks performed (items 1, 3, 4, 6, and 7 also cover [configured tools and
+Checks performed (items 1, 4, 5, 7, and 8 also cover [configured tools and
 plugins](#host-tool-and-plugin-configuration-configtoml), each plugin only for its listed
 `clients`):
 

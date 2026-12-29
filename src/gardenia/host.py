@@ -59,6 +59,7 @@ from gardenia.models import (
     format_shell_command,
     is_finite_number,
     is_windows,
+    normalize_windows_env,
     outside_repo_cwd,
     parse_version,
     run_cmd,
@@ -87,8 +88,8 @@ HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_
 HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli", "channel", "host_snippet", "params"})
 
 
-def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
-    return dict(os.environ if env is None else env)
+def _effective_env(env: Mapping[str, str] | None, *, platform: str | None = None) -> dict[str, str]:
+    return normalize_windows_env(os.environ if env is None else env, platform=platform)
 
 
 def _effective_home(env: Mapping[str, str], *, platform: str | None = None) -> Path:
@@ -98,7 +99,7 @@ def _effective_home(env: Mapping[str, str], *, platform: str | None = None) -> P
 def effective_agroute_config_path(
     env: Mapping[str, str] | None = None, *, platform: str | None = None
 ) -> Path:
-    effective_env = _effective_env(env)
+    effective_env = _effective_env(env, platform=platform)
     override = effective_env.get("AGROUTE_USER_CONFIG", "").strip()
     if override:
         return _expand_user(override, effective_env, platform=platform)
@@ -147,7 +148,7 @@ def effective_host_config_path(
 ) -> Path:
     """Resolve the host tool and plugin configuration path."""
 
-    effective_env = _effective_env(env)
+    effective_env = _effective_env(env, platform=platform)
     override = effective_env.get("GARDENIA_HOST_CONFIG", "").strip()
     if override:
         return _expand_user(override, effective_env, platform=platform)
@@ -354,7 +355,7 @@ def load_host_config(env: Mapping[str, str] | None = None, *, platform: str | No
     An entry named like a built-in overrides only the keys it sets; other entries are appended.
     """
 
-    effective_env = _effective_env(env)
+    effective_env = _effective_env(env, platform=platform)
     path = effective_host_config_path(effective_env, platform=platform)
     if path.is_dir():
         raise _config_error(path, "path is a directory.")
@@ -452,10 +453,11 @@ def parse_clients_arg(raw: str | None) -> list[str] | None:
 
 def _which(binary: str, env: Mapping[str, str], *, platform: str | None = None) -> str | None:
     if is_windows(platform):
-        raw_path = env.get("PATH", "")
+        win_env = normalize_windows_env(env, platform=platform)
+        raw_path = win_env.get("PATH", "")
         if os.name != "nt" and ";" not in raw_path and ":" in raw_path and not WINDOWS_DRIVE_PATH_RE.match(raw_path):
-            env = {**env, "PATH": raw_path.replace(":", ";")}
-        return _resolve_windows_executable(binary, env)
+            win_env["PATH"] = raw_path.replace(":", ";")
+        return _resolve_windows_executable(binary, win_env)
     return shutil.which(binary, path=env.get("PATH"))
 
 
@@ -664,7 +666,7 @@ def _inspect_multiplexer(
 
     try:
         result = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
-    except UnicodeDecodeError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         detail = str(exc)
         probe_cmd = format_shell_command([path, "--version"], platform=platform)
         findings.append(
@@ -1926,7 +1928,9 @@ def check_host(
     """Perform read-only inspection of host CLIs, broker, multiplexer, plugins, and reserve config."""
 
     effective_platform = sys.platform if platform is None else platform
-    effective_env = absolute_client_homes(_effective_env(env), platform=effective_platform)
+    effective_env = absolute_client_homes(
+        _effective_env(env, platform=effective_platform), platform=effective_platform
+    )
     home = _effective_home(effective_env, platform=effective_platform)
     config = load_host_config(effective_env, platform=effective_platform)
     findings: list[Finding] = []
@@ -2279,7 +2283,9 @@ def setup_host(
         raise GardeniaError("--min-remaining-credit must be a non-negative finite number.", exit_code=2)
 
     effective_platform = sys.platform if platform is None else platform
-    effective_env = absolute_client_homes(_effective_env(env), platform=effective_platform)
+    effective_env = absolute_client_homes(
+        _effective_env(env, platform=effective_platform), platform=effective_platform
+    )
     is_linux = effective_platform.startswith("linux")
     config = load_host_config(effective_env, platform=effective_platform)
 
@@ -2925,7 +2931,7 @@ class HostInventory:
         listings: PluginListings | None = None,
     ) -> None:
         self.platform = sys.platform if platform is None else platform
-        self.env = absolute_client_homes(_effective_env(env), platform=self.platform)
+        self.env = absolute_client_homes(_effective_env(env, platform=self.platform), platform=self.platform)
         self.config = load_host_config(self.env, platform=self.platform) if config is None else config
         self._listings = listings
         self._clients: dict[str, tuple[dict[str, dict[str, Any]], str | None, list[Finding]]] = {}
