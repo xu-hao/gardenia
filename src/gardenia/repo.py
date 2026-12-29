@@ -782,15 +782,11 @@ def _read_claude_regular_file_text(path: Path) -> str | None:
 
 
 def _is_claude_import_content(text: str | None) -> bool:
-    if text is None:
-        return False
-    return text.rstrip("\r\n") == "@AGENTS.md"
+    return text in ("@AGENTS.md", "@AGENTS.md\n", "@AGENTS.md\r\n")
 
 
 def _is_git_symlink_placeholder(text: str | None) -> bool:
-    if text is None:
-        return False
-    return text.rstrip("\r\n") == "AGENTS.md"
+    return text in ("AGENTS.md", "AGENTS.md\n", "AGENTS.md\r\n")
 
 
 def _is_windows_symlink_denial(exc: OSError, current_platform: str) -> bool:
@@ -801,8 +797,8 @@ def _is_windows_symlink_denial(exc: OSError, current_platform: str) -> bool:
     return isinstance(exc, PermissionError) or exc.errno in (errno.EPERM, errno.EACCES)
 
 
-def _quote_windows_path(path: Path) -> str:
-    return f'"{path}"'
+def _quote_powershell_literal(path: Path) -> str:
+    return "'" + str(path).replace("'", "''") + "'"
 
 
 def _inspect_claude_md(repo_root: Path, profile: RepoProfile, findings: list[Finding]) -> dict[str, Any]:
@@ -890,8 +886,8 @@ def _report_agrein_leftovers(
     config_path = repo_root / "agrein.toml"
     if config_path.is_file():
         toml_remediation = (
-            f"git -C {_quote_windows_path(repo_root)} rm agrein.toml  "
-            f"# or: Remove-Item {_quote_windows_path(config_path)} when it is not tracked"
+            f"git -C {_quote_powershell_literal(repo_root)} rm agrein.toml  "
+            f"# or: Remove-Item -LiteralPath {_quote_powershell_literal(config_path)} when it is not tracked"
             if is_windows
             else (
                 f"git -C {shlex.quote(str(repo_root))} rm agrein.toml  "
@@ -913,7 +909,8 @@ def _report_agrein_leftovers(
     store_dir = git_common_dir / "agrein"
     if store_dir.is_dir():
         store_remediation = (
-            f"Remove-Item -Recurse -Force {_quote_windows_path(store_dir)}  # once no agrein coordinator is running"
+            f"Remove-Item -Recurse -Force -LiteralPath {_quote_powershell_literal(store_dir)}  "
+            "# once no agrein coordinator is running"
             if is_windows
             else f"rm -rf {shlex.quote(str(store_dir))}  # once no agrein coordinator is running"
         )
@@ -1562,6 +1559,11 @@ def _plan_claude_symlink(
     if not force and _is_claude_import_content(_read_claude_regular_file_text(claude_path)):
         return _skip("CLAUDE.md '@AGENTS.md' import file is already in place.")
     if force:
+        if claude_path.is_dir() and not claude_path.is_symlink():
+            raise GardeniaError(
+                f"Refusing to replace directory at {claude_path} with CLAUDE.md.",
+                exit_code=2,
+            )
         return _link("Replace existing CLAUDE.md with symlink CLAUDE.md -> AGENTS.md.", replace_existing=True)
     warning_msg = (
         "Skipping CLAUDE.md symlink because a non-matching file or symlink already exists "
@@ -1579,6 +1581,12 @@ def _write_claude_link_or_fallback(
     action: PlannedAction,
 ) -> None:
     """Create ``CLAUDE.md -> AGENTS.md``, falling back to ``@AGENTS.md\\n`` on Windows denial."""
+
+    if claude_path.is_dir() and not claude_path.is_symlink():
+        raise GardeniaError(
+            f"Refusing to replace directory at {claude_path} with CLAUDE.md.",
+            exit_code=2,
+        )
 
     backup_path: Path | None = None
     if replace_existing and (claude_path.exists() or claude_path.is_symlink()):

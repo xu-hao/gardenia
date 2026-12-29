@@ -805,8 +805,8 @@ that can be deleted, each as a `warning` with the command that deletes it:
 
 | Component | Present when | Remediation |
 | --- | --- | --- |
-| `agrein-toml` | `agrein.toml` is a file in the repository root | `git -C <root> rm agrein.toml`, or `rm` (`Remove-Item` on Windows) of the path when it is not tracked |
-| `agrein-store` | `<git-common-dir>/agrein/` is a directory (shared by every linked worktree of the clone) | `rm -rf <git-common-dir>/agrein` (`Remove-Item -Recurse -Force` on Windows), once no agrein coordinator is running |
+| `agrein-toml` | `agrein.toml` is a file in the repository root | `git -C <root> rm agrein.toml`, or `rm` (`Remove-Item -LiteralPath` on Windows) of the path when it is not tracked |
+| `agrein-store` | `<git-common-dir>/agrein/` is a directory (shared by every linked worktree of the clone) | `rm -rf <git-common-dir>/agrein` (`Remove-Item -Recurse -Force -LiteralPath` on Windows), once no agrein coordinator is running |
 
 `gardenia` never deletes either one. `--strict` fails on the warnings, as it does on any warning.
 
