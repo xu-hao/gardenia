@@ -2122,3 +2122,18 @@ def test_repos_upgrade_direct_gate_preserves_venv_path_when_profile_resets_path(
     res = _run_upgrade(tmp_path, env, [repo])["profile-reset-repo"]
     assert res["status"] == "up_to_date"
     _assert_no_upgrade_leftovers(tmp_path, env, [repo])
+
+
+def test_repos_windows_roots_and_bash_error_helpers(tmp_path: Path) -> None:
+    from gardenia.repos import effective_log_dir, effective_repos_config_path, effective_worktree_root
+
+    env = {
+        "USERPROFILE": str(tmp_path / "winhome"),
+        "APPDATA": str(tmp_path / "Roaming"),
+        "LOCALAPPDATA": str(tmp_path / "Local"),
+        "TEMP": str(tmp_path / "Temp"),
+    }
+    assert effective_repos_config_path(env, platform="win32") == tmp_path / "Roaming" / "gardenia" / "repos.toml"
+    assert effective_log_dir(env=env, platform="win32") == tmp_path / "Local" / "gardenia" / "logs"
+    assert effective_worktree_root(env=env, platform="win32") == tmp_path / "Temp"
+

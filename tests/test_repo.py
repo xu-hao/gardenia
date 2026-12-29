@@ -917,3 +917,18 @@ def test_repo_check_agrein_leftovers_windows_and_posix_remediation(tmp_path: Pat
     assert f"git -C {shlex.quote(str(root))} rm agrein.toml" in posix_findings["agrein-toml"]["remediation"]
     assert f"rm {shlex.quote(str(resolved_toml))}" in posix_findings["agrein-toml"]["remediation"]
     assert posix_findings["agrein-store"]["remediation"].startswith(f"rm -rf {shlex.quote(str(resolved_store))}")
+
+
+def test_repo_init_and_check_default_tools_on_windows(tmp_path: Path) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    repo = init_git_repo(tmp_path / "win-fresh", env)
+
+    init_res = init_repo(repo_path=repo, env=env, platform="win32", register=False)
+    assert init_res["ok"] is True
+    assert init_res["profile"]["tools"] == ["agrein", "agroute"]
+
+    chk_res = check_repo(repo, env=env, platform="win32")
+    assert chk_res["ok"] is True
+    assert chk_res["repo"]["tracked"]["config"]["values"]["tools"] == ["agrein", "agroute"]
+    assert chk_res["repo"]["tracked"]["agents_md"]["in_sync"] is True
+

@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timezone
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -29,11 +31,19 @@ from gardenia.models import (
     REPOS_LIST_FORMAT,
     REPOS_REGISTRY_FORMAT,
     REPOS_UPGRADE_FORMAT,
+    CommandResult,
     Finding,
     GardeniaError,
+    _resolve_windows_executable,
     compute_ok,
+    config_root,
+    expand_user_path,
     is_finite_number,
+    is_windows,
+    quote_cmd_arg,
     run_cmd,
+    state_root,
+    temp_root,
 )
 from gardenia.repo import (
     BUILTIN_SIBLING_TOOLS,
@@ -69,60 +79,52 @@ def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return dict(os.environ if env is None else env)
 
 
-def _effective_home(env: Mapping[str, str]) -> Path:
-    raw = env.get("HOME")
-    if raw:
-        return Path(raw)
-    return Path.home()
-
-
-def effective_repos_config_path(env: Mapping[str, str] | None = None) -> Path:
+def effective_repos_config_path(
+    env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+) -> Path:
     """Resolve the host repository registry file path from environment variables."""
 
     effective_env = _effective_env(env)
     override = effective_env.get("GARDENIA_REPOS_CONFIG")
     if override and override.strip():
-        return Path(override.strip()).expanduser()
-    xdg = effective_env.get("XDG_CONFIG_HOME")
-    if xdg and xdg.strip():
-        return Path(xdg.strip()).expanduser() / "gardenia" / "repos.toml"
-    return _effective_home(effective_env) / ".config" / "gardenia" / "repos.toml"
+        return expand_user_path(override.strip(), effective_env, platform=platform)
+    return config_root(effective_env, platform=platform) / "gardenia" / "repos.toml"
 
 
 def effective_worktree_root(
     worktree_root: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
 ) -> Path:
     """Resolve base directory for temporary isolated upgrade worktrees."""
 
-    if worktree_root is not None:
-        return Path(worktree_root).expanduser().resolve()
     effective_env = _effective_env(env)
+    if worktree_root is not None:
+        return expand_user_path(os.fspath(worktree_root), effective_env, platform=platform).resolve()
     override = effective_env.get("GARDENIA_WORKTREE_ROOT")
     if override and override.strip():
-        return Path(override.strip()).expanduser().resolve()
-    var_tmp = Path("/var/tmp")
-    if var_tmp.is_dir() and os.access(var_tmp, os.W_OK):
-        return var_tmp
-    return Path(tempfile.gettempdir())
+        return expand_user_path(override.strip(), effective_env, platform=platform).resolve()
+    return temp_root(effective_env, platform=platform)
 
 
 def effective_log_dir(
     log_dir: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
 ) -> Path:
     """Resolve directory where failed upgrade gate logs are persisted."""
 
-    if log_dir is not None:
-        return Path(log_dir).expanduser().resolve()
     effective_env = _effective_env(env)
+    if log_dir is not None:
+        return expand_user_path(os.fspath(log_dir), effective_env, platform=platform).resolve()
     override = effective_env.get("GARDENIA_LOG_DIR")
     if override and override.strip():
-        return Path(override.strip()).expanduser().resolve()
-    xdg_state = effective_env.get("XDG_STATE_HOME")
-    if xdg_state and xdg_state.strip():
-        return Path(xdg_state.strip()).expanduser() / "gardenia" / "logs"
-    return _effective_home(effective_env) / ".local" / "state" / "gardenia" / "logs"
+        return expand_user_path(override.strip(), effective_env, platform=platform).resolve()
+    return state_root(effective_env, platform=platform) / "gardenia" / "logs"
 
 
 def _canonicalize_path_str(raw: str | os.PathLike[str]) -> str:
@@ -1137,6 +1139,7 @@ def _provision_pyproject_venv(
     gate_env: dict[str, str],
     upgrade_actions: list[str],
     upgrade_logs: list[str],
+    platform: str | None = None,
 ) -> str | None:
     """Build the isolated gate virtualenv and activate it in ``gate_env``.
 
@@ -1144,7 +1147,10 @@ def _provision_pyproject_venv(
     Returns an error message, or ``None`` on success.
     """
 
-    venv_python = venv_dir / "bin" / "python"
+    win32 = is_windows(platform)
+    scripts_dir = venv_dir / ("Scripts" if win32 else "bin")
+    venv_python = scripts_dir / ("python.exe" if win32 else "python")
+    path_sep = ";" if win32 else os.pathsep
     try:
         install_args = _build_pyproject_install_args(wt_dir, upgrade=upgrade)
     except GardeniaError as exc:
@@ -1172,11 +1178,170 @@ def _provision_pyproject_venv(
             detail = step_res.stderr.strip() or step_res.stdout.strip() or f"exit code {step_res.returncode}"
             return f"Virtualenv dependency setup failed ({step_cmd[0]}): {detail}"
 
-    venv_bin = str(venv_dir / "bin")
+    venv_bin = str(scripts_dir)
     existing_path = gate_env.get("PATH", "")
-    gate_env["PATH"] = f"{venv_bin}{os.pathsep}{existing_path}" if existing_path else venv_bin
+    gate_env["PATH"] = f"{venv_bin}{path_sep}{existing_path}" if existing_path else venv_bin
     gate_env["VIRTUAL_ENV"] = str(venv_dir)
     return None
+
+
+_WIN_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _split_leading_gate_tokens(gate: str, *, max_tokens: int = 8) -> list[str]:
+    """Extract leading command tokens handling quotes without corrupting backslashes."""
+
+    tokens: list[str] = []
+    i = 0
+    n = len(gate)
+    while i < n and len(tokens) < max_tokens:
+        while i < n and gate[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        quote: str | None = None
+        if gate[i] in ('"', "'"):
+            quote = gate[i]
+            i += 1
+        buf: list[str] = []
+        while i < n:
+            ch = gate[i]
+            if quote is not None:
+                if ch == quote:
+                    i += 1
+                    break
+                buf.append(ch)
+                i += 1
+            else:
+                if ch.isspace() or ch in ("&", "|", ";", ">", "<"):
+                    break
+                buf.append(ch)
+                i += 1
+        if buf:
+            tokens.append("".join(buf))
+        elif quote is None:
+            break
+    return tokens
+
+
+def _gate_basename_lower(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _gate_invokes_bash(gate: str) -> bool:
+    """Return True when a gate command explicitly invokes ``bash``."""
+
+    tokens = _split_leading_gate_tokens(gate)
+    if not tokens:
+        return False
+    first = _gate_basename_lower(tokens[0])
+    if first in ("bash", "bash.exe"):
+        return True
+    if first in ("env", "env.exe"):
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-i", "-0", "--ignore-environment", "--null", "-S", "--split-string"):
+                idx += 1
+                continue
+            if tok in ("-u", "--unset", "-C", "--chdir") and idx + 1 < len(tokens):
+                idx += 2
+                continue
+            if tok.startswith("-") and tok != "-":
+                idx += 1
+                continue
+            if _WIN_ENV_ASSIGN_RE.match(tok):
+                idx += 1
+                continue
+            break
+        if idx < len(tokens):
+            return _gate_basename_lower(tokens[idx]) in ("bash", "bash.exe")
+    return False
+
+
+def _missing_windows_bash_error(gate: str) -> str:
+    return (
+        f"Repository gate {gate!r} invokes bash, which was not found on PATH. "
+        "This bash gate cannot run natively on Windows without bash on PATH. "
+        "Set a native 'gate' in gardenia.toml (for example, 'pytest'), "
+        "or make bash available on PATH."
+    )
+
+
+def _run_windows_native_gate(
+    gate: str,
+    *,
+    cwd: Path,
+    timeout: float,
+    env: Mapping[str, str],
+) -> tuple[CommandResult, list[str]]:
+    """Run a native Windows gate via ``cmd.exe /d /s /c`` without ``list2cmdline`` quote mangling."""
+
+    effective_env = dict(env)
+    comspec = effective_env.get("COMSPEC") or os.environ.get("COMSPEC") or "cmd.exe"
+    if not ntpath.isabs(comspec):
+        resolved_comspec = _resolve_windows_executable(comspec, effective_env, cwd=cwd)
+        if resolved_comspec is not None:
+            comspec = resolved_comspec
+    cmdline = f'{quote_cmd_arg(comspec)} /d /s /c "{gate}"'
+    display_cmd = [comspec, "/d", "/s", "/c", gate]
+    run_kwargs: dict[str, Any] = {}
+    if ntpath.isabs(comspec):
+        run_kwargs["executable"] = comspec
+
+    try:
+        completed = subprocess.run(
+            cmdline,
+            cwd=cwd,
+            env=effective_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **run_kwargs,
+        )
+    except FileNotFoundError as exc:
+        return (
+            CommandResult(
+                ok=False,
+                returncode=None,
+                stdout="",
+                stderr=str(exc),
+                timed_out=False,
+                missing=True,
+            ),
+            display_cmd,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode(errors="replace") if exc.stdout else "")
+        stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode(errors="replace") if exc.stderr else "")
+        timeout_note = f"Command timed out after {timeout}s"
+        stderr = f"{stderr.rstrip()}\n{timeout_note}" if stderr.strip() else timeout_note
+        return (
+            CommandResult(
+                ok=False,
+                returncode=None,
+                stdout=stdout,
+                stderr=stderr,
+                timed_out=True,
+                missing=False,
+            ),
+            display_cmd,
+        )
+    return (
+        CommandResult(
+            ok=completed.returncode == 0,
+            returncode=completed.returncode,
+            stdout=completed.stdout,
+            stderr=completed.stderr,
+            timed_out=False,
+            missing=False,
+        ),
+        display_cmd,
+    )
 
 
 def _list_worktree_status_entries(wt_dir: Path, env: Mapping[str, str]) -> list[tuple[str, str]]:
@@ -1602,6 +1767,7 @@ def _execute_single_repo_upgrade(
     wt_root: Path,
     resolved_log_dir: Path,
     env: Mapping[str, str],
+    platform: str | None = None,
 ) -> dict[str, Any]:
     def _error_result(
         path_val: str,
@@ -1800,6 +1966,7 @@ def _execute_single_repo_upgrade(
                     gate_env=gate_env,
                     upgrade_actions=upgrade_actions,
                     upgrade_logs=upgrade_logs,
+                    platform=platform,
                 )
                 if venv_err:
                     return _error_result(
@@ -1854,11 +2021,33 @@ def _execute_single_repo_upgrade(
                     f"upgrade gate ({repo_name})",
                     *_agc_worker_args(wt_dir, profile.gate),
                 ]
+                gate_res = run_cmd(gate_cmd, cwd=wt_dir, timeout=gate_timeout, env=gate_env)
+            elif is_windows(platform):
+                if _gate_invokes_bash(profile.gate):
+                    bash_exe = _resolve_windows_executable("bash", gate_env, cwd=wt_dir)
+                    if bash_exe is None:
+                        return _error_result(
+                            str(repo_root),
+                            _missing_windows_bash_error(profile.gate),
+                            base_ref=base_ref,
+                            used_agcoord=False,
+                            gate=profile.gate,
+                            changed_files=changed_files,
+                            upgrade_actions=upgrade_actions,
+                        )
+                    gate_cmd = [bash_exe, "-c", profile.gate]
+                    gate_res = run_cmd(gate_cmd, cwd=wt_dir, timeout=gate_timeout, env=gate_env)
+                else:
+                    gate_res, gate_cmd = _run_windows_native_gate(
+                        profile.gate,
+                        cwd=wt_dir,
+                        timeout=gate_timeout,
+                        env=gate_env,
+                    )
             else:
                 bash_exe = shutil.which("bash", path=gate_env.get("PATH")) or shutil.which("bash") or "/bin/bash"
                 gate_cmd = [bash_exe, "-c", profile.gate]
-
-            gate_res = run_cmd(gate_cmd, cwd=wt_dir, timeout=gate_timeout, env=gate_env)
+                gate_res = run_cmd(gate_cmd, cwd=wt_dir, timeout=gate_timeout, env=gate_env)
 
             # Classify outcome.
             if not gate_res.ok:
