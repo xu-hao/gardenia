@@ -201,6 +201,23 @@ def test_windows_venv_provisioning_layout_simulated(tmp_path: Path, monkeypatch:
     assert "Path" not in mixed_env
     assert mixed_env["PATH"] == f"{venv_dir / 'Scripts'};C:\\Tools;C:\\Other"
 
+    # Multiple case-variant keys preserve exact "PATH" first, then remaining non-empty values.
+    both_env = {"Path": r"C:\Tools", "PATH": r"C:\Windows\System32", "path": r"C:\More"}
+    err = _provision_pyproject_venv(
+        wt_dir,
+        venv_dir=venv_dir,
+        uv_bin=None,
+        upgrade=False,
+        packages=[],
+        gate_env=both_env,
+        upgrade_actions=actions,
+        upgrade_logs=logs,
+        platform="win32",
+    )
+    assert err is None
+    assert list(k for k in both_env if k.upper() == "PATH") == ["PATH"]
+    assert both_env["PATH"] == f"{venv_dir / 'Scripts'};C:\\Windows\\System32;C:\\Tools;C:\\More"
+
     # Empty and missing PATH avoid trailing separator.
     for empty_case in ({"PATH": ""}, {}):
         err = _provision_pyproject_venv(

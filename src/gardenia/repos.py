@@ -1129,20 +1129,21 @@ def _build_pyproject_install_args(wt_dir: Path, *, upgrade: bool = True) -> list
     return ["--upgrade", *args] if upgrade else args
 
 
-def _pop_windows_env_var(env: dict[str, str], canonical: str) -> str | None:
-    """Remove all case-insensitive variants of ``canonical``, preferring an exact-case match."""
+def _pop_windows_path_var(env: dict[str, str]) -> str:
+    """Remove all case-insensitive ``PATH`` variants, preserving exact ``PATH`` first then remaining values."""
 
-    target = canonical.upper()
-    keys = [key for key in env if key.upper() == target]
-    value: str | None = None
+    keys = [key for key in env if key.upper() == "PATH"]
+    exact_values: list[str] = []
+    other_values: list[str] = []
     for key in keys:
-        if key == canonical:
-            value = env[key]
-    if value is None and keys:
-        value = env[keys[-1]]
-    for key in keys:
-        del env[key]
-    return value
+        val = env.pop(key)
+        if not val:
+            continue
+        if key == "PATH":
+            exact_values.append(val)
+        else:
+            other_values.append(val)
+    return ";".join((*exact_values, *other_values))
 
 
 def _provision_pyproject_venv(
@@ -1196,7 +1197,7 @@ def _provision_pyproject_venv(
 
     venv_bin = str(scripts_dir)
     if win32:
-        existing_path = _pop_windows_env_var(gate_env, "PATH") or ""
+        existing_path = _pop_windows_path_var(gate_env)
     else:
         existing_path = gate_env.get("PATH", "")
     gate_env["PATH"] = f"{venv_bin}{path_sep}{existing_path}" if existing_path else venv_bin
