@@ -6,6 +6,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 
 import pytest
@@ -203,6 +204,7 @@ def test_repo_init_preserves_surrounding_prose_and_passes_strict_check(tmp_path:
         ["repo", "init", "--repo", str(repo), "--gate", "bash scripts/check", "--save-config", "--json"],
         cwd=tmp_path,
         env=env,
+        platform="linux",
     )
     assert init_proc.returncode == 0, init_proc.stderr
     updated = (repo / "AGENTS.md").read_text(encoding="utf-8")
@@ -217,7 +219,7 @@ def test_repo_init_preserves_surrounding_prose_and_passes_strict_check(tmp_path:
     assert (repo / "gardenia.toml").is_file()
 
     # Check passes strictly with zero findings.
-    chk = run_cli(["repo", "check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env)
+    chk = run_cli(["repo", "check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert chk.returncode == 0, chk.stdout + chk.stderr
     data = json.loads(chk.stdout)
     assert data["ok"] is True
@@ -374,7 +376,12 @@ def test_repo_init_stamps_builtin_blocks_offline_and_follows_profile_changes(tmp
     agents = repo / "AGENTS.md"
     agents.write_text("# Rules\n\nKeep me.\n", encoding="utf-8")
 
-    first = run_cli(["repo", "init", "--repo", str(repo), "--save-config", "--no-register", "--json"], cwd=tmp_path, env=env)
+    first = run_cli(
+        ["repo", "init", "--repo", str(repo), "--save-config", "--no-register", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
+    )
     assert first.returncode == 0, first.stderr
     data = json.loads(first.stdout)
     assert data["sibling_blocks"] == ["agrein", "agroute", "agcoord"]
@@ -453,7 +460,7 @@ def test_repo_tools_selection_round_trips_and_cleans_all_builtins(tmp_path: Path
     def initialize(*flags: str) -> dict:
         proc = run_cli(
             ["repo", "init", "--repo", str(repo), "--save-config", "--no-register", "--json", *flags],
-            cwd=tmp_path, env=env,
+            cwd=tmp_path, env=env, platform="linux",
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
         result = json.loads(proc.stdout)
@@ -496,7 +503,7 @@ def test_repo_tool_flags_are_consistent_for_init_and_render(tmp_path: Path) -> N
     ]
     for command in ("init", "render"):
         for flags, expected in cases:
-            proc = run_cli(["repo", command, "--repo", str(repo), "--json", *flags], cwd=tmp_path, env=env)
+            proc = run_cli(["repo", command, "--repo", str(repo), "--json", *flags], cwd=tmp_path, env=env, platform="linux")
             assert proc.returncode == 0, proc.stdout + proc.stderr
             assert json.loads(proc.stdout)["profile"]["tools"] == expected
         for flags in (
@@ -504,7 +511,7 @@ def test_repo_tool_flags_are_consistent_for_init_and_render(tmp_path: Path) -> N
             ["--tools", ""], ["--tools", "agrein,"], ["--tools", "agroute,howhard"],
             ["--routing", "agroute"], ["--agcoord", "auto"],
         ):
-            proc = run_cli(["repo", command, "--repo", str(repo), *flags], cwd=tmp_path, env=env)
+            proc = run_cli(["repo", command, "--repo", str(repo), *flags], cwd=tmp_path, env=env, platform="linux")
             assert proc.returncode == 2, (flags, proc.stdout, proc.stderr)
 
 
@@ -555,18 +562,29 @@ def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(
     #    which linked worktrees share, are leftovers that can be deleted.
     agrein_toml = repo / "agrein.toml"
     agrein_toml.write_text("[policy\nbroken = true\n", encoding="utf-8")
-    subprocess.run(["git", "add", "AGENTS.md", "CLAUDE.md", "gardenia.toml", "agrein.toml"], cwd=repo, env=env, check=True)
+    subprocess.run(
+        ["git", "-c", "core.symlinks=true", "add", "AGENTS.md", "CLAUDE.md", "gardenia.toml", "agrein.toml"],
+        cwd=repo,
+        env=env,
+        check=True,
+    )
     subprocess.run(["git", "commit", "-m", "Add gardenia config and an old agrein.toml"], cwd=repo, env=env, check=True, capture_output=True)
     store_dir = repo / ".git" / "agrein"
     store_dir.mkdir(parents=True)
     (store_dir / "store.json").write_text('{"format": "agrein-store-v1"}\n', encoding="utf-8")
     (store_dir / "topology.sqlite3").write_bytes(b"SQLite format 3\x00")
     wt = tmp_path / "repo-wt"
-    subprocess.run(["git", "worktree", "add", "-b", "feat-agrein", str(wt), "main"], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "core.symlinks=true", "worktree", "add", "-b", "feat-agrein", str(wt), "main"],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
 
     for target in (repo, wt):
         root = target.resolve()
-        chk = run_cli(["repo", "check", "--repo", str(target), "--json"], cwd=tmp_path, env=env)
+        chk = run_cli(["repo", "check", "--repo", str(target), "--json"], cwd=tmp_path, env=env, platform="linux")
         assert chk.returncode == 0, chk.stdout + chk.stderr
         data = json.loads(chk.stdout)
         assert data["ok"] is True
@@ -577,13 +595,15 @@ def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(
         ]
         toml_finding, store_finding = findings
         assert f"{root / 'agrein.toml'} is a leftover" in toml_finding["message"]
-        assert f"git -C {root} rm agrein.toml" in toml_finding["remediation"]
+        assert f"git -C {shlex.quote(str(root))} rm agrein.toml" in toml_finding["remediation"]
         assert f"{(repo / '.git' / 'agrein').resolve()} is leftover agrein state" in store_finding["message"]
-        assert store_finding["remediation"].startswith(f"rm -rf {(repo / '.git' / 'agrein').resolve()}")
+        assert store_finding["remediation"].startswith(
+            f"rm -rf {shlex.quote(str((repo / '.git' / 'agrein').resolve()))}"
+        )
         assert all("never deletes" in f["message"] for f in findings)
 
         # --strict treats the warnings as failures, and the human report shows them.
-        strict = run_cli(["repo", "check", "--repo", str(target), "--strict"], cwd=tmp_path, env=env)
+        strict = run_cli(["repo", "check", "--repo", str(target), "--strict"], cwd=tmp_path, env=env, platform="linux")
         assert strict.returncode == 1
         assert "[repo][warning] agrein-toml:" in strict.stdout
         assert "[repo][warning] agrein-store:" in strict.stdout
@@ -825,8 +845,8 @@ def test_repo_check_claude_md_import_file_placeholder_and_unrelated_diagnostics(
 
     # 3. Bare "AGENTS.md" Git 120000 symlink placeholder emits actionable warning when claude_symlink = true,
     #    and reports status without warning when claude_symlink = false or in stealth mode.
-    for raw in ("AGENTS.md", "AGENTS.md\n", "AGENTS.md\r\n"):
-        claude_path.write_text(raw, encoding="utf-8")
+    for raw in (b"AGENTS.md", b"AGENTS.md\n", b"AGENTS.md\r\n"):
+        claude_path.write_bytes(raw)
         ph = check_repo(repo, strict=True, env=env)
         assert ph["ok"] is False
         assert ph["repo"]["tracked"]["claude_md"]["status"] == "git_symlink_placeholder"
@@ -840,7 +860,10 @@ def test_repo_check_claude_md_import_file_placeholder_and_unrelated_diagnostics(
         assert "gardenia repo init --force-claude-symlink" in finding["remediation"]
 
     # claude_symlink = false reports git_symlink_placeholder without warning.
-    (repo / "gardenia.toml").write_text("claude_symlink = false\n", encoding="utf-8")
+    toml_path = repo / "gardenia.toml"
+    toml_text = toml_path.read_text(encoding="utf-8")
+    assert "claude_symlink = true" in toml_text
+    toml_path.write_text(toml_text.replace("claude_symlink = true", "claude_symlink = false"), encoding="utf-8")
     claude_path.write_text("AGENTS.md", encoding="utf-8")
     disabled_ph = check_repo(repo, strict=True, env=env)
     assert disabled_ph["ok"] is True
@@ -857,7 +880,7 @@ def test_repo_check_claude_md_import_file_placeholder_and_unrelated_diagnostics(
     assert stealth_ph["repo"]["tracked"]["claude_md"]["status"] == "git_symlink_placeholder"
 
     # Restore claude_symlink = true for remaining checks.
-    (repo / "gardenia.toml").write_text("claude_symlink = true\n", encoding="utf-8")
+    toml_path.write_text(toml_text, encoding="utf-8")
 
     # 4. Unrelated regular file emits warning.
     claude_path.write_text("unrelated instructions\n", encoding="utf-8")

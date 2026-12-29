@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 from dataclasses import asdict, dataclass, field
+import errno
 import math
 import ntpath
 import os
@@ -10,6 +13,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -455,8 +459,493 @@ def outside_repo_cwd(*, platform: str | None = None) -> str:
     """Return a safe root directory outside any Git repository."""
 
     if is_windows(platform):
-        return os.path.abspath(os.sep) if sys.platform == "win32" else "C:\\"
-    return os.sep if sys.platform != "win32" else "/"
+        return os.path.abspath(os.sep) if os.name == "nt" else "C:\\"
+    return os.sep if os.name != "nt" else "/"
+
+
+def _normalize_rmtree_target(path: str | os.PathLike[str]) -> str:
+    """Strip trailing separators and ``/.`` segments so root symlinks/junctions are never dereferenced."""
+
+    raw = os.fspath(path)
+    if not raw:
+        return raw
+    mod = ntpath if os.name == "nt" else os.path
+    seps = "/\\" if os.name == "nt" else "/"
+    drive, tail = mod.splitdrive(raw)
+    while True:
+        stripped = tail.rstrip(seps)
+        if not stripped:
+            return drive + (tail[:1] if tail else "")
+        parent, base = mod.split(stripped)
+        if base == ".":
+            if not parent:
+                return drive + "."
+            tail = parent
+            continue
+        return drive + stripped
+
+
+def _is_st_link_or_reparse(st: os.stat_result, path: str) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None and is_junction(path):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0) or 0
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(file_attrs & reparse_flag)
+
+
+def _is_permission_error(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) or (
+        isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM)
+    )
+
+
+def _open_dir_nofollow_posix(name: str, *, dir_fd: int) -> int | None:
+    """Open a verified non-symlink directory relative to ``dir_fd``, repairing mode-000 dirs safely.
+
+    Non-root mode-``000`` directory repair on POSIX first opens an ``O_PATH | O_DIRECTORY |
+    O_NOFOLLOW`` descriptor and repairs permissions through ``/proc/self/fd/<fd>``, then falls
+    back to ``os.chmod(name, ..., dir_fd=dir_fd, follow_symlinks=False)`` (``fchmodat`` /
+    ``fchmodat2`` with ``AT_SYMLINK_NOFOLLOW``). On environments where neither object-safe
+    non-following mechanism is supported (for example, older Linux kernels whose ``fchmodat``
+    lacks ``AT_SYMLINK_NOFOLLOW`` running in a container without mounted ``/proc/self/fd``),
+    this helper fails closed and returns ``None`` rather than risking symlink traversal.
+    """
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if not _is_permission_error(exc):
+            return None
+
+    pst: os.stat_result
+    repaired = False
+    if hasattr(os, "O_PATH"):
+        opath_flags = os.O_PATH | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            pfd = os.open(name, opath_flags, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            pst = os.fstat(pfd)
+            if not stat.S_ISDIR(pst.st_mode) or stat.S_ISLNK(pst.st_mode):
+                return None
+            mode_target = stat.S_IMODE(pst.st_mode) | 0o700
+            try:
+                os.chmod(f"/proc/self/fd/{pfd}", mode_target)
+                repaired = True
+            except OSError:
+                cur_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if (
+                    stat.S_ISDIR(cur_st.st_mode)
+                    and not stat.S_ISLNK(cur_st.st_mode)
+                    and os.path.samestat(pst, cur_st)
+                ):
+                    os.chmod(name, mode_target, dir_fd=dir_fd, follow_symlinks=False)
+                    repaired = True
+        except (NotImplementedError, ValueError, TypeError, OSError):
+            return None
+        finally:
+            os.close(pfd)
+    else:
+        try:
+            pst = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(pst.st_mode) or stat.S_ISLNK(pst.st_mode):
+                return None
+            os.chmod(
+                name,
+                stat.S_IMODE(pst.st_mode) | 0o700,
+                dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+            repaired = True
+        except (NotImplementedError, ValueError, TypeError, OSError):
+            return None
+
+    if not repaired:
+        return None
+
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        if not os.path.samestat(pst, os.fstat(fd)):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _rmdir_verified_posix(
+    name: str,
+    *,
+    parent_fd: int,
+    target_fd: int,
+    repair_parent: bool = False,
+) -> None:
+    """Remove empty directory ``name`` under ``parent_fd`` only if it still refers to ``target_fd``.
+
+    POSIX ``unlinkat(..., AT_REMOVEDIR)`` has no descriptor-only ``frmdir(fd)`` syscall, so
+    holding ``target_fd`` open (preventing inode reuse) while checking ``os.path.samestat``
+    immediately before ``os.rmdir(name, dir_fd=parent_fd)`` is the tightest POSIX guard against
+    post-open directory replacement.
+    """
+
+    try:
+        fd_st = os.fstat(target_fd)
+        cur_st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as exc:
+        if not (repair_parent and _is_permission_error(exc)):
+            return
+        try:
+            pst = os.fstat(parent_fd)
+            os.fchmod(parent_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+            fd_st = os.fstat(target_fd)
+            cur_st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError:
+            return
+
+    if not stat.S_ISDIR(cur_st.st_mode) or stat.S_ISLNK(cur_st.st_mode):
+        return
+    if not os.path.samestat(fd_st, cur_st):
+        return
+
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except OSError as exc:
+        if repair_parent and _is_permission_error(exc):
+            with contextlib.suppress(OSError):
+                pst = os.fstat(parent_fd)
+                os.fchmod(parent_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+                cur_st2 = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (
+                    stat.S_ISDIR(cur_st2.st_mode)
+                    and not stat.S_ISLNK(cur_st2.st_mode)
+                    and os.path.samestat(fd_st, cur_st2)
+                ):
+                    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _rmtree_fd_posix(dir_fd: int) -> None:
+    try:
+        st = os.fstat(dir_fd)
+        if (st.st_mode & 0o700) != 0o700:
+            with contextlib.suppress(OSError):
+                os.fchmod(dir_fd, stat.S_IMODE(st.st_mode) | 0o700)
+        scandir_it = os.scandir(dir_fd)
+    except OSError:
+        return
+
+    with scandir_it:
+        entries = list(scandir_it)
+
+    for entry in entries:
+        name = entry.name
+        try:
+            est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+            child_fd = _open_dir_nofollow_posix(name, dir_fd=dir_fd)
+            if child_fd is not None:
+                try:
+                    _rmtree_fd_posix(child_fd)
+                    _rmdir_verified_posix(name, parent_fd=dir_fd, target_fd=child_fd)
+                finally:
+                    os.close(child_fd)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=dir_fd)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dir_fd)
+
+
+def _rmtree_posix(target: str) -> None:
+    parent_dir, base = os.path.split(target)
+    if base in ("", ".", ".."):
+        return
+    try:
+        parent_fd = os.open(parent_dir or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        try:
+            st = os.stat(base, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as exc:
+            if not _is_permission_error(exc):
+                return
+            with contextlib.suppress(OSError):
+                pst = os.fstat(parent_fd)
+                os.fchmod(parent_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+            try:
+                st = os.stat(base, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                return
+
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            root_fd = _open_dir_nofollow_posix(base, dir_fd=parent_fd)
+            if root_fd is not None:
+                try:
+                    _rmtree_fd_posix(root_fd)
+                    _rmdir_verified_posix(
+                        base,
+                        parent_fd=parent_fd,
+                        target_fd=root_fd,
+                        repair_parent=True,
+                    )
+                finally:
+                    os.close(root_fd)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(base, dir_fd=parent_fd)
+        else:
+            try:
+                os.unlink(base, dir_fd=parent_fd)
+            except OSError as exc:
+                if _is_permission_error(exc):
+                    with contextlib.suppress(OSError):
+                        pst = os.fstat(parent_fd)
+                        os.fchmod(parent_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+                        os.unlink(base, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+class _FileTime(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _ByHandleFileInformation(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.c_uint32),
+        ("ftCreationTime", _FileTime),
+        ("ftLastAccessTime", _FileTime),
+        ("ftLastWriteTime", _FileTime),
+        ("dwVolumeSerialNumber", ctypes.c_uint32),
+        ("nFileSizeHigh", ctypes.c_uint32),
+        ("nFileSizeLow", ctypes.c_uint32),
+        ("nNumberOfLinks", ctypes.c_uint32),
+        ("nFileIndexHigh", ctypes.c_uint32),
+        ("nFileIndexLow", ctypes.c_uint32),
+    ]
+
+
+class _FileBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("CreationTime", ctypes.c_int64),
+        ("LastAccessTime", ctypes.c_int64),
+        ("LastWriteTime", ctypes.c_int64),
+        ("ChangeTime", ctypes.c_int64),
+        ("FileAttributes", ctypes.c_uint32),
+    ]
+
+
+class _FileDispositionInfo(ctypes.Structure):
+    _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+
+class _FileDispositionInfoEx(ctypes.Structure):
+    _fields_ = [("Flags", ctypes.c_uint32)]
+
+
+def _win32_file_kernel32() -> Any:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ByHandleFileInformation)]
+    k32.GetFileInformationByHandle.restype = ctypes.c_int
+    k32.SetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    k32.SetFileInformationByHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    return k32
+
+
+def _open_windows_nofollow_handle(
+    target: str, *, access: int, share: int
+) -> tuple[Any, int, int, tuple[int, int, int]] | None:
+    try:
+        k32 = _win32_file_kernel32()
+    except OSError:
+        return None
+    invalid_handle = ctypes.c_void_p(-1).value
+    # OPEN_EXISTING=3, FILE_FLAG_OPEN_REPARSE_POINT=0x00200000, FILE_FLAG_BACKUP_SEMANTICS=0x02000000
+    handle = k32.CreateFileW(target, access, share, None, 3, 0x00200000 | 0x02000000, None)
+    if not handle or handle == invalid_handle:
+        return None
+    info = _ByHandleFileInformation()
+    if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        k32.CloseHandle(handle)
+        return None
+    file_id = (
+        int(info.dwVolumeSerialNumber),
+        int(info.nFileIndexHigh),
+        int(info.nFileIndexLow),
+    )
+    return k32, int(handle), int(info.dwFileAttributes), file_id
+
+
+def _clear_windows_handle_readonly(k32: Any, handle: int, attrs: int) -> bool:
+    """Clear ``FILE_ATTRIBUTE_READONLY`` on an already-open handle, refusing reparse points."""
+
+    if attrs & 0x00000400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        return False
+    if not (attrs & 0x00000001):  # FILE_ATTRIBUTE_READONLY
+        return True
+    basic = _FileBasicInfo()
+    # Mask off READONLY (0x1) and DIRECTORY (0x10); pass FILE_ATTRIBUTE_NORMAL (0x80) when 0.
+    basic.FileAttributes = (attrs & ~(0x00000001 | 0x00000010)) or 0x00000080
+    return bool(k32.SetFileInformationByHandle(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)))
+
+
+def _open_windows_delete_nofollow_handle(target: str, *, share: int) -> tuple[Any, int, int] | None:
+    """Open a non-following handle with ``DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES``."""
+
+    delete_access = 0x00010000 | 0x0080 | 0x0100
+    opened = _open_windows_nofollow_handle(target, access=delete_access, share=share)
+    if opened is not None:
+        k32, handle, attrs, _fid = opened
+        return k32, handle, attrs
+
+    # Fallback for filesystems that deny DELETE desired access while FILE_ATTRIBUTE_READONLY is set:
+    # hold an attribute handle open across the READONLY clear + DELETE reopen and verify file identity.
+    attr_opened = _open_windows_nofollow_handle(target, access=0x0080 | 0x0100, share=0x07)
+    if attr_opened is None:
+        return None
+    k32, attr_handle, attrs, attr_fid = attr_opened
+    try:
+        if (attrs & 0x00000400) or not (attrs & 0x00000001):
+            return None
+        if not _clear_windows_handle_readonly(k32, attr_handle, attrs):
+            return None
+        reopened = _open_windows_nofollow_handle(target, access=delete_access, share=share)
+        if reopened is None:
+            return None
+        rk32, rhandle, rattrs, rfid = reopened
+        if rfid != attr_fid:
+            rk32.CloseHandle(rhandle)
+            return None
+        return rk32, rhandle, rattrs
+    finally:
+        k32.CloseHandle(attr_handle)
+
+
+def _mark_windows_handle_for_delete(k32: Any, handle: int, attrs: int) -> bool:
+    """Mark an open ``DELETE`` handle for atomic deletion on close without path re-lookup."""
+
+    if (attrs & 0x00000001) and not (attrs & 0x00000400):
+        _clear_windows_handle_readonly(k32, handle, attrs)
+    # Try FileDispositionInfoEx (21) with DELETE | POSIX_SEMANTICS (0x3) first so directory entries
+    # unlink immediately on CloseHandle; fall back to classic FileDispositionInfo (4).
+    disp_ex = _FileDispositionInfoEx(Flags=0x00000003)
+    if k32.SetFileInformationByHandle(handle, 21, ctypes.byref(disp_ex), ctypes.sizeof(disp_ex)):
+        return True
+    disp = _FileDispositionInfo(DeleteFile=1)
+    return bool(k32.SetFileInformationByHandle(handle, 4, ctypes.byref(disp), ctypes.sizeof(disp)))
+
+
+def _delete_windows_entry_nofollow(target: str) -> bool:
+    opened = _open_windows_delete_nofollow_handle(target, share=0x07)
+    if opened is None:
+        return False
+    k32, handle, attrs = opened
+    try:
+        return _mark_windows_handle_for_delete(k32, handle, attrs)
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _rmtree_walk_windows(dir_path: str) -> None:
+    # Omit FILE_SHARE_DELETE (share=READ|WRITE=0x03) so dir_path cannot be renamed or swapped while
+    # open, and mark deletion directly on dir_handle prior to CloseHandle (zero close-then-rmdir window).
+    can_delete = True
+    opened = _open_windows_delete_nofollow_handle(dir_path, share=0x03)
+    if opened is None:
+        can_delete = False
+        fallback = _open_windows_nofollow_handle(dir_path, access=0x0080, share=0x03)
+        if fallback is None:
+            return
+        k32, dir_handle, attrs, _fid = fallback
+    else:
+        k32, dir_handle, attrs = opened
+
+    try:
+        if (attrs & 0x00000400) or not (attrs & 0x00000010):
+            if can_delete:
+                _mark_windows_handle_for_delete(k32, dir_handle, attrs)
+            return
+
+        try:
+            scandir_it = os.scandir(dir_path)
+        except OSError:
+            return
+        with scandir_it:
+            entries = list(scandir_it)
+
+        for entry in entries:
+            entry_path = entry.path
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _is_st_link_or_reparse(st, entry_path):
+                _delete_windows_entry_nofollow(entry_path)
+            elif stat.S_ISDIR(st.st_mode):
+                _rmtree_walk_windows(entry_path)
+            else:
+                try:
+                    os.unlink(entry_path)
+                except OSError as exc:
+                    if _is_permission_error(exc):
+                        _delete_windows_entry_nofollow(entry_path)
+
+        if can_delete:
+            _mark_windows_handle_for_delete(k32, dir_handle, attrs)
+    finally:
+        k32.CloseHandle(dir_handle)
+
+
+def _rmtree_windows(target: str) -> None:
+    _drive, tail = ntpath.splitdrive(target)
+    _parent, base = ntpath.split(tail)
+    if base in ("", ".", ".."):
+        return
+    _rmtree_walk_windows(target)
+
+
+def rmtree_force(path: str | os.PathLike[str]) -> None:
+    """Remove a directory tree best-effort without following or chmodding symlinks or junctions.
+
+    Windows deletes directories directly through open non-following ``DELETE`` handles via
+    ``SetFileInformationByHandle`` (omitting ``FILE_SHARE_DELETE`` while traversing). POSIX keeps
+    each directory descriptor open across ``samestat`` verification and ``os.rmdir(..., dir_fd=...)``
+    (the tightest POSIX guard because ``unlinkat(AT_REMOVEDIR)`` has no fd-only syscall) and fails
+    closed on mode-``000`` directories when neither ``/proc/self/fd`` nor ``AT_SYMLINK_NOFOLLOW``
+    ``fchmodat`` is available.
+    """
+
+    target = _normalize_rmtree_target(path)
+    if not target:
+        return
+    if os.name == "nt":
+        _rmtree_windows(target)
+    else:
+        _rmtree_posix(target)
 
 
 def quote_cmd_arg(arg: str) -> str:
@@ -542,7 +1031,15 @@ def _resolve_windows_executable(
         search_path = get_env_var(env, "PATH", platform="win32") or ""
         if not search_path:
             return None
-        search_dirs = [directory for directory in search_path.split(";") if directory]
+        if (
+            os.name != "nt"
+            and ";" not in search_path
+            and ":" in search_path
+            and not WINDOWS_DRIVE_PATH_RE.match(search_path)
+        ):
+            search_dirs = [directory for directory in search_path.split(":") if directory]
+        else:
+            search_dirs = [directory for directory in search_path.split(";") if directory]
 
     pathext_val = get_env_var(env, "PATHEXT", platform="win32")
     pathext_raw = pathext_val if pathext_val is not None else _WINDOWS_DEFAULT_PATHEXT
@@ -569,6 +1066,318 @@ def _resolve_windows_executable(
     return None
 
 
+def which_executable(binary: str, env: Mapping[str, str], *, platform: str | None = None) -> str | None:
+    """Resolve ``binary`` against ``env['PATH']`` without leaking ambient ``PATH`` or ``PATHEXT``."""
+
+    if is_windows(platform) or os.name == "nt":
+        win_env = normalize_windows_env(env, platform="win32")
+        raw_path = win_env.get("PATH", "")
+        if os.name != "nt" and ";" not in raw_path and ":" in raw_path and not WINDOWS_DRIVE_PATH_RE.match(raw_path):
+            win_env["PATH"] = raw_path.replace(":", ";")
+        return _resolve_windows_executable(binary, win_env)
+    raw_path = env.get("PATH", "")
+    if not raw_path:
+        return None
+    return shutil.which(binary, path=raw_path)
+
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JobObjectBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JobObjectExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobObjectBasicLimitInformation),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _ThreadEntry32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ThreadID", ctypes.c_uint32),
+        ("th32OwnerProcessID", ctypes.c_uint32),
+        ("tpBasePri", ctypes.c_int32),
+        ("tpDeltaPri", ctypes.c_int32),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+class _WindowsKillJob:
+    """Non-inherited Win32 Job Object with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``."""
+
+    def __init__(self, kernel32: Any, handle: int) -> None:
+        self._k32 = kernel32
+        self._handle: int | None = handle
+
+    def assign(self, process_handle: int) -> bool:
+        if not self._handle:
+            return False
+        ctypes.set_last_error(0)
+        if self._k32.AssignProcessToJobObject(self._handle, process_handle):
+            return True
+        err = ctypes.get_last_error()
+        if err == 5:  # ERROR_ACCESS_DENIED (legacy non-nested job host)
+            self.close()
+            return False
+        self.close()
+        raise OSError(err, "AssignProcessToJobObject failed")
+
+    def terminate(self) -> None:
+        if self._handle:
+            self._k32.TerminateJobObject(self._handle, 1)
+
+    def close(self) -> None:
+        if self._handle:
+            handle = self._handle
+            self._handle = None
+            self._k32.CloseHandle(handle)
+
+
+def _win32_kernel32() -> Any:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    k32.CreateJobObjectW.restype = ctypes.c_void_p
+    k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    k32.SetInformationJobObject.restype = ctypes.c_int
+    k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    k32.AssignProcessToJobObject.restype = ctypes.c_int
+    k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateJobObject.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    k32.Thread32First.restype = ctypes.c_int
+    k32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    k32.Thread32Next.restype = ctypes.c_int
+    k32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenThread.restype = ctypes.c_void_p
+    k32.ResumeThread.argtypes = [ctypes.c_void_p]
+    k32.ResumeThread.restype = ctypes.c_uint32
+    return k32
+
+
+def _create_windows_kill_job() -> _WindowsKillJob | None:
+    if os.name != "nt":
+        return None
+    try:
+        k32 = _win32_kernel32()
+        handle = k32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = _JobObjectExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(handle)
+            return None
+        return _WindowsKillJob(k32, int(handle))
+    except OSError:
+        return None
+
+
+def _resume_windows_process(proc: subprocess.Popen[Any]) -> None:
+    proc_handle = int(proc._handle)  # type: ignore[attr-defined]
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        ntdll.NtResumeProcess.restype = ctypes.c_int32
+        if int(ntdll.NtResumeProcess(proc_handle)) == 0:
+            return
+    except (OSError, AttributeError):
+        pass
+
+    k32 = _win32_kernel32()
+    invalid_handle = ctypes.c_void_p(-1).value
+    ctypes.set_last_error(0)
+    snap = k32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if not snap or snap == invalid_handle:
+        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot failed")
+    resumed = 0
+    try:
+        entry = _ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+        ctypes.set_last_error(0)
+        if not k32.Thread32First(snap, ctypes.byref(entry)):
+            raise OSError(ctypes.get_last_error(), "Thread32First failed")
+        while True:
+            if entry.th32OwnerProcessID == proc.pid:
+                th = k32.OpenThread(0x0002, 0, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if th:
+                    try:
+                        res = k32.ResumeThread(th)
+                        if res != 0xFFFFFFFF:
+                            resumed += 1
+                    finally:
+                        k32.CloseHandle(th)
+            ctypes.set_last_error(0)
+            if not k32.Thread32Next(snap, ctypes.byref(entry)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    if resumed == 0 and proc.poll() is None:
+        raise OSError("Failed to resume any thread for suspended child process")
+
+
+def _close_windows_popen_pipes(proc: Any) -> None:
+    """Close Popen pipes without deadlocking on BufferedReader locks held by live reader threads."""
+
+    stdin_stream = getattr(proc, "stdin", None)
+    if stdin_stream is not None:
+        with contextlib.suppress(OSError):
+            stdin_stream.close()
+    for stream_attr, thread_attr in (("stdout", "stdout_thread"), ("stderr", "stderr_thread")):
+        stream = getattr(proc, stream_attr, None)
+        if stream is None:
+            continue
+        reader = getattr(proc, thread_attr, None)
+        if reader is None or not reader.is_alive():
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
+def _kill_windows_process_tree(pid: int) -> None:
+    """Terminate ``pid`` and all descendant processes on Windows so inherited pipes do not hang."""
+
+    system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+    taskkill = ntpath.join(system_root, "System32", "taskkill.exe")
+    exe = taskkill if os.path.isfile(taskkill) else (shutil.which("taskkill") or "taskkill")
+    try:
+        _REAL_SUBPROCESS_RUN(
+            [exe, "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _decode_subprocess_stream(raw: bytes | str | None, *, errors: str = "strict") -> str:
+    if raw is None:
+        return ""
+    text = raw if isinstance(raw, str) else raw.decode("utf-8", errors=errors)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def run_subprocess_bounded(
+    run_args: list[str] | str,
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    errors: str = "strict",
+    subproc_run: Any = None,
+    **run_kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Run a child process with bounded timeout, killing the full process tree on Windows timeouts."""
+
+    runner = subprocess.run if subproc_run is None else subproc_run
+    if os.name == "nt" and runner is _REAL_SUBPROCESS_RUN:
+        job = _create_windows_kill_job()
+        popen_kwargs = dict(run_kwargs)
+        if job is not None:
+            popen_kwargs["creationflags"] = (
+                int(popen_kwargs.get("creationflags", 0))
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | 0x00000004  # CREATE_SUSPENDED
+            )
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                run_args,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **popen_kwargs,
+            )
+            if job is not None:
+                try:
+                    if not job.assign(int(proc._handle)):  # type: ignore[attr-defined]
+                        job = None
+                    _resume_windows_process(proc)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=1.0)
+                    raise
+            try:
+                raw_stdout, raw_stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if job is not None:
+                    job.terminate()
+                _kill_windows_process_tree(proc.pid)
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=0.5)
+                try:
+                    raw_stdout, raw_stderr = proc.communicate(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    raw_stdout, raw_stderr = b"", b""
+                if proc.returncode is None:
+                    proc.returncode = 1
+                raise subprocess.TimeoutExpired(
+                    run_args,
+                    timeout,
+                    output=_decode_subprocess_stream(raw_stdout, errors="replace"),
+                    stderr=_decode_subprocess_stream(raw_stderr, errors="replace"),
+                )
+            stdout = _decode_subprocess_stream(raw_stdout, errors=errors)
+            stderr = _decode_subprocess_stream(raw_stderr, errors=errors)
+            return subprocess.CompletedProcess(run_args, proc.returncode, stdout, stderr)
+        finally:
+            if proc is not None:
+                _close_windows_popen_pipes(proc)
+            if job is not None:
+                job.close()
+
+    return runner(
+        run_args,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors=errors,
+        timeout=timeout,
+        check=False,
+        **run_kwargs,
+    )
+
+
 def run_cmd(
     argv: list[str],
     *,
@@ -582,11 +1391,20 @@ def run_cmd(
     Output that is not valid text raises UnicodeDecodeError, unless ``errors`` names another way to decode it.
     """
 
-    effective_env = normalize_windows_env(os.environ if env is None else env)
+    use_win_process = is_windows() or (os.name == "nt" and subprocess.run is _REAL_SUBPROCESS_RUN)
+    effective_env = normalize_windows_env(
+        os.environ if env is None else env,
+        platform="win32" if use_win_process else None,
+    )
+    exec_cwd: str | os.PathLike[str] | None = (
+        "/"
+        if (os.name != "nt" and subprocess.run is _REAL_SUBPROCESS_RUN and cwd == "C:\\")
+        else cwd
+    )
     run_args: list[str] | str = argv
     run_kwargs: dict[str, Any] = {}
-    if is_windows() and argv:
-        resolved = _resolve_windows_executable(argv[0], effective_env, cwd=cwd)
+    if use_win_process and argv:
+        resolved = _resolve_windows_executable(argv[0], effective_env, cwd=exec_cwd)
         if resolved is None:
             return CommandResult(
                 ok=False,
@@ -609,15 +1427,13 @@ def run_cmd(
             run_args = [resolved, *argv[1:]]
 
     try:
-        completed = subprocess.run(
+        completed = run_subprocess_bounded(
             run_args,
-            cwd=cwd,
+            cwd=exec_cwd,
             env=effective_env,
-            capture_output=True,
-            text=True,
             errors=errors,
             timeout=timeout,
-            check=False,
+            subproc_run=subprocess.run,
             **run_kwargs,
         )
     except FileNotFoundError as exc:

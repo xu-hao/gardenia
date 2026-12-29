@@ -14,7 +14,7 @@ import tempfile
 import time
 from typing import Callable, Mapping
 
-from gardenia.models import CommandResult, classify_source, run_cmd
+from gardenia.models import CommandResult, classify_source, outside_repo_cwd, rmtree_force, run_cmd
 
 READ_TIMEOUT_SECONDS = 15.0
 FETCH_TIMEOUT_SECONDS = 300.0
@@ -132,8 +132,9 @@ def fetch_release(
     env = {**env, "GIT_DEFAULT_HASH": "sha1" if len(release.object_id) == 40 else "sha256"}
     try:
         directory.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=f".{directory.name}-", dir=directory.parent) as scratch:
-            new, old = Path(scratch, "new"), Path(scratch, "old")
+        scratch = Path(tempfile.mkdtemp(prefix=f".{directory.name}-", dir=directory.parent))
+        try:
+            new, old = scratch / "new", scratch / "old"
             for command in (
                 ["init", "--quiet", str(new)],
                 # The full name of the ref, because a branch can have the name of the tag.
@@ -155,6 +156,8 @@ def fetch_release(
                 if old.exists():
                     old.rename(directory)
                 raise
+        finally:
+            rmtree_force(scratch)
     except OSError as exc:
         return f"release {release.tag} of {release.url} could not be put in {directory} ({exc})"
     return None
@@ -163,10 +166,10 @@ def fetch_release(
 def _git(arguments: list[str], *, env: Mapping[str, str], timeout: float) -> CommandResult:
     """Run Git outside any repository and without prompts, and try again a few times when it fails."""
 
-    own = {name: value for name, value in env.items() if name not in _HOOK_VARIABLES}
+    own = {name: value for name, value in env.items() if name.upper() not in _HOOK_VARIABLES}
     own["GIT_TERMINAL_PROMPT"] = "0"
     for pause in (*RETRY_PAUSES_SECONDS, None):
-        result = run_cmd(["git", *arguments], cwd=os.sep, env=own, timeout=timeout, errors="replace")
+        result = run_cmd(["git", *arguments], cwd=outside_repo_cwd(), env=own, timeout=timeout, errors="replace")
         if result.ok or pause is None:
             break
         time.sleep(pause)

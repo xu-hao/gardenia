@@ -53,7 +53,12 @@ def test_fresh_repo_ready_for_strict_check(tmp_path, filename, contents, gate):
     assert res["ok"] and not res["dry_run"] and res["warnings"] == []
     assert res["host"]["ok"] and res["repo"]["ok"]
     profile = tomllib.loads((repo / "gardenia.toml").read_text())
-    assert profile["gate"] == gate
+    expected_gate = (
+        "powershell -NoProfile -File scripts/check.ps1"
+        if sys.platform == "win32" and (filename, gate) == ("Makefile", "bash scripts/check")
+        else gate
+    )
+    assert profile["gate"] == expected_gate
     assert profile["params"]["gardenia"]["changelog"] is False
     config = tomllib.loads((home / ".config/agroute/config.toml").read_text())
     for agent in ("codex", "claude", "agy"):
@@ -91,7 +96,11 @@ def test_host_only_preserves_existing_config(tmp_path, location):
         path = Path(env[location]) / "agroute/config.toml"
     else:
         del env["XDG_CONFIG_HOME"]
-        path = home / ".config/agroute/config.toml"
+        if sys.platform == "win32":
+            env.pop("APPDATA", None)
+            path = home / "AppData/Roaming/agroute/config.toml"
+        else:
+            path = home / ".config/agroute/config.toml"
     path.parent.mkdir(exist_ok=True, parents=True)
     original = "[agents.codex]\nhost_reserve_pct = 42\n"
     path.write_text(original)

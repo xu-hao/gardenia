@@ -15,7 +15,9 @@ from conftest import (
     install_healthy_host_shims,
     make_isolated_env,
     make_python_shim,
+    remove_shim,
     run_cli,
+    shim_command_name,
 )
 import pytest
 from test_repos import (
@@ -176,7 +178,9 @@ def _non_info(findings: list[dict]) -> list[dict]:
 def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> None:
     env, home, _ = make_isolated_env(tmp_path)
     assert effective_host_config_path(env) == home / ".config" / "gardenia" / "config.toml"
-    assert effective_host_config_path({"HOME": str(home)}) == home / ".config" / "gardenia" / "config.toml"
+    assert effective_host_config_path({"HOME": str(home)}, platform="linux") == (
+        home / ".config" / "gardenia" / "config.toml"
+    )
     assert effective_host_config_path({**env, "XDG_CONFIG_HOME": str(tmp_path / "xdg")}) == (
         tmp_path / "xdg" / "gardenia" / "config.toml"
     )
@@ -374,7 +378,7 @@ def test_host_setup_installs_private_tool_and_registers_three_host_plugin(tmp_pa
     env, home, bin_dir = make_isolated_env(tmp_path)
     log_path = tmp_path / "setup.jsonl"
     make_python_shim(bin_dir, "uv", "pass\n", log_path=log_path)
-    (bin_dir / "git").unlink()
+    remove_shim(bin_dir, "git")
     make_python_shim(bin_dir, "git", "pass\n", log_path=log_path)
     for client in ("codex", "claude", "agy"):
         # Codex lists its plugins as an object, so an empty list is an unreadable listing (#78). The others read a list.
@@ -400,7 +404,7 @@ def test_host_setup_installs_private_tool_and_registers_three_host_plugin(tmp_pa
         ["agy", "plugin", "install", executed[-1][-1]],
     ]
     assert not Path(executed[-1][-1]).exists()
-    logged = [[Path(item["argv"][0]).name, *item["argv"][1:]] for item in _read_jsonl(log_path)]
+    logged = [[shim_command_name(item["argv"][0]), *item["argv"][1:]] for item in _read_jsonl(log_path)]
     for command in executed:
         assert command in logged
 
@@ -451,7 +455,13 @@ def test_host_setup_upgrades_configured_tool(
 ) -> None:
     host = _hotgate_host(tmp_path, config=f'[[tools]]\nname = "hotgate"\ninstall_target = "{target}"\n')
     res = setup_host(
-        clients=[], installer=installer, broker="skip", upgrade=True, dry_run=True, env=_with_uv(host.env)
+        clients=[],
+        installer=installer,
+        broker="skip",
+        upgrade=True,
+        dry_run=True,
+        env=_with_uv(host.env),
+        platform="linux",
     )
     assert [a["command"] for a in res["actions"] if a["component"] == "hotgate"] == [expected]
 
@@ -516,7 +526,7 @@ def test_snippet_resolution_ignores_stale_codex_cache_and_uses_local_source_fall
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     (checkout / "AGENTS.snippet.md").write_text(f"{BEGIN}\n- local copy\n{END}\n", encoding="utf-8")
-    config = HOTGATE_CONFIG.replace("git@github.com:example-owner/hotgate.git\"\nclients", f'{checkout}"\nclients')
+    config = HOTGATE_CONFIG.replace('"git@github.com:example-owner/hotgate.git"\nclients', f"{json.dumps(str(checkout))}\nclients")
     host = _hotgate_host(tmp_path, installed=(), config=config)
     # A cached copy for a plugin that is no longer configured in Codex is not "installed".
     stale = host.home / ".codex" / "plugins" / "cache" / "hotgate" / "hotgate" / "9.0.0"
@@ -758,7 +768,7 @@ def test_combined_checks_report_missing_installation_once(tmp_path: Path) -> Non
     host = _hotgate_host(tmp_path)
     repo = _tool_repo(tmp_path, host.env)
     init_repo(repo_path=repo, register=False, env=host.env)
-    (host.bin_dir / "hotgate").unlink()
+    remove_shim(host.bin_dir, "hotgate")
     codex_listing_path(host.home).write_text(json.dumps({"installed": [], "available": []}), encoding="utf-8")
 
     unified, fleet = _combined(host, tmp_path, repo, 1)
@@ -839,7 +849,13 @@ def test_builtin_snippets_resolve_installed_copy_then_builtin_fallback(tmp_path:
 def test_combined_checks_detect_builtin_block_drift_while_repo_check_stays_offline(tmp_path: Path) -> None:
     host, snippet = _builtin_snippet_host(tmp_path)
     repo = init_git_repo(tmp_path / "repo", host.env)
-    result = init_repo(repo_path=repo, register=False, env=host.env)
+    result = init_repo(
+        repo_path=repo,
+        tools=["agrein", "agroute", "agcoord"],
+        save_config=True,
+        register=False,
+        env=host.env,
+    )
     assert result["sibling_blocks"] == ["agrein", "agroute", "agcoord"]
     descriptions = {a["component"]: a["description"] for a in result["actions"]}
     assert descriptions["agents-md:agrein"] == f"Update AGENTS.md 'agrein' block from {snippet}."
@@ -938,7 +954,7 @@ def test_stealth_still_validates_host_readiness_and_flags_committed_markers(tmp_
     assert [(f["severity"], f["component"]) for f in _non_info(offline["findings"])] == [("warning", "agents-md")]
 
     (repo / "AGENTS.md").unlink()
-    (host.bin_dir / "hotgate").unlink()
+    remove_shim(host.bin_dir, "hotgate")
     for findings in _combined(host, tmp_path, repo, 1):
         assert [(f["scope"], f["component"]) for f in findings] == [("host", "hotgate")]
 
@@ -1059,7 +1075,7 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
         tmp_path,
         "strict-custom",
         host.env,
-        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 0\n",
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker.as_posix()}'\nexit 0\n",
         tools="agrein,agroute,agcoord,hotgate",
         docs_exemption=False,
         extra_files={
@@ -1069,7 +1085,7 @@ def test_repos_upgrade_host_tool_package_exempts_policy_sync_with_docs_exemption
     )
 
     # 1. Remove agc from PATH: pure host-tool policy sync (and up-to-date check) still verify and --land.
-    (host.bin_dir / "agc").unlink()
+    remove_shim(host.bin_dir, "agc")
     synced = _run_upgrade(tmp_path, host.env, [repo], "--package", "hotgate")["strict-custom"]
     assert synced["status"] == "up_to_date"
     assert synced["used_agcoord"] is False
@@ -1187,11 +1203,11 @@ def test_repos_upgrade_unresolved_snippet_is_skipped_unless_requested(tmp_path: 
 def test_agy_refresh_stages_before_uninstall(tmp_path: Path, clone_fails: bool) -> None:
     host = _hotgate_host(tmp_path)
     log = tmp_path / "staging.jsonl"
-    (host.bin_dir / "git").unlink()
+    remove_shim(host.bin_dir, "git")
     make_python_shim(host.bin_dir, "git", "import sys\nsys.exit(1 if " + repr(clone_fails) + " else 0)\n", log_path=log)
     make_python_shim(host.bin_dir, "agy", "import sys\nif sys.argv[1:] == ['plugin', 'list', '--json']:\n    print('[{\"name\":\"hotgate\",\"enabled\":true,\"version\":\"0.2.0\"}]')\n", log_path=log)
     res = setup_host(clients=["agy"], installer="uv", broker="skip", upgrade=True, env=_with_uv(host.env))
-    commands = [[Path(item["argv"][0]).name, *item["argv"][1:]] for item in _read_jsonl(log)]
+    commands = [[shim_command_name(item["argv"][0]), *item["argv"][1:]] for item in _read_jsonl(log)]
     commands = [cmd for cmd in commands if cmd[1:3] != ["plugin", "list"]]
     commands = [cmd for cmd in commands if cmd[0] == "git" or "hotgate" in cmd or (cmd[1:3] == ["plugin", "install"] and "gardenia-agy-hotgate-" in cmd[-1])]
     assert commands[0][:4] == ["git", "clone", "--depth", "1"]
@@ -1210,9 +1226,11 @@ def test_agy_fresh_staging_cleans_up_and_honors_tmpdir(tmp_path: Path, install_f
     host = _hotgate_host(tmp_path, installed=())
     scratch = tmp_path / "scratch"
     scratch.mkdir()
+    host.env.pop("TEMP", None)
+    host.env.pop("TMP", None)
     host.env["TMPDIR"] = str(scratch)
     log = tmp_path / "stage-fresh.jsonl"
-    (host.bin_dir / "git").unlink()
+    remove_shim(host.bin_dir, "git")
     make_python_shim(host.bin_dir, "git", "pass\n", log_path=log)
     make_python_shim(host.bin_dir, "agy", "import sys\nif sys.argv[1:] == ['plugin', 'list', '--json']:\n    print('[]')\nelif sys.argv[1:3] == ['plugin', 'install'] and 'gardenia-agy-hotgate-' in sys.argv[-1]:\n    sys.exit(" + repr(int(install_fails)) + ")\n", log_path=log)
     res = setup_host(clients=["agy"], installer="uv", broker="skip", env=_with_uv(host.env))
@@ -1221,7 +1239,7 @@ def test_agy_fresh_staging_cleans_up_and_honors_tmpdir(tmp_path: Path, install_f
     clone, install = actions
     assert clone["command"][:5] == ["git", "clone", "--depth", "1", "git@github.com:example-owner/hotgate.git"]
     stage = Path(clone["command"][-1])
-    assert stage.parent.parent == scratch
+    assert stage.parent.parent.resolve() == scratch.resolve()
     assert install["command"] == ["agy", "plugin", "install", str(stage)]
     assert clone["status"] == "executed" and clone["returncode"] == 0
     assert install["status"] == ("failed" if install_fails else "executed")
@@ -1233,9 +1251,11 @@ def test_agy_staging_dry_run_only_plans_commands(tmp_path: Path) -> None:
     host = _hotgate_host(tmp_path)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
+    host.env.pop("TEMP", None)
+    host.env.pop("TMP", None)
     host.env["TMPDIR"] = str(scratch)
     log = tmp_path / "git.jsonl"
-    (host.bin_dir / "git").unlink()
+    remove_shim(host.bin_dir, "git")
     make_python_shim(host.bin_dir, "git", "pass\n", log_path=log)
     res = setup_host(clients=["agy"], installer="uv", broker="skip", upgrade=True, dry_run=True, env=_with_uv(host.env))
     actions = [a for a in res["actions"] if a["component"] == "agy:hotgate"]

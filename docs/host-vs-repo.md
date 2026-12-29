@@ -22,10 +22,10 @@ modules:
 | `agcoord` host broker & cgroup-v2 bindings | **Per-Host** | `~/.local/state/agcoord`, `~/.local/libexec/agcoord`, or `/usr/libexec/agcoord` | `gardenia host setup --broker ...` / `host check` | All repos & worktrees for OS user |
 | User-scoped Codex plugins & cache | **Per-Host** | Codex's own plugin state (`codex plugin list --json --disable remote_plugin`); `$CODEX_HOME/plugins/cache/<marketplace>/<pkg>/<version>/` (`~/.codex`, or `%USERPROFILE%\.codex` on Windows, by default) for `AGENTS.snippet.md` | `gardenia host setup --clients codex` / `host check` | All Codex sessions |
 | User-scoped Claude Code plugins | **Per-Host** | `~/.claude/plugins/` (`%USERPROFILE%\.claude\plugins\` on Windows; `--scope user`) | `gardenia host setup --clients claude` / `host check` | All Claude Code sessions |
-| User-scoped Antigravity plugins | **Per-Host** | `~/.gemini/config/plugins/` | `gardenia host setup --clients agy` / `host check` | All Antigravity sessions |
+| User-scoped Antigravity plugins | **Per-Host** | `~/.gemini/config/plugins/` (`%USERPROFILE%\.gemini\config\plugins\` on Windows) | `gardenia host setup --clients agy` / `host check` | All Antigravity sessions |
 | Subscription plans, quota cutoffs & credit reserves | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` (Windows: `%APPDATA%\agroute\config.toml`, falling back to `%USERPROFILE%\AppData\Roaming\agroute\config.toml`; `AGROUTE_USER_CONFIG` and `XDG_CONFIG_HOME` override) | `gardenia host setup --reserve-*` / `host check` | All repos for OS user |
 | User-configured tools & plugins | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` (Windows: `%APPDATA%\gardenia\config.toml`, falling back to `%USERPROFILE%\AppData\Roaming\gardenia\config.toml`; `GARDENIA_HOST_CONFIG` and `XDG_CONFIG_HOME` override) | Read by `gardenia host`, `gardenia check`, `repo init` / `render` / `check`, and `gardenia repos check` / `upgrade` | All repos for OS user |
-| [Host snippet blocks](reference.md#host-snippets) of plugins with `host_snippet = true` | **Per-Host** | `$CODEX_HOME/AGENTS.md`, `$CLAUDE_CONFIG_DIR/CLAUDE.md`, and `rules/AGENTS.md` in the installed Antigravity plugin | `gardenia host setup` / `host check` | All repos for OS user |
+| [Host snippet blocks](reference.md#host-snippets) of plugins with `host_snippet = true` | **Per-Host** | `$CODEX_HOME/AGENTS.md` (`%USERPROFILE%\.codex\AGENTS.md` on Windows), `$CLAUDE_CONFIG_DIR/CLAUDE.md` (`%USERPROFILE%\.claude\CLAUDE.md` on Windows), and `rules/AGENTS.md` in the installed Antigravity plugin | `gardenia host setup` / `host check` | All repos for OS user |
 | Checkouts of plugin releases for [the release channel](reference.md#the-release-channel) | **Per-Host** | `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<plugin>/` (Windows: `%LOCALAPPDATA%\gardenia\releases\<plugin>\`, falling back to `%USERPROFILE%\AppData\Local\gardenia\releases\<plugin>\`; absolute `XDG_DATA_HOME` overrides) | Written by `gardenia host setup`; read by `host check`, and by the clients that install from them | All Codex, Claude Code, and Antigravity sessions |
 | Installed plugin `AGENTS.snippet.md` and optional `gardenia.plugin.toml` files | **Per-Host** | Each client's installed plugin root, or a local-directory plugin source (built-in plugins fall back to copies inside `gardenia`) | Read by `repo init`, `repos upgrade`, `gardenia check`, and `repos check`; read by `repo check` / `repo render` to validate `[params]`, where host problems are never fatal | All repos using the plugin or tool |
 | Managed repository registry | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (`%APPDATA%\gardenia\repos.toml` on Windows; or `GARDENIA_REPOS_CONFIG`) | `gardenia repos` (`list`, `add`, `remove`, `scan`, `prune`) and primary `repo init` | All fleet sweeps for OS user |
@@ -154,7 +154,9 @@ leaving all other content in `AGENTS.md` alone:
 ```
 
 `tools` is the complete, ordered plugin selection, including built-ins. When omitted,
-it defaults to `["agrein", "agroute", "agcoord"]`; an explicit `tools = []` selects none.
+it defaults to `["agrein", "agroute", "agcoord"]` (or `["agrein", "agroute"]` when
+initializing, rendering, or checking an unconfigured repository on Windows); an explicit
+`tools = []` selects none.
 Choose either `agroute` or `howhard`, since `agroute` already wraps `howhard`.
 Selecting `agcoord` requires `agc` for gates and landing; omit it to run `gate` directly.
 
@@ -234,14 +236,15 @@ still times out under heavy load, it reports `reason: "timeout"` with a non-dest
 ### 3. Linked worktrees vs. primary checkouts
 
 Under the `agrein` workflow, ticket work happens in temporary linked Git worktrees
-(for example `/var/tmp/<repo>-<N>-wt`) while the primary checkout stays clean.
+(for example `/var/tmp/<repo>-<N>-wt` on POSIX or `%TEMP%\<repo>-<N>-wt` on Windows)
+while the primary checkout stays clean.
 
 - `gardenia repo init` refuses linked worktrees by default (exit code `2`) so routine
   onboarding runs in the primary checkout rather than an ephemeral ticket branch; pass
   `--allow-worktree` when intentionally updating `AGENTS.md` inside an issue worktree.
   Even with `--allow-worktree`, `repo init` automatically skips updating
   `repos.toml` (and refuses explicit `--register` with exit code `2`) so ephemeral
-  `/var/tmp` issue worktrees never pollute the host repository registry.
+  issue worktrees never pollute the host repository registry.
 - `gardenia repo check` resolves both `--git-dir` and `--git-common-dir` so it accurately
   locates the shared `.git/howhard` and `.git/agroute` stores, and any leftover `.git/agrein`
   directory, from any linked worktree.

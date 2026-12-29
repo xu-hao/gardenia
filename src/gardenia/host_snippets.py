@@ -109,6 +109,7 @@ def inspect_host_snippets(
     home: Path,
     listings: PluginListings,
     resolve: ResolveBody,
+    platform: str | None = None,
 ) -> list[SnippetTarget]:
     """Read (only) the block of each configured plugin on each client, given as name to binary path.
 
@@ -122,7 +123,7 @@ def inspect_host_snippets(
     # Two clients can share one file through a symbolic link, so a block stays while any of them wants it.
     kept: set[tuple[str, str]] = set()
     for client in SUPPORTED_CLIENTS:
-        shared = ADAPTERS[client].instructions_file(env, home)
+        shared = ADAPTERS[client].instructions_file(env, home, platform=platform)
         if shared is not None:
             kept.update((os.path.realpath(shared), spec.name) for spec in specs if wants(spec, client))
 
@@ -133,13 +134,13 @@ def inspect_host_snippets(
             break
         adapter = ADAPTERS[client]
         plugins, error = adapter.inspect_plugins(
-            binary, env=env, home=home, findings=[], specs=specs, listings=listings
+            binary, env=env, home=home, findings=[], specs=specs, listings=listings, platform=platform
         )
         for spec in specs:
             wanted = wants(spec, client)
             info = plugins.get(spec.name) or {}
             installed = bool(info.get("installed"))
-            shared = adapter.instructions_file(env, home)
+            shared = adapter.instructions_file(env, home, platform=platform)
             path = shared
             if path is None and installed:
                 path = adapter.plugin_instructions_file(info)

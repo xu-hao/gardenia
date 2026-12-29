@@ -17,7 +17,7 @@
 gardenia --version
 ```
 
-Prints `gardenia 0.8.0` and exits `0`.
+Prints `gardenia 0.9.0` and exits `0`.
 
 Running bare `gardenia` prints an onboarding overview and command cheat sheet and exits 0.
 
@@ -46,7 +46,9 @@ snippets again, so a plugin missing from the preview can supply its installed in
 Host setup creates initial reserves of 5% quota, $20 host reserve credit, and $5
 minimum remaining credit when no reserve flags were supplied. An existing config
 is preserved. The effective path is `$AGROUTE_USER_CONFIG` if set, otherwise
-`$XDG_CONFIG_HOME/agroute/config.toml` with `~/.config` as the default config home.
+`$XDG_CONFIG_HOME/agroute/config.toml` when `XDG_CONFIG_HOME` is set, `%APPDATA%\agroute\config.toml`
+(falling back to `%USERPROFILE%\AppData\Roaming\agroute\config.toml`) on Windows, or
+`~/.config/agroute/config.toml` on POSIX.
 
 For a repository without a profile, the first matching row determines the gate.
 
@@ -170,7 +172,7 @@ runs the tool's own binary.
 
 | Client | Installed plugin root |
 | --- | --- |
-| `codex` | The directory `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`) for the `<name>@<name>` entry that `codex plugin list --json --disable remote_plugin` reports (or the plain `codex plugin list --json`, when the first command exits non-zero), when it exists. The marketplace and the version must each be one path component (not empty, `.`, or `..`, and without `/` or `\`); otherwise nothing is read. A relative `CODEX_HOME` is resolved against the directory `gardenia` runs in, so the path it reports is absolute. |
+| `codex` | The directory `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`, or `%USERPROFILE%\.codex` on Windows) for the `<name>@<name>` entry that `codex plugin list --json --disable remote_plugin` reports (or the plain `codex plugin list --json`, when the first command exits non-zero), when it exists. The marketplace and the version must each be one path component (not empty, `.`, or `..`, and without `/` or `\`); otherwise nothing is read. A relative `CODEX_HOME` is resolved against the directory `gardenia` runs in, so the path it reports is absolute. |
 | `claude` | `installPath` from `claude plugin list --json`, or its `readFromFolder` when that is in gardenia's checkout of [a release](#the-release-channel). |
 | `agy` | `path` from `agy plugin list --json`. |
 
@@ -333,8 +335,10 @@ sibling `<!-- <name>:begin --> ... <!-- <name>:end -->` block per active plugin 
 | `agrein`, `agroute`, `howhard`, `agcoord` | listed in `tools` | The plugin's `AGENTS.snippet.md`, with an offline built-in fallback. |
 | `<tool>` | listed in `tools` | The tool plugin's `AGENTS.snippet.md` (no built-in fallback). |
 
-The default selection is `["agrein", "agroute", "agcoord"]`. Explicit `tools` replaces
-that list, including `tools = []`. Names must be unique, and `agroute` and `howhard`
+The default selection is `["agrein", "agroute", "agcoord"]` (or `["agrein", "agroute"]`
+when `repo init`, `repo render`, or `repo check` evaluates an unconfigured repository on
+Windows; `repo render` outside a Git repository keeps `["agrein", "agroute", "agcoord"]`).
+Explicit `tools` replaces that list, including `tools = []`. Names must be unique, and `agroute` and `howhard`
 cannot be selected together because `agroute` already wraps `howhard`. Sibling names
 follow the list order. Tool usage, CLI flags, procedures, and workflow or
 release-readiness rules (issue tracking, isolated worktrees, failing-test-first bug
@@ -460,10 +464,10 @@ gardenia host setup \
 | `--broker MODE` | `auto` (preserves active `cgroup-v2` enforced broker; installs user broker only when confirmed missing/stopped; refuses with exit `2` if broker probe times out unless `--force-broker`), `user` (refuses with exit `2` if enforced broker active or probe times out unless `--force-broker`), `enforced` (`agc host install --download` or `upgrade --download`; refuses with exit `2` if probe times out unless `--force-broker`), or `skip`. |
 | `--force-broker` | Allow `--broker user` over an active `cgroup-v2` enforced broker, or override broker mutation refusal when the `agc --json list --limit 1` probe times out. |
 | `--upgrade` | Upgrade already-installed CLIs and refresh plugins across target clients. The `agcoord` client stays on the [running broker's minor line](#agcoord-client-and-broker-release-line) unless the same run upgrades the broker. |
-| `--reserve-pct FLOAT` | Write `host_reserve_pct` (`0..100`) for `codex`, `claude`, and `agy` in `~/.config/agroute/config.toml`. |
+| `--reserve-pct FLOAT` | Write `host_reserve_pct` (`0..100`) for `codex`, `claude`, and `agy` in `~/.config/agroute/config.toml` (Windows: `%APPDATA%\agroute\config.toml`). |
 | `--host-reserve-credit FLOAT` | Write `host_reserve_credit_usd` (`>= 0`) for each agent. |
 | `--min-remaining-credit FLOAT` | Write `min_remaining_credit_usd` (`>= 0`) for each agent. |
-| `--overwrite-config` | Permit replacing an existing `~/.config/agroute/config.toml`. |
+| `--overwrite-config` | Permit replacing an existing `agroute` user `config.toml`. |
 | `--dry-run` | Return the ordered action plan without executing commands or writing files. |
 | `--json` | Emit structured JSON result including the ordered `actions` list. |
 
@@ -699,21 +703,21 @@ Gardenia reads no client's own files for its state. The table lists every other 
 | Path or command | Used for | Owner documentation | Decision |
 | --- | --- | --- | --- |
 | `GARDENIA_HOST_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/config.toml` (Windows: `%APPDATA%\gardenia\config.toml`) | Host tools and plugins | This reference (host configuration) | Kept: gardenia's own configuration |
-| `GARDENIA_REPOS_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` | Registry of managed repositories | This reference (registry schema) | Kept: gardenia's own configuration |
+| `GARDENIA_REPOS_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (Windows: `%APPDATA%\gardenia\repos.toml`) | Registry of managed repositories | This reference (registry schema) | Kept: gardenia's own configuration |
 | `AGROUTE_USER_CONFIG`, or `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml` (Windows: `%APPDATA%\agroute\config.toml`) | Host reserves: read by `host check`, written by `host setup --reserve-*` | [agroute configuration](https://github.com/xu-hao/agroute/blob/main/docs/configuration.md) | Kept |
 | `${XDG_DATA_HOME:-~/.local/share}/gardenia/releases/<plugin>/` (Windows: `%LOCALAPPDATA%\gardenia\releases\<plugin>\`) | The checkout that clients install a release from, see [the release channel](#the-release-channel). Written and read by `host setup`, read by `host check`. Its `.git/gardenia-release` holds the tag and the id of the tag's Git object. Setup also reads the marketplace files of the release there. For a [trial install](#client-interface-limitations), it makes temporary directories for the client beside the checkout, and writes and removes its own marker there to check whether the client uses them. A relative `XDG_DATA_HOME` is ignored, as the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/) asks | This reference; [Claude Code marketplace reference](https://code.claude.com/docs/en/plugins/marketplace-reference) and [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) (marketplace files) | Kept: gardenia's own |
 | `.git/gardenia-release` in the directory of an installed plugin (that directory is listed below for each client), and for Antigravity whether that directory has a `.git` | Which release a client's copy holds, for [the release channel](#the-release-channel) only | This reference. That a client copies `.git` along is not documented, see the limitations below | Kept: gardenia's own file |
 | `<git-common-dir>/gardenia/gardenia.toml` | Stealth profile of an untracked repository | [Host and repository files](host-vs-repo.md) | Kept: gardenia's own profile |
-| `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs`, or `GARDENIA_LOG_DIR` | Failure logs that `repos upgrade` writes | This reference | Kept: gardenia's own state |
-| `GARDENIA_WORKTREE_ROOT`, or `/var/tmp` (else the system temporary directory) | Gate worktrees and scratch checkouts that gardenia creates and removes | This reference | Kept: gardenia's own |
-| Repository files: `gardenia.toml`, `pyproject.toml`, `AGENTS.md`, `CLAUDE.md`, `Makefile`, `CHANGELOG.md`, `docs/requirements.txt`, `uv.lock`, `Cargo.lock`, and the optional `agrein.toml`, `agcoord.toml`, `howhard.toml`, and `agroute.toml` | Repository checks, gate inference, and the leftover `agrein.toml` report | This reference | Kept: inside the repository |
+| `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs` (Windows: `%LOCALAPPDATA%\gardenia\logs`), or `GARDENIA_LOG_DIR` | Failure logs that `repos upgrade` writes | This reference | Kept: gardenia's own state |
+| `GARDENIA_WORKTREE_ROOT`, or `/var/tmp` on POSIX (`%TEMP%` / `%TMP%` on Windows, else the system temporary directory) | Gate worktrees and scratch checkouts that gardenia creates and removes | This reference | Kept: gardenia's own |
+| Repository files: `gardenia.toml`, `pyproject.toml`, `AGENTS.md`, `CLAUDE.md`, `scripts/check.ps1`, `scripts/check.cmd`, `scripts/check.py`, `scripts/check`, `pytest.ini`, `setup.py`, `Cargo.toml`, `package.json`, `go.mod`, `Makefile`, `CHANGELOG.md`, `docs/requirements.txt`, `uv.lock`, `Cargo.lock`, and the optional `agrein.toml`, `agcoord.toml`, `howhard.toml`, and `agroute.toml` | Repository checks, gate inference, and the leftover `agrein.toml` report | This reference | Kept: inside the repository |
 | `<git-common-dir>/agrein/` (presence only) | Leftover `agrein` store report | [agrein switch guide](https://github.com/xu-hao/agrein/blob/main/docs/switch-guide.md) | Kept: reported as a deletable leftover |
 | `<git-common-dir>/howhard/` and its `payloads.sqlite3` (presence only), and the pre-4.0 `requests/*.json` and `decisions/*.json` (counted, never changed) | `repo check` local state | [agroute reference](https://github.com/xu-hao/agroute/blob/main/docs/reference.md) (`.git/howhard/`); [howhard reference](https://github.com/xu-hao/howhard/blob/main/docs/reference.md) (`payloads.sqlite3`, pre-4.0 JSON) | Kept |
 | `<git-common-dir>/howhard/store.json` | Was reported as `store_json` | Not documented by howhard | Removed (#76) |
 | `<git-common-dir>/agroute/` (presence), and `agr prices pending --json` | `repo check` local state | [agroute reference](https://github.com/xu-hao/agroute/blob/main/docs/reference.md) | Kept |
 | `~/.codex/config.toml` (`$CODEX_HOME/config.toml` when `CODEX_HOME` is set) | Was Codex's plugin state | [Codex plugins](https://developers.openai.com/plugins/build/plugins.md): the plugin browser saves on/off choices there | Removed (#76): `codex plugin list --json` is the one source of Codex plugin state |
 | `~/.codex/.tmp/marketplaces/<name>/plugin.json` | Was a Codex version fallback | Not on the [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) page | Removed (#76): `codex plugin list --json` reports each plugin's version |
-| `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`) | Finds `AGENTS.snippet.md` and `gardenia.plugin.toml` for a plugin installed in Codex | [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) (cache layout); [Codex environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables.md) (`CODEX_HOME`) | Kept |
+| `$CODEX_HOME/plugins/cache/<marketplace>/<name>/<version>/` (`CODEX_HOME` defaults to `~/.codex`, or `%USERPROFILE%\.codex` on Windows) | Finds `AGENTS.snippet.md` and `gardenia.plugin.toml` for a plugin installed in Codex | [Codex plugins](https://developers.openai.com/plugins/build/plugins.md) (cache layout); [Codex environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables.md) (`CODEX_HOME`) | Kept |
 | `codex plugin list --json --disable remote_plugin` (plain `codex plugin list --json` when that exits non-zero) | Codex's plugin state | [Codex developer commands](https://learn.chatgpt.com/docs/developer-commands.md?surface=cli) (`codex plugin`, and the global `--disable` option); [config basics](https://developers.openai.com/codex/config-basic.md) (`remote_plugin`) | Kept: the only Codex state read |
 | `claude plugin list --json`, `agy plugin list --json`, and the `readFromFolder`, `installPath`, or `path` they report | Plugin state, and the installed plugin directory for snippets | [Claude Code plugin CLI reference](https://code.claude.com/docs/en/plugins/cli-reference); [Antigravity plugins](https://antigravity.google/docs/plugins/) | Kept |
 | `agc --json host config`, `<broker> identity --json`, and `agc --json list --limit 1` | AGCoord broker state | [agcoord host configuration](https://github.com/xu-hao/agcoord/blob/main/docs/native_host.md); [agcoord broker](https://github.com/xu-hao/agcoord/blob/main/docs/native_broker.md) | Kept |
@@ -727,7 +731,7 @@ Gardenia reads no client's own files for its state. The table lists every other 
 - **Codex off `PATH`.** Codex is not inspected while `codex` is not on `PATH`, as Claude Code and Antigravity are not. Its copies are not counted, so `gardenia host setup` can remove the `agrein` CLI while an old Codex plugin still runs `agrein hook`. Put `codex` on `PATH` before setup.
 - **Codex's plugin list.** [Codex's developer commands](https://learn.chatgpt.com/docs/developer-commands.md?surface=cli) document `codex plugin list --json` with its `installed` and `available` arrays and their entry fields. Gardenia relies on `installed` (with `pluginId`, `marketplaceName`, `version`, and `enabled`; it does not need `name`) and `available` (with `marketplaceName`). Codex reports no scope, so each Codex copy is treated as user-scoped. Gardenia runs `codex plugin list --json --disable remote_plugin`: the global `--disable <FEATURE>` option on the same page switches off the `remote_plugin` feature, which [config basics](https://developers.openai.com/codex/config-basic.md) describes as "Enable the remote plugin catalog" (default `true`). With it off, Codex does not list plugins from OpenAI's remote catalog, so gardenia does not see plugins that exist only there, and the `agrein` CLI guard cannot count them. If Codex exits non-zero for the flagged command, gardenia runs `codex plugin list --json` once and uses that result; a timeout is not retried. A search of the full remote catalog in December 2026 found 25,208 entries, and none is `agrein` or another plugin that `gardenia` manages; `agrein` 0.8.0 and earlier were published only through their own Git marketplace, so this limit hides no plugin that `gardenia` manages.
 - **Codex enable remediation.** `host check` names `codex plugin add <pkg>@<pkg>`, which enables and updates the plugin from its registered marketplace (codex-cli 0.177.4 and 0.179.0). Setup leaves disabled copies alone because this command cannot preserve that state. After a failed channel switch, run setup again once the plugin is enabled.
-- **Copies of other projects.** Claude Code's [CLI reference](https://code.claude.com/docs/en/plugins/cli-reference) says that `claude plugin list --json` prints one object per installation, with the `projectPath` of a project or local one, and Claude Code 2.1.353 does so from every directory. Gardenia always reads the list from `/`. If your version lists only the copies that apply where it runs, run `claude plugin list --json` in the project that has the copy instead.
+- **Copies of other projects.** Claude Code's [CLI reference](https://code.claude.com/docs/en/plugins/cli-reference) says that `claude plugin list --json` prints one object per installation, with the `projectPath` of a project or local one, and Claude Code 2.1.353 does so from every directory. Gardenia always reads the list from `/` (or the drive root on Windows). If your version lists only the copies that apply where it runs, run `claude plugin list --json` in the project that has the copy instead.
 - **Claude Code marketplaces.** The [CLI reference](https://code.claude.com/docs/en/plugins/cli-reference) documents the `path` that `claude plugin marketplace list --json` reports for a local directory, and says that removing a marketplace uninstalls its plugins and deletes their options and data. Gardenia removes it without `--scope`, which removes it from every scope. The [loading page](https://code.claude.com/docs/en/plugins/loading) describes plugins that are read in place. `readFromFolder` names their directory from Claude Code 2.1.289 on. With an older version, gardenia reads the copy at `installPath`.
 - **Codex marketplaces.** The [plugins page](https://developers.openai.com/plugins/build/plugins.md) documents a local directory as a marketplace, with `.agents/plugins/marketplace.json` or `.claude-plugin/marketplace.json`. `codex plugin marketplace upgrade` is for Git marketplaces, and codex-cli 0.177.4 fails for a directory, so gardenia runs only `codex plugin add` for a new release. The same version lists no plugin at all while the directory of a registered marketplace is missing. It also does not list a plugin whose marketplace someone has removed. `host check` then reports the plugin as not installed, and setup installs it again, which also enables a plugin that was disabled.
 - **Copied checkouts.** Codex and Antigravity copy a checkout with its `.git` (codex-cli 0.177.4 and agy 1.6.1), which their documentation does not say. Gardenia finds `.git/gardenia-release` there, which tells releases with the same version apart, such as those of two repositories. `agy plugin list --json` does not report where a plugin comes from, so for Antigravity that file also tells which channel the copy came from. Where a client copies no `.git`, as for a plugin in a subdirectory of its repository, only versions are compared, with the limits that [the release channel](#the-release-channel) names.
@@ -813,8 +817,10 @@ Reports:
   never inspects tool-owned keys. Both a `CLAUDE.md -> AGENTS.md` symlink (`symlink_to_agents`)
   and a single-line `@AGENTS.md` regular file (`import_file`) pass cleanly. A regular file
   containing bare `AGENTS.md` (`git_symlink_placeholder`, materialized by Git when
-  `core.symlinks = false`) raises a `warning` recommending Windows Developer Mode with
-  `git config core.symlinks true` and re-checkout, or `gardenia repo init --force-claude-symlink`.
+  `core.symlinks = false`) raises a `warning` when `claude_symlink = true` outside stealth mode
+  (recommending Windows Developer Mode with `git config core.symlinks true` and re-checkout, or
+  `gardenia repo init --force-claude-symlink`); when `claude_symlink = false` or under a stealth
+  profile, `status: "git_symlink_placeholder"` is still reported without emitting a warning.
 - `repo.local_state`: `git_dir`, `git_common_dir`, `howhard_store` (directory presence,
   `payloads.sqlite3`, and non-destructive counts of legacy loose `requests/*.json` /
   `decisions/*.json`, see [files gardenia reads](#files-gardenia-reads)), and `agroute_store`
@@ -847,9 +853,9 @@ Shared profile options:
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--repo PATH` | current Git top-level | Target Git repository (`repo render` also works outside a Git repo using defaults when `--repo` is omitted). |
-| `--gate CMD` | `bash scripts/check` | Full validation command for checks and landing. |
+| `--gate CMD` | profile `gate`, or `bash scripts/check` (detected native gate for unconfigured repos on Windows) | Full validation command for checks and landing. |
 | `--claude-symlink` / `--no-claude-symlink` | enabled | Manage `CLAUDE.md -> AGENTS.md` (falls back to a tracked single-line `@AGENTS.md` import file when symlink creation is denied on Windows). |
-| `--tools NAMES` | profile `tools`, or `agrein,agroute,agcoord` | Replace the complete plugin list. Comma-separated or repeatable; preserves order and deduplicates flag entries. |
+| `--tools NAMES` | profile `tools`, or `agrein,agroute,agcoord` (`agrein,agroute` for unconfigured repos on Windows) | Replace the complete plugin list. Comma-separated or repeatable; preserves order and deduplicates flag entries. |
 | `--tool NAME` | no additions | Add a plugin to the current or `--tools` list. Repeatable; existing names are not duplicated. |
 | `--no-tools` | off | Select an empty list. Cannot be combined with `--tool` or `--tools`. |
 | `--param PLUGIN.KEY=VALUE` | profile `[params]` | Set one [plugin parameter](#typed-plugin-parameters). Repeatable; merges over the profile per key. Add `--save-config` or `--stealth` to persist it. |
@@ -1148,7 +1154,7 @@ via a sibling temporary file plus `os.replace`. Malformed TOML, unknown keys, wr
 ```json
 {
   "format": "gardenia-check-v1",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "ok": true,
   "strict": false,
   "host": {

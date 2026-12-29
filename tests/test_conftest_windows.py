@@ -246,13 +246,13 @@ def test_install_agcoord_pair_broker_and_installer_removal_and_replacement(tmp_p
     assert shutil.which("uv", path=env["PATH"]) is not None
     assert shutil.which("pipx", path=env["PATH"]) is not None
 
-    # Re-installing with only uv removes pipx (including .cmd/.py on Windows) and replaces uv.
+    # Re-installing with only uv removes pipx (including .cmd/.py on Windows) and replaces uv with the new latest_ver.
     install_agcoord_pair(
         bin_dir,
         base,
         client_ver="0.14.0",
         broker_ver="0.14.2",
-        latest_ver="0.15.0",
+        latest_ver="0.16.0",
         installers=("uv",),
         log_path=log_path,
     )
@@ -264,5 +264,5 @@ def test_install_agcoord_pair_broker_and_installer_removal_and_replacement(tmp_p
     uv_bin = shutil.which("uv", path=env["PATH"])
     assert uv_bin is not None
     subprocess.run([uv_bin, "tool", "upgrade", "agcoord"], cwd=base, env=env, capture_output=True, text=True, check=True)
-    assert version_file.read_text(encoding="utf-8").strip() == "0.15.0"
+    assert version_file.read_text(encoding="utf-8").strip() == "0.16.0"
     assert logged_calls(log_path, "uv") == [["tool", "upgrade", "agcoord"]]

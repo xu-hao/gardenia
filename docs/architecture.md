@@ -116,9 +116,11 @@ synchronizes, and audits the environment around that loop:
 
 - **Workstation (`gardenia host`)** — `gardenia host setup` and `gardenia host check`
   ensure `howhard` (`>= 7.3.3`), `agr` (`>= 0.18.1`), `agc` (`>= 0.10.0` on Linux),
-  `portula` (`>= 0.4.0` on Linux, where it also needs `tmux`), the
+  `portula` (`>= 0.4.0` on Linux and Windows, where `host check` also verifies `tmux` on
+  Linux and native `zellij >= 0.44.0` on Windows), the
   Linux `agc` broker (preserving active `cgroup-v2` enforcement), user-scoped client
-  plugins (`codex`, `claude`, `agy`), and `~/.config/agroute/config.toml` reserves are
+  plugins (`codex`, `claude`, `agy`), and `agroute` reserve configuration
+  (`~/.config/agroute/config.toml` on POSIX, `%APPDATA%\agroute\config.toml` on Windows) are
   installed and version-aligned. `agrein` is a plugin only, so no CLI is expected for it, and
   a leftover `agrein` CLI is removed once no client's installed agrein plugin still runs it.
 - **Repository (`gardenia repo`)** — `gardenia repo init` and `gardenia repo check`
@@ -128,16 +130,18 @@ synchronizes, and audits the environment around that loop:
   documentation-only exemption, the direct gate fallback when `agcoord` is absent, and
   public-repository privacy — from `gardenia.toml` or `[tool.gardenia]`), stamp one
   sibling block per active plugin
-  from its `AGENTS.snippet.md` (`agrein`, the `routing` plugin, and `agcoord`), filling in
-  any [typed plugin parameters](reference.md#typed-plugin-parameters), maintain
-  `CLAUDE.md -> AGENTS.md`, validate optional `{howhard,agroute,agcoord}.toml`
+  from its `AGENTS.snippet.md` (`agrein`, the routing plugin, and `agcoord` on Linux — or
+  `agrein` and `agroute` by default for new Windows repositories without a saved profile),
+  filling in any [typed plugin parameters](reference.md#typed-plugin-parameters), maintain
+  `CLAUDE.md -> AGENTS.md` (falling back to a tracked single-line `@AGENTS.md` import file
+  when symlink creation is denied on Windows), validate optional `{howhard,agroute,agcoord}.toml`
   syntax, inspect `<git-common-dir>/{howhard,agroute}/` read-only, and report a leftover
   `agrein.toml` or `<git-common-dir>/agrein/` as deletable without deleting it.
 - **Workstation fleet (`gardenia repos` & `gardenia check`)** — `gardenia check` reports
   host and repository findings together with `"scope": "host"` or `"scope": "repo"`, while
   `gardenia repos` (`scan`, `list`, `check`, `upgrade`) audits all registered primary
   checkouts and validates policy or dependency upgrades inside disposable `/var/tmp`
-  worktrees without touching any primary checkout. See [Host vs. repository
+  (POSIX) or `%TEMP%` (Windows) worktrees without touching any primary checkout. See [Host vs. repository
   boundary](host-vs-repo.md) and the [CLI and schema reference](reference.md) for every
   file path and flag.
 

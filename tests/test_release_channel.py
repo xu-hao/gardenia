@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import sys
 import tempfile
 from typing import Any, Callable
 from unittest import mock
 
 import pytest
+
+from gardenia.models import rmtree_force
 
 from release_host import (
     CLAUDE_FILE,
@@ -400,7 +404,7 @@ def test_opting_in_new_releases_and_opting_out(new_host: NewHost, client: str, e
     assert (host.content, [item["message"] for item in host.check()["findings"]]) == ("main", warnings)
 
     # Without the checkout, which no client uses now, the host is like one that never opted in.
-    shutil.rmtree(host.checkout)
+    rmtree_force(host.checkout)
     host.setup()
     assert (host.code, host.changes, {directory for _, directory in host.plugin_directories}) == (0, [], {"/"})
     assert not any("marketplace" in line for line in host.log)
@@ -466,7 +470,7 @@ def test_any_other_marketplace_is_an_ordinary_source(new_host: NewHost, client: 
         source = str(host.root) + source
         shutil.copytree(host.repository, source)
         (host.checkout).mkdir(parents=True)  # The client's marketplaces are read even without the setting.
-    host.by_hand(f"{ADD[client]} {source}")
+    host.by_hand(f"{ADD[client]} {shlex.quote(source)}")
     if installed:
         host.by_hand(INSTALL[client][0])
         before = (host.registered, host.content)
@@ -487,8 +491,18 @@ def test_any_other_marketplace_is_an_ordinary_source(new_host: NewHost, client: 
 def test_another_repository_is_a_refresh_even_with_the_same_version(new_host: NewHost, client: str) -> None:
     host = on_release(new_host(client))
     first = "https://git.example.com/team/demo.git"
-    for path, name in (("git.example.com/team/demo", "a-"), ("git.example.com/team/Demo", "b-"), ("port-8443/team/Demo", "c-")):
-        make_repository(host.root / f"git/{path}.git", "v0.10.0", prefix=name)
+    make_repository(host.root / "git/git.example.com/team/demo.git", "v0.10.0", prefix="a-")
+    upper_repo = host.root / "git/git.example.com/team/Demo.git"
+    if upper_repo.exists():
+        upper_repo = host.root / "git/git.example.com-case/team/Demo.git"
+        gitconfig = host.home / ".gitconfig"
+        gitconfig.write_text(
+            gitconfig.read_text(encoding="utf-8")
+            + f'[url "{upper_repo.as_uri()}"]\n  insteadOf = https://git.example.com/team/Demo.git\n',
+            encoding="utf-8",
+        )
+    make_repository(upper_repo, "v0.10.0", prefix="b-")
+    make_repository(host.root / "git/port-8443/team/Demo.git", "v0.10.0", prefix="c-")
 
     for source, content in (
         (first, "a-v0.10.0"),
@@ -520,7 +534,9 @@ def test_a_tag_that_was_moved_is_a_refresh(new_host: NewHost, client: str) -> No
 @pytest.mark.parametrize("client", CLIENTS)
 def test_the_same_release_at_another_address_is_nothing_new(new_host: NewHost, client: str, source: str) -> None:
     host = on_release(new_host(client))
-    (host.root / "git/github.com/Example-Owner").symlink_to("example-owner")
+    owner_alias = host.root / "git/github.com/Example-Owner"
+    if not owner_alias.exists():
+        owner_alias.symlink_to("example-owner", target_is_directory=True)
     shutil.copytree(host.repository, host.root / "git/git.example.com/mirror/demo.git")
     host.configure("release", f'source = "{source}"')
 
@@ -533,7 +549,7 @@ def test_the_same_release_at_another_address_is_nothing_new(new_host: NewHost, c
 @pytest.mark.parametrize("client", CLIENTS)
 def test_a_plugin_in_a_folder_of_its_repository(new_host: NewHost, client: str) -> None:
     host = new_host(client)
-    shutil.rmtree(host.repository)
+    rmtree_force(host.repository)
     make_repository(host.repository, "v0.9.0", "v0.10.0", folder="plugins/demo")
     on_default_branch(host)
 
@@ -561,7 +577,7 @@ def test_the_object_format_of_a_source_can_differ_from_the_one_of_new_repositori
     new_host: NewHost, monkeypatch: pytest.MonkeyPatch, source: str, default: str
 ) -> None:
     host = new_host()
-    shutil.rmtree(host.repository)
+    rmtree_force(host.repository)
     monkeypatch.setenv("GIT_DEFAULT_HASH", source)
     make_repository(host.repository, "v0.10.0")
     host.env["GIT_DEFAULT_HASH"] = default
@@ -712,7 +728,7 @@ def test_a_release_that_cannot_be_fetched_leaves_the_old_copy(new_host: NewHost,
     else:
         host.checkout.parent.parent.mkdir(parents=True)
         host.checkout.parent.touch()
-        reason = f"release v0.10.0 of {URL} could not be put in {host.checkout} ([Errno 17] File exists"
+        reason = f"release v0.10.0 of {URL} could not be put in {host.checkout} ("
 
     actions = host.setup()
 
@@ -722,6 +738,11 @@ def test_a_release_that_cannot_be_fetched_leaves_the_old_copy(new_host: NewHost,
         (f"{client}:demo", "skip", None),
     ]
     assert actions[-1]["description"].startswith(f"Skipping {client}:demo: {reason}")
+    if problem == "file in the way":
+        assert any(
+            token in actions[-1]["description"]
+            for token in ("[Errno 17] File exists", "[WinError 183]", "file already exists")
+        )
     assert actions[-1]["description"].endswith("Nothing was changed for it. Once that is fixed, run: gardenia host setup")
 
 
@@ -882,7 +903,7 @@ def test_a_release_has_to_serve_every_client_that_gets_the_plugin(new_host: NewH
 def test_a_marketplace_file_that_cannot_be_looked_up_is_missing(new_host: NewHost) -> None:
     host = new_host("codex")
     commit(host.repository, "0.11.0", "v0.11.0", folder="plugins/demo", files={CLAUDE_FILE: None})
-    (host.repository / CLAUDE_FILE).symlink_to("x" * 300)
+    (host.repository / CLAUDE_FILE).symlink_to("x" * (180 if sys.platform == "win32" else 300))
     git(host.repository, "add", "-A")
     git(host.repository, "commit", "-qm", "a link to a name that is too long")
     git(host.repository, "tag", "v0.11.0")
@@ -956,7 +977,7 @@ def test_a_release_can_depend_on_a_plugin_that_only_the_user_has(new_host: NewHo
     other = host.root / "other" / CLAUDE_FILE
     other.parent.mkdir(parents=True)
     other.write_text(json.dumps(marketplace("./", name="other", plugin="helper")), encoding="utf-8")
-    host.by_hand(f"claude plugin marketplace add {host.root / 'other'}")
+    host.by_hand(f"claude plugin marketplace add {shlex.quote(str(host.root / 'other'))}")
     publish(host, {CLAUDE_FILE: entry(dependencies=[needed])})
 
     host.setup()
@@ -969,7 +990,7 @@ def test_a_release_can_depend_on_a_plugin_that_only_the_user_has(new_host: NewHo
 def test_the_default_branch_is_read_before_a_release_is_removed(new_host: NewHost, client: str, local: bool) -> None:
     host = on_release(new_host(client))
     path = host.root / "plugin"
-    host.configure("release" if local else None, f'source = "{path}"' if local else f'source = "{SOURCE}"')
+    host.configure("release" if local else None, f"source = {json.dumps(str(path))}" if local else f'source = "{SOURCE}"')
     host.faults["git ls-remote"] = 3
 
     action = host.setup()[-1]
@@ -1213,7 +1234,7 @@ def test_setup_keeps_a_disabled_plugin_disabled(new_host: NewHost, client: str, 
     actions = host.setup(*arguments)
     assert host.code == 0, host.err
     assert host.copy["enabled"] is False
-    commands = [host.plain(" ".join(action["command"])) for action in actions if action["kind"] == "command"]
+    commands = [host.plain(shlex.join(action["command"])) for action in actions if action["kind"] == "command"]
     if client == "codex" or not refresh:
         skips = [action for action in actions if action["component"] == f"{client}:demo"]
         assert len(skips) == 1 and skips[0]["kind"] == "skip"
@@ -1338,7 +1359,7 @@ def test_transitive_external_dependency_is_not_tried_in_empty_home(new_host: New
     other = host.root / "other" / CLAUDE_FILE
     other.parent.mkdir(parents=True)
     other.write_text(json.dumps(marketplace("./", name="other", plugin="helper")), encoding="utf-8")
-    host.by_hand(f"claude plugin marketplace add {host.root / 'other'}")
+    host.by_hand(f"claude plugin marketplace add {shlex.quote(str(host.root / 'other'))}")
     catalog = entry(dependencies=["mid"])
     catalog["plugins"].append({"name": "mid", "source": "./plugins/demo", "dependencies": ["helper@other"]})
     publish(host, {CLAUDE_FILE: catalog})

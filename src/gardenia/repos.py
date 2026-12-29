@@ -38,12 +38,16 @@ from gardenia.models import (
     compute_ok,
     config_root,
     expand_user_path,
+    get_env_var,
     is_finite_number,
     is_windows,
     quote_cmd_arg,
+    rmtree_force,
     run_cmd,
+    run_subprocess_bounded,
     state_root,
     temp_root,
+    which_executable,
 )
 from gardenia.repo import (
     BUILTIN_SIBLING_TOOLS,
@@ -87,7 +91,7 @@ def effective_repos_config_path(
     """Resolve the host repository registry file path from environment variables."""
 
     effective_env = _effective_env(env)
-    override = effective_env.get("GARDENIA_REPOS_CONFIG")
+    override = get_env_var(effective_env, "GARDENIA_REPOS_CONFIG", platform=platform)
     if override and override.strip():
         return expand_user_path(override.strip(), effective_env, platform=platform)
     return config_root(effective_env, platform=platform) / "gardenia" / "repos.toml"
@@ -104,7 +108,7 @@ def effective_worktree_root(
     effective_env = _effective_env(env)
     if worktree_root is not None:
         return expand_user_path(os.fspath(worktree_root), effective_env, platform=platform).resolve()
-    override = effective_env.get("GARDENIA_WORKTREE_ROOT")
+    override = get_env_var(effective_env, "GARDENIA_WORKTREE_ROOT", platform=platform)
     if override and override.strip():
         return expand_user_path(override.strip(), effective_env, platform=platform).resolve()
     return temp_root(effective_env, platform=platform)
@@ -121,7 +125,7 @@ def effective_log_dir(
     effective_env = _effective_env(env)
     if log_dir is not None:
         return expand_user_path(os.fspath(log_dir), effective_env, platform=platform).resolve()
-    override = effective_env.get("GARDENIA_LOG_DIR")
+    override = get_env_var(effective_env, "GARDENIA_LOG_DIR", platform=platform)
     if override and override.strip():
         return expand_user_path(override.strip(), effective_env, platform=platform).resolve()
     return state_root(effective_env, platform=platform) / "gardenia" / "logs"
@@ -135,10 +139,14 @@ def _canonicalize_repos(repos: Sequence[str | os.PathLike[str]]) -> list[str]:
     return sorted({_canonicalize_path_str(p) for p in repos})
 
 
-def load_repos_registry(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def load_repos_registry(
+    env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+) -> dict[str, Any]:
     """Load and validate ``repos.toml`` from the host config path."""
 
-    path = effective_repos_config_path(env)
+    path = effective_repos_config_path(env, platform=platform)
     if not path.exists():
         return {
             "path": str(path),
@@ -207,10 +215,11 @@ def save_repos_registry(
     repos: Sequence[str | os.PathLike[str]],
     *,
     env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Atomically write canonical sorted ``repos.toml`` via sibling temp file + ``os.replace``."""
 
-    path = effective_repos_config_path(env)
+    path = effective_repos_config_path(env, platform=platform)
     canonical = _canonicalize_repos(repos)
     content = render_repos_registry_toml(canonical)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -863,7 +872,9 @@ def _agc_worker_args(checkout: Path, gate: str) -> list[str]:
     return [*AGC_FALLBACK_ARGS, "--", "bash", "-lc", gate]
 
 
-def _should_use_agc(profile: RepoProfile, *, env: Mapping[str, str]) -> tuple[bool, str | None]:
+def _should_use_agc(
+    profile: RepoProfile, *, env: Mapping[str, str], platform: str | None = None
+) -> tuple[bool, str | None]:
     """Determine whether to route gate/land commands through ``agc``.
 
     Returns ``(use_agc, error_message_or_none)``.
@@ -871,7 +882,7 @@ def _should_use_agc(profile: RepoProfile, *, env: Mapping[str, str]) -> tuple[bo
 
     if "agcoord" not in profile.tools:
         return False, None
-    if shutil.which("agc", path=env.get("PATH")) is None:
+    if which_executable("agc", env, platform=platform) is None:
         return False, "Repository tools include 'agcoord', but 'agc' was not found on PATH."
     return True, None
 
@@ -1322,14 +1333,12 @@ def _run_windows_native_gate(
         run_kwargs["executable"] = comspec
 
     try:
-        completed = subprocess.run(
+        completed = run_subprocess_bounded(
             cmdline,
             cwd=cwd,
             env=effective_env,
-            capture_output=True,
-            text=True,
             timeout=timeout,
-            check=False,
+            subproc_run=subprocess.run,
             **run_kwargs,
         )
     except FileNotFoundError as exc:
@@ -1605,13 +1614,14 @@ def _file_or_reuse_failure_issue(
     log_path: Path,
     log_excerpt: str,
     env: Mapping[str, str],
+    platform: str | None = None,
 ) -> tuple[str | None, int | None, bool | None, str | None]:
     """Create or reuse an open GitHub issue for a failed upgrade sweep.
 
     Returns ``(issue_url, issue_number, issue_created, error_or_none)``.
     """
 
-    gh_bin = shutil.which("gh", path=env.get("PATH"))
+    gh_bin = which_executable("gh", env, platform=platform)
     if gh_bin is None:
         return None, None, None, "'gh' CLI was not found on PATH; skipped filing GitHub issue."
 
@@ -1875,7 +1885,9 @@ def _execute_single_repo_upgrade(
         # 1. Optional policy sync inside isolated worktree (never registering temp worktree).
         if sync_policy:
             try:
-                sync_res = init_repo(repo_path=wt_dir, allow_worktree=True, register=False, env=env)
+                sync_res = init_repo(
+                    repo_path=wt_dir, allow_worktree=True, register=False, env=env, platform=platform
+                )
             except GardeniaError as exc:
                 return _error_result(str(repo_root), f"Policy sync failed: {exc.message}", base_ref=base_ref)
             upgrade_actions.append("sync_policy")
@@ -1905,7 +1917,7 @@ def _execute_single_repo_upgrade(
 
         # 3. Optional lockfile / dependency upgrades.
         gate_env = dict(env)
-        uv_bin = shutil.which("uv", path=gate_env.get("PATH"))
+        uv_bin = which_executable("uv", gate_env, platform=platform)
         try:
             dependency_packages, host_tool_packages = _split_host_tool_packages(
                 packages,
@@ -1921,7 +1933,7 @@ def _execute_single_repo_upgrade(
             upgrade_actions.extend(f"skip_dependency_upgrade:{name}:host-tool" for name in host_tool_packages)
 
         if upgrade_dependencies:
-            cargo_bin = shutil.which("cargo", path=gate_env.get("PATH"))
+            cargo_bin = which_executable("cargo", gate_env, platform=platform)
 
             if (wt_dir / "uv.lock").is_file() and uv_bin:
                 uv_cmd = [uv_bin, "lock"]
@@ -2007,7 +2019,7 @@ def _execute_single_repo_upgrade(
                     )
 
             # Decide agcoord policy for profile.gate.
-            use_agc, agc_err = _should_use_agc(profile, env=gate_env)
+            use_agc, agc_err = _should_use_agc(profile, env=gate_env, platform=platform)
             if agc_err:
                 return _error_result(
                     str(repo_root),
@@ -2110,6 +2122,7 @@ def _execute_single_repo_upgrade(
                         log_path=log_path,
                         log_excerpt=log_excerpt,
                         env=env,
+                        platform=platform,
                     )
 
                 return {
@@ -2190,7 +2203,7 @@ def _execute_single_repo_upgrade(
                 upgrade_actions=upgrade_actions,
             )
 
-        gh_bin = shutil.which("gh", path=env.get("PATH"))
+        gh_bin = which_executable("gh", env, platform=platform)
         if gh_bin is None:
             return _error_result(
                 str(repo_root),
@@ -2367,7 +2380,7 @@ def _execute_single_repo_upgrade(
                 timeout=DEFAULT_TIMEOUT_SECONDS,
                 env=env,
             )
-        shutil.rmtree(scratch_dir, ignore_errors=True)
+        rmtree_force(scratch_dir)
 
 
 def upgrade_repos(

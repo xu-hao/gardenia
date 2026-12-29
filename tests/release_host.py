@@ -25,6 +25,7 @@ from unittest import mock
 from conftest import make_isolated_env
 
 from gardenia import cli, releases
+from gardenia.models import rmtree_force
 
 CLIENTS = ("codex", "claude", "agy")
 SOURCE = "example-owner/demo"
@@ -36,6 +37,7 @@ STATE = {"claude": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR"), "codex
 
 # Building the parser takes longer than most runs here.
 _parser = functools.cache(cli.build_parser)
+_REAL_GIT = shutil.which("git") or "git"
 
 
 class Refused(Exception):
@@ -45,7 +47,13 @@ class Refused(Exception):
 def git(repository: Path, *arguments: str) -> None:
     identity = {f"GIT_{who}_{what}": "test@example.com" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}
     env = {**os.environ, **identity, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    subprocess.run(["git", *arguments], cwd=repository, env=env, check=True, capture_output=True)
+    subprocess.run(
+        [_REAL_GIT, "-c", "core.symlinks=true", "-c", "core.longpaths=true", *arguments],
+        cwd=repository,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
 
 
 def marketplace(source: Any, *, name: str = "demo", plugin: str = "demo", **further: Any) -> dict[str, Any]:
@@ -105,6 +113,7 @@ class ReleaseHost:
 
     def __init__(self, root: Path, repository: Path, client: str = "claude", *, channel: str | None = "release") -> None:
         self.root, self.client = root, client
+        self._real_git = shutil.which("git") or "git"
         self.env, self.home, self.bin = make_isolated_env(root)
         self.env["XDG_DATA_HOME"] = str(root / "data")
         # The plugin that the test looks at.
@@ -112,12 +121,16 @@ class ReleaseHost:
         self.cwd = root / "project"
         self.cwd.mkdir()
         self.repository = root / "git/github.com/example-owner/demo.git"
-        shutil.copytree(repository, self.repository)
+        shutil.copytree(repository, self.repository, symlinks=True)
+        github_uri = (root / "git/github.com").as_uri() + "/"
+        example_uri = (root / "git/git.example.com").as_uri() + "/"
+        port_uri = (root / "git/port-8443").as_uri() + "/"
         (self.home / ".gitconfig").write_text(
-            f'[url "file://{root}/git/github.com/"]\n  insteadOf = https://github.com/\n'
-            + f'[url "file://{root}/git/git.example.com/"]\n  insteadOf = https://git.example.com/\n'
+            "[core]\n  symlinks = true\n  longpaths = true\n"
+            + f'[url "{github_uri}"]\n  insteadOf = https://github.com/\n'
+            + f'[url "{example_uri}"]\n  insteadOf = https://git.example.com/\n'
             + "  insteadOf = git@git.example.com:\n  insteadOf = ssh://git@git.example.com/\n"
-            + f'[url "file://{root}/git/port-8443/"]\n  insteadOf = https://git.example.com:8443/\n',
+            + f'[url "{port_uri}"]\n  insteadOf = https://git.example.com:8443/\n',
             encoding="utf-8",
         )
         self.clis = {"howhard": "7.3.3", "agr": "0.18.1"}
@@ -209,7 +222,7 @@ class ReleaseHost:
 
     def plain(self, line: str) -> str:
         words = ["<checkout>" if word == str(self.checkout) else word for word in shlex.split(line)]
-        return " ".join("<clone>" if word.endswith("/repo") else word for word in words)
+        return " ".join("<clone>" if word.endswith(("/repo", "\\repo")) else word for word in words)
 
     # Running gardenia.
 
@@ -258,14 +271,22 @@ class ReleaseHost:
     def _run(self, argv: list[str], *, cwd: str | None, env: dict[str, str], **options: Any) -> subprocess.CompletedProcess[str]:
         name, arguments = os.path.basename(argv[0]), argv[1:]
         line = shlex.join([name, *arguments])
+        unquoted_line = " ".join([name, *arguments])
         client = self._client_in(name, env, Path(cwd or os.getcwd()))
-        fault = next((start for start, times in client.faults.items() if line.startswith(start) and times > 0), None)
+        fault = next(
+            (
+                start
+                for start, times in client.faults.items()
+                if (line.startswith(start) or unquoted_line.startswith(start)) and times > 0
+            ),
+            None,
+        )
         if fault is not None:
             client.faults[fault] -= 1
         if name == "git":
             self.git_log.append(line)
             if fault is None:
-                return subprocess.run(argv, cwd=cwd, env=env, **options)
+                return subprocess.run([self._real_git, *arguments], cwd=cwd, env=env, **options)
         else:
             client.log.append(line)
             if arguments[:1] == ["plugin"]:
@@ -275,7 +296,7 @@ class ReleaseHost:
             client.client_homes.update(os.path.join(cwd or os.getcwd(), home) for home in homes)
         if fault is not None:
             return subprocess.CompletedProcess(argv, 1, "", "the test made this command fail\n")
-        if shutil.which(name, path=self.env["PATH"]) is None:
+        if not (self.bin / name).is_file() and shutil.which(name, path=self.env["PATH"]) is None:
             raise FileNotFoundError(name)
         try:
             answer = getattr(client, f"_{name}", self._linked_cli)
@@ -330,21 +351,22 @@ class ReleaseHost:
         """The marketplace file that the client reads in a directory. It fails on a directory without one."""
 
         names = (CLAUDE_FILE,) if self.client == "claude" else (CODEX_FILE, CLAUDE_FILE)
-        found = next((directory / name for name in names if (directory / name).is_file()), None)
-        if found is None:
+        found_rel = next((name for name in names if (directory / name).is_file()), None)
+        if found_rel is None:
             raise Refused(f"no marketplace file in {directory}")
+        found = directory / found_rel
         catalog = json.loads(found.read_text(encoding="utf-8"))
         if self.client == "claude":
             owner = catalog.get("owner")
             named = isinstance(owner, dict) and isinstance(owner.get("name"), str) and owner["name"] != ""
             if not named or not isinstance(owner.get("email", ""), str):
-                raise Refused(f"Invalid schema: {found} owner: Invalid input")
+                raise Refused(f"Invalid schema: {directory}/{found_rel} owner: Invalid input")
         return catalog
 
     def _clone(self, source: str, ref: str | None = None) -> Path:
         target = self.root / "clones" / str(len(list((self.root / "clones").glob("*"))))
         url = f"https://github.com/{source}" if source.count("/") == 1 and ":" not in source else source
-        command = ["git", "clone", "-q", *(["--branch", ref] if ref else []), url, str(target)]
+        command = [self._real_git, "clone", "-q", *(["--branch", ref] if ref else []), url, str(target)]
         done = subprocess.run(command, env=self.env, capture_output=True, text=True, check=False)
         if done.returncode:
             raise Refused(done.stderr)
@@ -352,7 +374,7 @@ class ReleaseHost:
 
     def _add_marketplace(self, source: str) -> None:
         address, _, ref = source.partition("@") if source.count("/") == 1 and not source.startswith("git@") else (source, "", "")
-        directory = Path(source) if source.startswith("/") else self._clone(address, ref or None)
+        directory = Path(source) if os.path.isabs(source) else self._clone(address, ref or None)
         name = self._catalog(directory)["name"]
         known = self.marketplaces.get(name)
         if known is not None and known["source"] != source:
@@ -393,7 +415,7 @@ class ReleaseHost:
         """The directory that the client loads a plugin from. Claude Code reads a local marketplace in place."""
 
         known = self.marketplaces.get(copy["id"].partition("@")[2])
-        if self.client == "claude" and known is not None and known["source"].startswith("/"):
+        if self.client == "claude" and known is not None and os.path.isabs(known["source"]):
             return self._offered(copy["id"])
         return copy["path"]
 
@@ -405,7 +427,7 @@ class ReleaseHost:
         version = manifest["version"] if isinstance(manifest, dict) else "unknown"
         path = self.home / ".codex/plugins/cache" / marketplace_name / name / version
         if not (update and path.exists()):
-            shutil.rmtree(path, ignore_errors=True)
+            rmtree_force(path)
             shutil.copytree(files, path, symlinks=True)
         self.copies = [copy for copy in self.copies if (copy["id"], copy["scope"]) != (identifier, "user")]
         self.copies.append({"id": identifier, "scope": "user", "version": version, "enabled": enabled, "path": path})
@@ -446,7 +468,7 @@ class ReleaseHost:
             case ["plugin", "marketplace", "list", "--json"]:
                 return json.dumps([
                     {"name": name, "source": "directory", "path": known["source"]}
-                    if known["source"].startswith("/")
+                    if os.path.isabs(known["source"])
                     else {"name": name, "source": "github", "repo": known["source"]}
                     for name, known in self.marketplaces.items()
                 ])
@@ -454,7 +476,7 @@ class ReleaseHost:
                 self._add_marketplace(source)
             case ["plugin", "marketplace", "update", name]:
                 known = self._marketplace(name)
-                if not known["source"].startswith("/"):
+                if not os.path.isabs(known["source"]):
                     known["directory"] = self._clone(known["source"])
                 self._catalog(known["directory"])
             case ["plugin", "marketplace", "remove", name]:
@@ -492,7 +514,7 @@ class ReleaseHost:
             for known in self.marketplaces.values():
                 self._catalog(known["directory"])  # One broken marketplace breaks every other command.
         sources = {
-            name: {"sourceType": "local" if known["source"].startswith("/") else "git", "source": known["source"]}
+            name: {"sourceType": "local" if os.path.isabs(known["source"]) else "git", "source": known["source"]}
             for name, known in self.marketplaces.items()
         }
         match arguments:
@@ -511,7 +533,7 @@ class ReleaseHost:
                 self._add_marketplace(source)
             case ["plugin", "marketplace", "upgrade", name]:
                 known = self._marketplace(name)
-                if known["source"].startswith("/"):
+                if os.path.isabs(known["source"]):
                     raise Refused(f"marketplace '{name}' is not configured as a Git marketplace")
                 known["directory"] = self._clone(known["source"])
             case ["plugin", "marketplace", "remove", name]:
@@ -538,7 +560,7 @@ class ReleaseHost:
                     for copy in self.copies
                 ])
             case ["plugin", "install", source]:
-                directory = Path(source) if source.startswith("/") else self._clone(source)
+                directory = Path(source) if os.path.isabs(source) else self._clone(source)
                 # A plugin at the root is copied with the .git directory, and one in a folder of plugins without it.
                 files = directory if (directory / "CONTENT").exists() else directory / "plugins/demo"
                 if not (files / "CONTENT").exists():
