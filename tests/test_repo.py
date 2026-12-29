@@ -880,7 +880,7 @@ def test_repo_check_claude_md_import_file_placeholder_and_unrelated_diagnostics(
     assert stealth_ph["repo"]["tracked"]["claude_md"]["status"] == "git_symlink_placeholder"
 
     # Restore claude_symlink = true for remaining checks.
-    (repo / "gardenia.toml").write_text("claude_symlink = true\n", encoding="utf-8")
+    toml_path.write_text(toml_text, encoding="utf-8")
 
     # 4. Unrelated regular file emits warning.
     claude_path.write_text("unrelated instructions\n", encoding="utf-8")
