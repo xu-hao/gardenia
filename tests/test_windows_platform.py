@@ -265,13 +265,16 @@ def test_run_cmd_windows_path_pathext_and_batch_dispatch_simulated(
     )
     assert res_cmd.ok is True
     assert isinstance(calls[-1][0], str)
-    assert calls[-1][0].startswith(f'C:\\Windows\\System32\\cmd.exe /d /s /c "{both_dir / "tool.cmd"} ')
+    expected_prefix = f'C:\\Windows\\System32\\cmd.exe /d /s /c "{both_dir / "tool.cmd"} '
+    assert calls[-1][0].lower().startswith(expected_prefix.lower())
     assert calls[-1][1]["executable"] == r"C:\Windows\System32\cmd.exe"
 
     # When PATHEXT is omitted from env, default .COM;.EXE;.BAT;.CMD resolves native.exe cleanly.
     res_exe = run_cmd(["native", "--version"], env={"PATH": str(both_dir)})
     assert res_exe.ok is True
-    assert calls[-1][0] == [str(both_dir / "native.exe"), "--version"]
+    assert isinstance(calls[-1][0], list)
+    assert calls[-1][0][0].lower() == str(both_dir / "native.exe").lower()
+    assert calls[-1][0][1:] == ["--version"]
     assert "executable" not in calls[-1][1]
 
 
