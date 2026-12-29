@@ -1129,6 +1129,22 @@ def _build_pyproject_install_args(wt_dir: Path, *, upgrade: bool = True) -> list
     return ["--upgrade", *args] if upgrade else args
 
 
+def _pop_windows_env_var(env: dict[str, str], canonical: str) -> str | None:
+    """Remove all case-insensitive variants of ``canonical``, preferring an exact-case match."""
+
+    target = canonical.upper()
+    keys = [key for key in env if key.upper() == target]
+    value: str | None = None
+    for key in keys:
+        if key == canonical:
+            value = env[key]
+    if value is None and keys:
+        value = env[keys[-1]]
+    for key in keys:
+        del env[key]
+    return value
+
+
 def _provision_pyproject_venv(
     wt_dir: Path,
     *,
@@ -1179,7 +1195,10 @@ def _provision_pyproject_venv(
             return f"Virtualenv dependency setup failed ({step_cmd[0]}): {detail}"
 
     venv_bin = str(scripts_dir)
-    existing_path = gate_env.get("PATH", "")
+    if win32:
+        existing_path = _pop_windows_env_var(gate_env, "PATH") or ""
+    else:
+        existing_path = gate_env.get("PATH", "")
     gate_env["PATH"] = f"{venv_bin}{path_sep}{existing_path}" if existing_path else venv_bin
     gate_env["VIRTUAL_ENV"] = str(venv_dir)
     return None
@@ -1188,13 +1207,13 @@ def _provision_pyproject_venv(
 _WIN_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def _split_leading_gate_tokens(gate: str, *, max_tokens: int = 8) -> list[str]:
+def _split_leading_gate_tokens(gate: str) -> list[str]:
     """Extract leading command tokens handling quotes without corrupting backslashes."""
 
     tokens: list[str] = []
     i = 0
     n = len(gate)
-    while i < n and len(tokens) < max_tokens:
+    while i < n:
         while i < n and gate[i].isspace():
             i += 1
         if i >= n:
@@ -1232,33 +1251,35 @@ def _gate_invokes_bash(gate: str) -> bool:
     """Return True when a gate command explicitly invokes ``bash``."""
 
     tokens = _split_leading_gate_tokens(gate)
-    if not tokens:
-        return False
-    first = _gate_basename_lower(tokens[0])
-    if first in ("bash", "bash.exe"):
-        return True
-    if first in ("env", "env.exe"):
-        idx = 1
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if tok == "--":
-                idx += 1
+    idx = 0
+    while idx < len(tokens) and _WIN_ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    while idx < len(tokens):
+        base = _gate_basename_lower(tokens[idx])
+        if base in ("bash", "bash.exe"):
+            return True
+        if base in ("env", "env.exe"):
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-i", "-0", "--ignore-environment", "--null", "-S", "--split-string"):
+                    idx += 1
+                    continue
+                if tok in ("-u", "--unset", "-C", "--chdir") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith("-") and tok != "-":
+                    idx += 1
+                    continue
+                if _WIN_ENV_ASSIGN_RE.match(tok):
+                    idx += 1
+                    continue
                 break
-            if tok in ("-i", "-0", "--ignore-environment", "--null", "-S", "--split-string"):
-                idx += 1
-                continue
-            if tok in ("-u", "--unset", "-C", "--chdir") and idx + 1 < len(tokens):
-                idx += 2
-                continue
-            if tok.startswith("-") and tok != "-":
-                idx += 1
-                continue
-            if _WIN_ENV_ASSIGN_RE.match(tok):
-                idx += 1
-                continue
-            break
-        if idx < len(tokens):
-            return _gate_basename_lower(tokens[idx]) in ("bash", "bash.exe")
+            continue
+        return False
     return False
 
 
@@ -1281,7 +1302,14 @@ def _run_windows_native_gate(
     """Run a native Windows gate via ``cmd.exe /d /s /c`` without ``list2cmdline`` quote mangling."""
 
     effective_env = dict(env)
-    comspec = effective_env.get("COMSPEC") or os.environ.get("COMSPEC") or "cmd.exe"
+    comspec: str | None = None
+    for key, val in effective_env.items():
+        if key.upper() == "COMSPEC" and val and val.strip():
+            comspec = val
+            if key == "COMSPEC":
+                break
+    if comspec is None:
+        comspec = "cmd.exe"
     if not ntpath.isabs(comspec):
         resolved_comspec = _resolve_windows_executable(comspec, effective_env, cwd=cwd)
         if resolved_comspec is not None:

@@ -1267,7 +1267,11 @@ def check_repo(
     profile: RepoProfile = cfg["profile"]
     config_values = cfg["values"]
     if is_windows(current_platform) and cfg["source"] == "defaults":
-        profile = replace(profile, tools=("agrein", "agroute"))
+        profile = replace(
+            profile,
+            gate=detect_default_gate(git_info.root, platform=current_platform),
+            tools=("agrein", "agroute"),
+        )
         config_values = profile.to_dict()
     stealth: bool = cfg["stealth"]
     if cfg["stealth_ignored"]:
@@ -1702,11 +1706,15 @@ def init_repo(
             )
 
     base_profile = cfg["profile"]
-    if is_windows(current_platform) and cfg["source"] == "defaults" and tools is None and not add_tools:
-        base_profile = replace(base_profile, tools=("agrein", "agroute"))
+    effective_gate = gate
+    if is_windows(current_platform) and cfg["source"] == "defaults":
+        if tools is None and not add_tools:
+            base_profile = replace(base_profile, tools=("agrein", "agroute"))
+        if effective_gate is None:
+            effective_gate = detect_default_gate(git_info.root, platform=current_platform)
     profile = merge_profile_overrides(
         base_profile,
-        gate=gate,
+        gate=effective_gate,
         claude_symlink=claude_symlink,
         tools=tools,
         add_tools=add_tools,

@@ -183,8 +183,56 @@ def test_windows_venv_provisioning_layout_simulated(tmp_path: Path, monkeypatch:
     expected_python = venv_dir / "Scripts" / "python.exe"
     assert recorded[0] == [sys.executable, "-m", "venv", str(venv_dir)]
     assert recorded[1][:4] == [str(expected_python), "-m", "pip", "install"]
-    assert gate_env["PATH"] == f"{venv_dir / 'Scripts'};C:\\Windows\\System32"
-    assert gate_env["VIRTUAL_ENV"] == str(venv_dir)
+    # Case-variant Windows "Path" key preserves original directories and drops duplicate keys.
+    mixed_env = {"Path": r"C:\Tools;C:\Other"}
+    recorded.clear()
+    err = _provision_pyproject_venv(
+        wt_dir,
+        venv_dir=venv_dir,
+        uv_bin=None,
+        upgrade=False,
+        packages=[],
+        gate_env=mixed_env,
+        upgrade_actions=actions,
+        upgrade_logs=logs,
+        platform="win32",
+    )
+    assert err is None
+    assert "Path" not in mixed_env
+    assert mixed_env["PATH"] == f"{venv_dir / 'Scripts'};C:\\Tools;C:\\Other"
+
+    # Empty and missing PATH avoid trailing separator.
+    for empty_case in ({"PATH": ""}, {}):
+        err = _provision_pyproject_venv(
+            wt_dir,
+            venv_dir=venv_dir,
+            uv_bin=None,
+            upgrade=False,
+            packages=[],
+            gate_env=empty_case,
+            upgrade_actions=actions,
+            upgrade_logs=logs,
+            platform="win32",
+        )
+        assert err is None
+        assert empty_case["PATH"] == str(venv_dir / "Scripts")
+
+    # POSIX stays case-sensitive.
+    posix_env = {"Path": "/ignored", "PATH": "/usr/bin"}
+    err = _provision_pyproject_venv(
+        wt_dir,
+        venv_dir=venv_dir,
+        uv_bin=None,
+        upgrade=False,
+        packages=[],
+        gate_env=posix_env,
+        upgrade_actions=actions,
+        upgrade_logs=logs,
+        platform="linux",
+    )
+    assert err is None
+    assert posix_env["Path"] == "/ignored"
+    assert posix_env["PATH"].startswith(f"{venv_dir / 'bin'}:")
 
 
 @pytest.mark.parametrize(
@@ -198,6 +246,11 @@ def test_windows_venv_provisioning_layout_simulated(tmp_path: Path, monkeypatch:
         ("/usr/bin/env bash scripts/check", True),
         ("env bash.exe scripts/check", True),
         ("env FOO=1 bash scripts/check", True),
+        ("CI=1 bash scripts/check", True),
+        ("env A=1 B=2 C=3 D=4 E=5 F=6 G=7 bash scripts/check", True),
+        ("CI=1 env A=1 B=2 C=3 D=4 E=5 F=6 G=7 bash.exe scripts/check", True),
+        ("bashful", False),
+        ("FOO=bash pytest", False),
         ("pytest -q", False),
         ("python -c \"print('bash')\"", False),
         ("powershell -NoProfile -File scripts/check.ps1", False),
@@ -207,6 +260,97 @@ def test_windows_venv_provisioning_layout_simulated(tmp_path: Path, monkeypatch:
 )
 def test_gate_invokes_bash_detection(gate: str, expected: bool) -> None:
     assert _gate_invokes_bash(gate) is expected
+
+
+def test_windows_prefixed_bash_gate_execution_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env, _, _ = make_isolated_env(tmp_path)
+    gates = [
+        "CI=1 bash scripts/check",
+        "env A=1 B=2 C=3 D=4 E=5 F=6 G=7 bash scripts/check",
+    ]
+    for idx, gate in enumerate(gates):
+        repo = _write_and_commit_repo(
+            tmp_path / f"prefix-bash-{idx}",
+            env,
+            gate=gate,
+            tools=["agrein", "agroute"],
+        )
+
+        # Missing bash -> actionable error (never native cmd path).
+        monkeypatch.setattr(repos_mod, "_resolve_windows_executable", lambda *_a, **_kw: None)
+        missing_res = _execute_single_repo_upgrade(
+            str(repo),
+            packages=[],
+            sync_policy=False,
+            upgrade_locks=False,
+            land=False,
+            file_issues=False,
+            wt_root=tmp_path / f"wt-miss-{idx}",
+            resolved_log_dir=tmp_path / f"logs-miss-{idx}",
+            env=env,
+            platform="win32",
+        )
+        assert missing_res["status"] == "error", missing_res
+        msg = missing_res["error"] or ""
+        assert "gardenia.toml" in msg and "pytest" in msg and "PATH" in msg
+
+        # Present bash -> dispatches to [bash_exe, "-c", gate], never cmd.exe.
+        dispatched: list[list[str]] = []
+
+        def fake_run_cmd(argv: list[str], **kwargs: Any) -> CommandResult:
+            if argv and argv[0] == r"C:\Git\bin\bash.exe":
+                dispatched.append(argv)
+                return CommandResult(ok=True, returncode=0, stdout="ok", stderr="")
+            return real_run_cmd(argv, **kwargs)
+
+        real_run_cmd = repos_mod.run_cmd
+        monkeypatch.setattr(
+            repos_mod,
+            "_resolve_windows_executable",
+            lambda cmd, *_a, **_kw: r"C:\Git\bin\bash.exe" if cmd == "bash" else None,
+        )
+        monkeypatch.setattr(repos_mod, "run_cmd", fake_run_cmd)
+        ok_res = _execute_single_repo_upgrade(
+            str(repo),
+            packages=[],
+            sync_policy=False,
+            upgrade_locks=False,
+            land=False,
+            file_issues=False,
+            wt_root=tmp_path / f"wt-ok-{idx}",
+            resolved_log_dir=tmp_path / f"logs-ok-{idx}",
+            env=env,
+            platform="win32",
+        )
+        monkeypatch.setattr(repos_mod, "run_cmd", real_run_cmd)
+        assert ok_res["status"] == "up_to_date", ok_res
+        assert dispatched == [[r"C:\Git\bin\bash.exe", "-c", gate]]
+
+
+def test_windows_comspec_lookup_is_case_insensitive_and_deterministic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[tuple[Any, dict[str, Any]]] = []
+
+    def fake_subprocess_run(args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured.append((args, kwargs))
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setenv("COMSPEC", r"C:\Ambient\shell.exe")
+    monkeypatch.setattr(repos_mod.subprocess, "run", fake_subprocess_run)
+
+    res_default, cmd_default = repos_mod._run_windows_native_gate("echo hi", cwd=tmp_path, timeout=5.0, env={})
+    assert res_default.ok is True
+    assert cmd_default[0] == "cmd.exe"
+    assert "executable" not in captured[-1][1]
+    assert captured[-1][0] == 'cmd.exe /d /s /c "echo hi"'
+
+    res_custom, cmd_custom = repos_mod._run_windows_native_gate(
+        "echo hi", cwd=tmp_path, timeout=5.0, env={"ComSpec": r"C:\Custom\cmd.exe"}
+    )
+    assert res_custom.ok is True
+    assert cmd_custom[0] == r"C:\Custom\cmd.exe"
+    assert captured[-1][1]["executable"] == r"C:\Custom\cmd.exe"
 
 
 def test_windows_missing_bash_gate_fails_actionably_without_bin_bash(
@@ -271,20 +415,36 @@ def test_windows_detect_default_gate_and_new_project_defaults(tmp_path: Path) ->
     # POSIX priority order stays unchanged.
     assert detect_default_gate(r, platform="linux") == "bash scripts/check"
 
-    # New Windows repo without saved profile defaults to ("agrein", "agroute") in repo init & repo check.
+    # New Windows repo without saved profile defaults to ("agrein", "agroute") AND native detected gate
+    # in both repo init and repo check.
     env, _, _ = make_isolated_env(tmp_path)
     fresh = init_git_repo(tmp_path / "fresh", env)
+    (fresh / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
     init_res = init_repo(repo_path=fresh, env=env, platform="win32", register=False)
     assert init_res["ok"] is True
     assert init_res["profile"]["tools"] == ["agrein", "agroute"]
+    assert init_res["profile"]["gate"] == "pytest"
     assert "<!-- agcoord:begin -->" not in (fresh / "AGENTS.md").read_text(encoding="utf-8")
     assert "<!-- agrein:begin -->" in (fresh / "AGENTS.md").read_text(encoding="utf-8")
     assert "<!-- agroute:begin -->" in (fresh / "AGENTS.md").read_text(encoding="utf-8")
+    assert "`pytest`" in (fresh / "AGENTS.md").read_text(encoding="utf-8")
 
     chk_res = check_repo(fresh, env=env, platform="win32")
     assert chk_res["repo"]["tracked"]["config"]["values"]["tools"] == ["agrein", "agroute"]
+    assert chk_res["repo"]["tracked"]["config"]["values"]["gate"] == "pytest"
     assert chk_res["repo"]["tracked"]["agents_md"]["in_sync"] is True
     assert chk_res["ok"] is True
+
+    # Fresh Windows repo with scripts/check.ps1 chooses PowerShell gate.
+    ps_repo = init_git_repo(tmp_path / "fresh-ps1", env)
+    (ps_repo / "scripts").mkdir()
+    (ps_repo / "scripts" / "check.ps1").write_text("Write-Host ok\n", encoding="utf-8")
+    ps_init = init_repo(repo_path=ps_repo, env=env, platform="win32", save_config=True, register=False)
+    assert ps_init["profile"]["gate"] == "powershell -NoProfile -File scripts/check.ps1"
+    assert ps_init["profile"]["tools"] == ["agrein", "agroute"]
+    ps_saved = tomllib.loads((ps_repo / "gardenia.toml").read_text(encoding="utf-8"))
+    assert ps_saved["gate"] == "powershell -NoProfile -File scripts/check.ps1"
+    assert ps_saved["tools"] == ["agrein", "agroute"]
 
     # Existing tracked profile with agcoord stays untouched on Windows.
     existing = init_git_repo(tmp_path / "existing", env)
@@ -411,3 +571,69 @@ def test_windows_native_gate_execution_and_quoted_commands(
     assert bash_res["status"] == "error", bash_res
     assert "gardenia.toml" in (bash_res["error"] or "")
     assert "pytest" in (bash_res["error"] or "")
+
+    # 4. Quoted executable path with spaces plus cmd shell operators (&, &&, |).
+    spaced_dir = tmp_path / "my python dir"
+    spaced_dir.mkdir()
+    wrapper_cmd = spaced_dir / "run tool.cmd"
+    wrapper_cmd.write_text(f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8")
+    ops_gate = f'"{wrapper_cmd}" -c "print(\'OP_ONE\')" | findstr OP_ONE && echo OP_TWO & exit /b 0'
+    ops_repo = _write_and_commit_repo(
+        tmp_path / "win-ops-repo",
+        env,
+        gate=ops_gate,
+        tools=["agrein", "agroute"],
+    )
+    ops_res = _execute_single_repo_upgrade(
+        str(ops_repo),
+        packages=[],
+        sync_policy=False,
+        upgrade_locks=False,
+        land=False,
+        file_issues=False,
+        wt_root=tmp_path / "wt-ops",
+        resolved_log_dir=tmp_path / "logs-ops",
+        env=env,
+    )
+    assert ops_res["status"] == "up_to_date", ops_res
+
+    # 5. Real Windows CLI invocations: gardenia init, gardenia repo init, gardenia repo check,
+    #    explicit --tools, and stealth preservation.
+    cli_env = {**env}
+    for key, val in cli_env.items():
+        monkeypatch.setenv(key, val)
+
+    cli_repo_init = init_git_repo(tmp_path / "cli-repo-init", cli_env)
+    (cli_repo_init / "pyproject.toml").write_text('[project]\nname = "cli-demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    assert cli_main(["repo", "init", "--repo", str(cli_repo_init), "--save-config", "--no-register", "--json"]) == 0
+    ri_payload = json.loads(capsys.readouterr().out)
+    assert ri_payload["profile"]["gate"] == "pytest"
+    assert ri_payload["profile"]["tools"] == ["agrein", "agroute"]
+    assert cli_main(["repo", "check", "--repo", str(cli_repo_init), "--json"]) == 0
+    rc_payload = json.loads(capsys.readouterr().out)
+    assert rc_payload["ok"] is True
+    assert rc_payload["repo"]["tracked"]["config"]["values"]["gate"] == "pytest"
+    assert rc_payload["repo"]["tracked"]["config"]["values"]["tools"] == ["agrein", "agroute"]
+
+    cli_onboard = init_git_repo(tmp_path / "cli-onboard", cli_env)
+    (cli_onboard / "scripts").mkdir()
+    (cli_onboard / "scripts" / "check.ps1").write_text("Write-Host ok\n", encoding="utf-8")
+    assert cli_main(["init", "--repo", str(cli_onboard), "--skip-host", "--no-register", "--json"]) == 0
+    ob_payload = json.loads(capsys.readouterr().out)
+    assert ob_payload["repo"]["profile"]["gate"] == "powershell -NoProfile -File scripts/check.ps1"
+    assert ob_payload["repo"]["profile"]["tools"] == ["agrein", "agroute"]
+
+    cli_explicit = init_git_repo(tmp_path / "cli-explicit", cli_env)
+    assert cli_main(
+        ["repo", "init", "--repo", str(cli_explicit), "--gate", "pytest -q", "--tools", "agrein", "--save-config", "--no-register", "--json"]
+    ) == 0
+    ex_payload = json.loads(capsys.readouterr().out)
+    assert ex_payload["profile"]["gate"] == "pytest -q"
+    assert ex_payload["profile"]["tools"] == ["agrein"]
+
+    cli_stealth = init_git_repo(tmp_path / "cli-stealth", cli_env)
+    assert cli_main(["repo", "init", "--repo", str(cli_stealth), "--stealth", "--no-register", "--json"]) == 0
+    st_payload = json.loads(capsys.readouterr().out)
+    assert st_payload["stealth"] is True
+    assert st_payload["profile"]["tools"] == ["agrein", "agroute"]
+    assert not (cli_stealth / "gardenia.toml").exists()
