@@ -30,7 +30,7 @@ modules:
 | Managed repository registry | **Per-Host** | `${XDG_CONFIG_HOME:-~/.config}/gardenia/repos.toml` (or `GARDENIA_REPOS_CONFIG`) | `gardenia repos` (`list`, `add`, `remove`, `scan`, `prune`) and primary `repo init` | All fleet sweeps for OS user |
 | Upgrade sweep failure logs | **Per-Host** | `${XDG_STATE_HOME:-~/.local/state}/gardenia/logs/` (or `GARDENIA_LOG_DIR`) | `gardenia repos upgrade` | Local diagnostics only |
 | Contributor guardrails (managed block + project rules) | **Per-Repo Tracked** | `<repo>/AGENTS.md` | `gardenia repo init` / `repo render` / `repo check` | All contributors via Git |
-| Claude Code root instruction symlink | **Per-Repo Tracked** | `<repo>/CLAUDE.md -> AGENTS.md` | `gardenia repo init` / `repo check` | All contributors via Git |
+| Claude Code root instruction symlink (or `@AGENTS.md` Windows fallback) | **Per-Repo Tracked** | `<repo>/CLAUDE.md -> AGENTS.md` (or single-line `@AGENTS.md`) | `gardenia repo init` / `repo check` | All contributors via Git |
 | Gardenia repository profile | **Per-Repo Tracked** | `<repo>/gardenia.toml` (or `[tool.gardenia]` in `pyproject.toml`) | `gardenia repo init --save-config` / `repo check` | All contributors via Git |
 | Per-plugin sibling blocks (`<!-- <name>:begin -->`) for active built-ins and declared `tools` | **Per-Repo Tracked** | `<repo>/AGENTS.md` | Stamped by `repo init` / `repos upgrade`; presence and integrity checked by `repo check` | All contributors via Git |
 | Stealth repository profile (`repo init --stealth`) | **Per-Repo Local `.git/`** | `<git-common-dir>/gardenia/gardenia.toml` | `gardenia repo init` / `repo check` | Primary checkout + all linked worktrees of one clone |
