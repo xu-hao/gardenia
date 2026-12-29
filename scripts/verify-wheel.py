@@ -101,6 +101,7 @@ def main() -> None:
             "cli.py",
             "clients.py",
             "host.py",
+            "host_snippets.py",
             "models.py",
             "params.py",
             "releases.py",

@@ -13,6 +13,8 @@ import tomllib
 import pytest
 
 from conftest import (
+    _escape_batch,
+    _write_windows_cmd_wrapper,
     init_git_repo,
     make_isolated_env,
     make_python_shim,
@@ -32,6 +34,23 @@ from gardenia.repos import (
 def _ensure_bash_in_bin(bin_dir: Path) -> None:
     bash_real = shutil.which("bash")
     assert bash_real is not None, "bash must be installed on the test machine"
+    if sys.platform == "win32":
+        bash_cmd = bin_dir / "bash.cmd"
+        if not bash_cmd.exists():
+            _write_windows_cmd_wrapper(
+                bash_cmd,
+                f'set CHERE_INVOKING=1\r\n"{_escape_batch(bash_real)}" %*',
+            )
+        bash_sh = bin_dir / "bash"
+        if not bash_sh.exists():
+            bash_posix = Path(bash_real).as_posix().replace("'", "'\"'\"'")
+            write_executable(bash_sh, f"#!/bin/sh\nCHERE_INVOKING=1 exec '{bash_posix}' \"$@\"\n")
+        git_sh = bin_dir / "git"
+        git_real = shutil.which("git")
+        if not git_sh.exists() and git_real is not None:
+            git_posix = Path(git_real).as_posix().replace("'", "'\"'\"'")
+            write_executable(git_sh, f"#!/bin/sh\nexec '{git_posix}' \"$@\"\n")
+        return
     link = bin_dir / "bash"
     if not link.exists():
         link.symlink_to(bash_real)
@@ -121,7 +140,7 @@ def _install_agc_shim(bin_dir: Path, log_path: Path, *, reads_repo_config: bool 
         bin_dir,
         "agc",
         f"""
-        import json, os, pathlib, shlex, subprocess, sys, tomllib
+        import json, os, pathlib, shlex, shutil, subprocess, sys, tomllib
         reads_repo_config = {reads_repo_config!r}
         argv = sys.argv[1:]
         if argv[:2] == ["--json", "list"]:
@@ -160,7 +179,8 @@ def _install_agc_shim(bin_dir: Path, log_path: Path, *, reads_repo_config: bool 
             cmd = argv[sep + 1 :]
             if not cmd:
                 cmd = shlex.split(tomllib.loads(config.read_text(encoding="utf-8"))["gate"]["command"])
-            proc = subprocess.run(cmd, env=os.environ)
+            exe = shutil.which(cmd[0], path=os.environ.get("PATH")) or cmd[0]
+            proc = subprocess.run([exe, *cmd[1:]], env=os.environ)
             sys.exit(proc.returncode)
         sys.exit(0)
         """,
@@ -759,13 +779,16 @@ def test_repos_upgrade_cargo_and_pyproject_venv_paths(tmp_path: Path) -> None:
         if sys.argv[1:2] == ["venv"]:
             venv_targets = [arg for arg in sys.argv[2:] if not arg.startswith("-")]
             venv_dir = pathlib.Path(venv_targets[0])
-            bin_dir = venv_dir / "bin"
+            bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
             bin_dir.mkdir(parents=True, exist_ok=True)
             marker = bin_dir / "venv-tool"
             marker.write_text("#!/usr/bin/env bash\\necho venv-active\\n", encoding="utf-8")
             marker.chmod(marker.stat().st_mode | stat.S_IXUSR)
-            py = bin_dir / "python"
-            py.symlink_to(sys.executable)
+            py = bin_dir / ("python.exe" if sys.platform == "win32" else "python")
+            if sys.platform == "win32":
+                py.write_bytes(b"")
+            else:
+                py.symlink_to(sys.executable)
             sys.exit(0)
         if sys.argv[1:3] == ["pip", "install"]:
             sys.exit(0)
@@ -950,10 +973,13 @@ def test_repos_upgrade_uv_seed_multi_extras_and_dependency_groups(tmp_path: Path
                 print("expected --seed flag on uv venv", file=sys.stderr)
                 sys.exit(2)
             venv_dir = pathlib.Path(sys.argv[-1])
-            vbin = venv_dir / "bin"
+            vbin = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
             vbin.mkdir(parents=True, exist_ok=True)
-            py = vbin / "python"
-            py.symlink_to(sys.executable)
+            py = vbin / ("python.exe" if sys.platform == "win32" else "python")
+            if sys.platform == "win32":
+                py.write_bytes(b"")
+            else:
+                py.symlink_to(sys.executable)
             pip_marker = vbin / "pip"
             pip_marker.write_text("#!/usr/bin/env bash\\necho pip-seeded\\n", encoding="utf-8")
             pip_marker.chmod(pip_marker.stat().st_mode | stat.S_IXUSR)
@@ -1060,9 +1086,13 @@ def test_repos_upgrade_pep735_dependency_groups_without_project(tmp_path: Path) 
         import pathlib, sys
         if sys.argv[1:3] == ["venv", "--seed"]:
             venv_dir = pathlib.Path(sys.argv[3])
-            vbin = venv_dir / "bin"
+            vbin = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
             vbin.mkdir(parents=True, exist_ok=True)
-            (vbin / "python").symlink_to(sys.executable)
+            py = vbin / ("python.exe" if sys.platform == "win32" else "python")
+            if sys.platform == "win32":
+                py.write_bytes(b"")
+            else:
+                py.symlink_to(sys.executable)
             sys.exit(0)
         if sys.argv[1:3] == ["pip", "install"]:
             sys.exit(0)
@@ -1216,7 +1246,7 @@ def test_repos_upgrade_pre_gate_changed_files_ignores_gate_debris_and_stages_onl
     debris_gate = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f"{sys.executable!r} -c \""
+        f"'{Path(sys.executable).as_posix()}' -c \""
         "import pathlib; "
         "pathlib.Path('gate_artifacts/nested').mkdir(parents=True, exist_ok=True); "
         "pathlib.Path('gate_artifacts/nested/report.txt').write_text('artifact\\n', encoding='utf-8'); "
@@ -1309,7 +1339,7 @@ def test_repos_upgrade_gate_timeout_cli_forwarding_and_validation(tmp_path: Path
     repo = init_git_repo(tmp_path / "slow-gate", env)
     write_executable(
         repo / "scripts" / "check",
-        f"#!/usr/bin/env bash\n{sys.executable!r} -c 'import time; time.sleep(2)'\n",
+        f"#!/usr/bin/env bash\n'{Path(sys.executable).as_posix()}' -c 'import time; time.sleep(2)'\n",
     )
     run_cli(["repo", "init", "--repo", str(repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(repo, env, "add", "-A")
@@ -1382,13 +1412,17 @@ def test_repos_upgrade_leaves_gate_and_resources_to_agcoord_toml_when_present(
     config_marker = tmp_path / "config-gate.log"
     extra_files = {"uv.lock": "version = 1\n"}
     if has_agcoord_toml:
-        write_executable(tmp_path / "config-gate", f"#!{sys.executable}\nopen({str(config_marker)!r}, 'a').write('ran\\n')\n")
-        extra_files["agcoord.toml"] = f'[gate]\ncommand = "{tmp_path / "config-gate"}"\n'
+        make_python_shim(
+            bin_dir,
+            "config-gate",
+            f"open({str(config_marker)!r}, 'a', encoding='utf-8').write('ran\\n')\n",
+        )
+        extra_files["agcoord.toml"] = '[gate]\ncommand = "config-gate"\n'
     repo, _ = _init_repo_with_bare_origin(
         tmp_path,
         "gated",
         env,
-        gate_body=f"#!/usr/bin/env bash\necho ran >> '{profile_marker}'\n",
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{profile_marker.as_posix()}'\n",
         tools="agrein,agroute,agcoord",
         docs_exemption=False,
         extra_files=extra_files,
@@ -1456,12 +1490,16 @@ def _install_venv_uv_shim(bin_dir: Path, log_path: Path, *, install_debris: bool
         f"""
         import pathlib, stat, sys
         if sys.argv[1:3] == ["venv", "--seed"]:
-            vbin = pathlib.Path(sys.argv[3]) / "bin"
+            vbin = pathlib.Path(sys.argv[3]) / ("Scripts" if sys.platform == "win32" else "bin")
             vbin.mkdir(parents=True, exist_ok=True)
             marker = vbin / "venv-tool"
             marker.write_text("#!/usr/bin/env bash\\necho venv-active\\n", encoding="utf-8")
             marker.chmod(marker.stat().st_mode | stat.S_IXUSR)
-            (vbin / "python").symlink_to(sys.executable)
+            py = vbin / ("python.exe" if sys.platform == "win32" else "python")
+            if sys.platform == "win32":
+                py.write_bytes(b"")
+            else:
+                py.symlink_to(sys.executable)
             sys.exit(0)
         if sys.argv[1:3] == ["pip", "install"]:
             {debris}
@@ -1514,9 +1552,9 @@ def test_repos_upgrade_no_upgrade_locks_still_provisions_pyproject_venv_for_gate
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         'test -n "${VIRTUAL_ENV:-}"\n'
-        'test "$(command -v venv-tool)" = "$VIRTUAL_ENV/bin/venv-tool"\n'
+        'case "$(command -v venv-tool)" in */venv/bin/venv-tool|*/venv/Scripts/venv-tool) ;; *) exit 1 ;; esac\n'
         'test "$(venv-tool)" = "venv-active"\n'
-        f"echo ran >> '{gate_marker}'\n"
+        f"echo ran >> '{gate_marker.as_posix()}'\n"
     )
     repos = [
         _init_repo_with_bare_origin(
@@ -1584,7 +1622,7 @@ def test_repos_upgrade_no_upgrade_locks_skips_gate_when_up_to_date_or_docs_exemp
     gate_marker = tmp_path / "gate-ran.log"
     _install_gh_shim(bin_dir, gh_state, gh_log)
     _install_venv_uv_shim(bin_dir, uv_log)
-    failing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 1\n"
+    failing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker.as_posix()}'\nexit 1\n"
 
     def _make(name: str, **kwargs: object) -> tuple[Path, Path]:
         return _init_repo_with_bare_origin(tmp_path, name, env, gate_body=failing_gate, **kwargs)
@@ -1661,13 +1699,14 @@ def test_repos_upgrade_commits_candidate_before_gate_and_discards_gate_debris(tm
         bin_dir,
         "gh",
         f"""
-        import pathlib, subprocess, sys
+        import pathlib, shutil, subprocess, sys
         argv = sys.argv[1:]
         if argv[:2] == ["issue", "create"]:
             print("https://github.com/example/repo/issues/10")
             sys.exit(0)
         if argv[:2] == ["pr", "create"]:
-            status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True)
+            git_exe = shutil.which("git") or "git"
+            status = subprocess.check_output([git_exe, "status", "--porcelain", "--untracked-files=all"], text=True)
             pathlib.Path({str(pr_status)!r}).write_text(status, encoding="utf-8")
             print("https://github.com/example/repo/pull/100")
             sys.exit(0)
@@ -1799,8 +1838,8 @@ def test_repos_upgrade_policy_sync_exemption_with_docs_exemption_false_and_contr
         log_path=cargo_log,
     )
 
-    failing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 1\n"
-    passing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 0\n"
+    failing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker.as_posix()}'\nexit 1\n"
+    passing_gate = f"#!/usr/bin/env bash\necho ran >> '{gate_marker.as_posix()}'\nexit 0\n"
     pyproject = '[dependency-groups]\ntest = ["pytest>=8"]\n'
 
     up_to_date, _ = _init_repo_with_bare_origin(
@@ -2049,7 +2088,7 @@ def test_repos_upgrade_package_agrein_refreshes_policy_unless_declared_dependenc
         tmp_path,
         "host-tool-repo",
         env,
-        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 1\n",
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker.as_posix()}'\nexit 1\n",
         tools="agrein,agroute",
         docs_exemption=False,
         extra_files={
@@ -2082,7 +2121,7 @@ def test_repos_upgrade_package_agrein_refreshes_policy_unless_declared_dependenc
         tmp_path,
         "dep-repo",
         env,
-        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker}'\nexit 0\n",
+        gate_body=f"#!/usr/bin/env bash\necho ran >> '{gate_marker.as_posix()}'\nexit 0\n",
         tools="agrein,agroute",
         extra_files={
             "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["agrein>=0.7.0"]\n',

@@ -10,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -455,8 +456,23 @@ def outside_repo_cwd(*, platform: str | None = None) -> str:
     """Return a safe root directory outside any Git repository."""
 
     if is_windows(platform):
-        return os.path.abspath(os.sep) if sys.platform == "win32" else "C:\\"
-    return os.sep if sys.platform != "win32" else "/"
+        return os.path.abspath(os.sep) if os.name == "nt" else "C:\\"
+    return os.sep if os.name != "nt" else "/"
+
+
+def _clear_readonly_and_retry(func: Any, failed_path: str, _exc_info: Any) -> None:
+    try:
+        os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+        func(failed_path)
+    except OSError:
+        pass
+
+
+def rmtree_force(path: str | os.PathLike[str]) -> None:
+    """Remove a directory tree best-effort, clearing read-only bits (e.g. Windows Git packfiles)."""
+
+    if os.path.exists(path) or os.path.islink(path):
+        shutil.rmtree(path, onerror=_clear_readonly_and_retry)
 
 
 def quote_cmd_arg(arg: str) -> str:
@@ -542,7 +558,15 @@ def _resolve_windows_executable(
         search_path = get_env_var(env, "PATH", platform="win32") or ""
         if not search_path:
             return None
-        search_dirs = [directory for directory in search_path.split(";") if directory]
+        if (
+            os.name != "nt"
+            and ";" not in search_path
+            and ":" in search_path
+            and not WINDOWS_DRIVE_PATH_RE.match(search_path)
+        ):
+            search_dirs = [directory for directory in search_path.split(":") if directory]
+        else:
+            search_dirs = [directory for directory in search_path.split(";") if directory]
 
     pathext_val = get_env_var(env, "PATHEXT", platform="win32")
     pathext_raw = pathext_val if pathext_val is not None else _WINDOWS_DEFAULT_PATHEXT
@@ -569,6 +593,87 @@ def _resolve_windows_executable(
     return None
 
 
+def which_executable(binary: str, env: Mapping[str, str], *, platform: str | None = None) -> str | None:
+    """Resolve ``binary`` against ``env['PATH']`` without leaking ambient ``PATH`` or ``PATHEXT``."""
+
+    if is_windows(platform) or os.name == "nt":
+        win_env = normalize_windows_env(env, platform="win32")
+        raw_path = win_env.get("PATH", "")
+        if os.name != "nt" and ";" not in raw_path and ":" in raw_path and not WINDOWS_DRIVE_PATH_RE.match(raw_path):
+            win_env["PATH"] = raw_path.replace(":", ";")
+        return _resolve_windows_executable(binary, win_env)
+    return shutil.which(binary, path=env.get("PATH"))
+
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _kill_windows_process_tree(pid: int) -> None:
+    """Terminate ``pid`` and all descendant processes on Windows so inherited pipes do not hang."""
+
+    system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+    taskkill = ntpath.join(system_root, "System32", "taskkill.exe")
+    exe = taskkill if os.path.isfile(taskkill) else (shutil.which("taskkill") or "taskkill")
+    try:
+        _REAL_SUBPROCESS_RUN(
+            [exe, "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_subprocess_bounded(
+    run_args: list[str] | str,
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    errors: str = "strict",
+    subproc_run: Any = None,
+    **run_kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Run a child process with bounded timeout, killing the full process tree on Windows timeouts."""
+
+    runner = subprocess.run if subproc_run is None else subproc_run
+    if os.name == "nt" and runner is _REAL_SUBPROCESS_RUN:
+        with subprocess.Popen(
+            run_args,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors=errors,
+            **run_kwargs,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_windows_process_tree(proc.pid)
+                proc.kill()
+                try:
+                    stdout, stderr = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+                raise subprocess.TimeoutExpired(run_args, timeout, output=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(run_args, proc.returncode, stdout, stderr)
+
+    return runner(
+        run_args,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        errors=errors,
+        timeout=timeout,
+        check=False,
+        **run_kwargs,
+    )
+
+
 def run_cmd(
     argv: list[str],
     *,
@@ -582,11 +687,20 @@ def run_cmd(
     Output that is not valid text raises UnicodeDecodeError, unless ``errors`` names another way to decode it.
     """
 
-    effective_env = normalize_windows_env(os.environ if env is None else env)
+    use_win_process = is_windows() or (os.name == "nt" and subprocess.run is _REAL_SUBPROCESS_RUN)
+    effective_env = normalize_windows_env(
+        os.environ if env is None else env,
+        platform="win32" if use_win_process else None,
+    )
+    exec_cwd: str | os.PathLike[str] | None = (
+        "/"
+        if (os.name != "nt" and subprocess.run is _REAL_SUBPROCESS_RUN and cwd == "C:\\")
+        else cwd
+    )
     run_args: list[str] | str = argv
     run_kwargs: dict[str, Any] = {}
-    if is_windows() and argv:
-        resolved = _resolve_windows_executable(argv[0], effective_env, cwd=cwd)
+    if use_win_process and argv:
+        resolved = _resolve_windows_executable(argv[0], effective_env, cwd=exec_cwd)
         if resolved is None:
             return CommandResult(
                 ok=False,
@@ -609,15 +723,13 @@ def run_cmd(
             run_args = [resolved, *argv[1:]]
 
     try:
-        completed = subprocess.run(
+        completed = run_subprocess_bounded(
             run_args,
-            cwd=cwd,
+            cwd=exec_cwd,
             env=effective_env,
-            capture_output=True,
-            text=True,
             errors=errors,
             timeout=timeout,
-            check=False,
+            subproc_run=subprocess.run,
             **run_kwargs,
         )
     except FileNotFoundError as exc:

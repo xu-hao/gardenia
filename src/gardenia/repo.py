@@ -32,6 +32,7 @@ from gardenia.models import (
     compute_ok,
     is_windows,
     run_cmd,
+    which_executable,
 )
 from gardenia.params import (
     GARDENIA_PARAM_SCHEMA,
@@ -673,14 +674,19 @@ def _apply_param_args(
     return merged
 
 
-def _resolve_plugins_read_only(profile: RepoProfile, env: Mapping[str, str]) -> dict[str, SnippetResolution]:
+def _resolve_plugins_read_only(
+    profile: RepoProfile,
+    env: Mapping[str, str],
+    *,
+    platform: str | None = None,
+) -> dict[str, SnippetResolution]:
     """Resolve plugin schemas for read-only commands, where host problems are never fatal."""
 
     from gardenia.host import SnippetResolution, resolve_tool_snippets
 
     names = sibling_block_names(profile)
     try:
-        return resolve_tool_snippets(names, env=env)
+        return resolve_tool_snippets(names, env=env, platform=platform)
     except (GardeniaError, OSError, UnicodeDecodeError) as exc:
         message = exc.message if isinstance(exc, GardeniaError) else str(exc)
         return {name: SnippetResolution(name=name, error=message) for name in names}
@@ -991,11 +997,13 @@ def _inspect_agroute_local_store(
     git_common_dir: Path,
     env: Mapping[str, str],
     findings: list[Finding],
+    *,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     store_dir = git_common_dir / "agroute"
     exists = store_dir.is_dir()
 
-    agr_path = shutil.which("agr", path=env.get("PATH"))
+    agr_path = which_executable("agr", env, platform=platform)
     if agr_path is None:
         return {
             "path": str(store_dir),
@@ -1185,10 +1193,12 @@ def _check_repo_params(
     config_path: str | None,
     env: Mapping[str, str],
     findings: list[Finding],
+    *,
+    platform: str | None = None,
 ) -> None:
     """Report invalid ``[params]``; params this host cannot validate are informational."""
 
-    resolutions = _resolve_plugins_read_only(profile, env)
+    resolutions = _resolve_plugins_read_only(profile, env, platform=platform)
     errors, unverified = check_profile_params(profile, resolutions)
     for plugin, message in errors:
         findings.append(
@@ -1309,7 +1319,7 @@ def check_repo(
         )
 
     if cfg["valid"]:
-        _check_repo_params(profile, cfg["path"], effective_env, findings)
+        _check_repo_params(profile, cfg["path"], effective_env, findings, platform=current_platform)
 
     agents_path = git_info.root / "AGENTS.md"
     agents_exists = agents_path.is_file()
@@ -1354,7 +1364,9 @@ def check_repo(
     agcoord_toml = _inspect_optional_toml(git_info.root / AGCOORD_CONFIG_FILENAME, "agcoord-toml", findings)
 
     howhard_store = _inspect_howhard_local_store(git_info.git_common_dir, findings)
-    agroute_store = _inspect_agroute_local_store(git_info.root, git_info.git_common_dir, effective_env, findings)
+    agroute_store = _inspect_agroute_local_store(
+        git_info.root, git_info.git_common_dir, effective_env, findings, platform=current_platform
+    )
 
     ok = compute_ok(findings, strict=strict)
     repo_data = {
@@ -1413,9 +1425,11 @@ def render_repo(
     add_tools: Sequence[str] = (),
     param_args: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Render the managed ``AGENTS.md`` block using optional repo config + CLI overrides."""
 
+    current_platform = sys.platform if platform is None else platform
     effective_env = _effective_env(env)
     base_profile = RepoProfile()
     config_source = "defaults"
@@ -1435,6 +1449,13 @@ def render_repo(
             base_profile = cfg["profile"]
             config_source = cfg["source"]
 
+    if git_info is not None and is_windows(current_platform) and config_source == "defaults":
+        base_profile = replace(
+            base_profile,
+            gate=detect_default_gate(git_info.root, platform=current_platform),
+            tools=("agrein", "agroute"),
+        )
+
     profile = merge_profile_overrides(
         base_profile,
         gate=gate,
@@ -1442,7 +1463,7 @@ def render_repo(
         tools=tools,
         add_tools=add_tools,
     )
-    resolutions = _resolve_plugins_read_only(profile, effective_env)
+    resolutions = _resolve_plugins_read_only(profile, effective_env, platform=current_platform)
     profile = _apply_param_args(profile, param_args, resolutions)
     warnings = _require_valid_params(profile, resolutions)
     block = render_managed_block(profile)
@@ -1706,15 +1727,15 @@ def init_repo(
             )
 
     base_profile = cfg["profile"]
-    effective_gate = gate
     if is_windows(current_platform) and cfg["source"] == "defaults":
-        if tools is None and not add_tools:
-            base_profile = replace(base_profile, tools=("agrein", "agroute"))
-        if effective_gate is None:
-            effective_gate = detect_default_gate(git_info.root, platform=current_platform)
+        base_profile = replace(
+            base_profile,
+            gate=detect_default_gate(git_info.root, platform=current_platform),
+            tools=("agrein", "agroute"),
+        )
     profile = merge_profile_overrides(
         base_profile,
-        gate=effective_gate,
+        gate=gate,
         claude_symlink=claude_symlink,
         tools=tools,
         add_tools=add_tools,
@@ -1723,7 +1744,7 @@ def init_repo(
     from gardenia.host import resolve_tool_snippets
 
     # Params are validated before anything is planned or written.
-    resolutions = resolve_tool_snippets(sibling_block_names(profile), env=effective_env)
+    resolutions = resolve_tool_snippets(sibling_block_names(profile), env=effective_env, platform=current_platform)
     profile = _apply_param_args(profile, param_args, resolutions)
     warnings: list[str] = _require_valid_params(profile, resolutions)
 
@@ -1826,7 +1847,7 @@ def init_repo(
     # 4. Optional host repository registry update.
     from gardenia.repos import effective_repos_config_path, load_repos_registry, save_repos_registry
 
-    registry_path = effective_repos_config_path(effective_env)
+    registry_path = effective_repos_config_path(effective_env, platform=current_platform)
     updated_registry_repos: list[str] | None = None
     should_register = (register is True) or (register is None and not git_info.is_linked_worktree)
     if register is False:
@@ -1850,7 +1871,7 @@ def init_repo(
             )
         )
     elif should_register:
-        reg = load_repos_registry(effective_env)
+        reg = load_repos_registry(effective_env, platform=current_platform)
         root_str = str(git_info.root)
         if root_str in reg["repos"]:
             actions.append(
@@ -1899,7 +1920,7 @@ def init_repo(
                 and action.kind == "write_file"
                 and updated_registry_repos is not None
             ):
-                save_repos_registry(updated_registry_repos, env=effective_env)
+                save_repos_registry(updated_registry_repos, env=effective_env, platform=current_platform)
                 action.status = "executed"
 
     return {

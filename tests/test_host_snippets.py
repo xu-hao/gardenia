@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 import shutil
 import stat
+import sys
 
-from conftest import make_python_shim
+from conftest import make_python_shim, remove_shim
 import pytest
 from test_custom_tools import (
     BEGIN,
@@ -152,7 +153,8 @@ def test_setup_preserves_prose_line_ends_mode_and_symlinks(tmp_path: Path) -> No
     assert _setup(host)["ok"]
 
     assert files["codex"].read_bytes() == b"# Mine\r\n\r\nKeep this.\r\n\r\n" + BLOCK.replace("\n", "\r\n").encode()
-    assert stat.S_IMODE(files["codex"].stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(files["codex"].stat().st_mode) == 0o600
     assert files["claude"].is_symlink()
     assert dotfile.read_text(encoding="utf-8") == f"No trailing newline\n\n{BLOCK}"
 
@@ -323,13 +325,16 @@ def test_block_is_written_after_an_antigravity_reinstall(tmp_path: Path, ships_r
     path.write_text(f"- added by hand\n\n{BEGIN}\n- old\n{END}\n", encoding="utf-8")
 
     # As agy does, the fake replaces the whole plugin directory.
-    (host.bin_dir / "agy").rename(host.bin_dir / "agy-list")
+    real_agy_script = host.bin_dir / ("agy.py" if (host.bin_dir / "agy.py").exists() else "agy")
+    saved_agy = host.bin_dir / "agy-list.py"
+    real_agy_script.rename(saved_agy)
+    remove_shim(host.bin_dir, "agy")
     shipped = "- shipped rule\n" if ships_rules else ""
     make_python_shim(
         host.bin_dir,
         "agy",
         f"""
-        import os, shutil, sys
+        import shutil, subprocess, sys
         from pathlib import Path
         root = Path({str(root)!r})
         if sys.argv[1:3] == ["plugin", "uninstall"]:
@@ -341,7 +346,7 @@ def test_block_is_written_after_an_antigravity_reinstall(tmp_path: Path, ships_r
                 (root / "rules").mkdir()
                 (root / "rules" / "AGENTS.md").write_text({shipped!r})
         else:
-            os.execv({str(host.bin_dir / "agy-list")!r}, sys.argv)
+            sys.exit(subprocess.call([sys.executable, {str(saved_agy)!r}, *sys.argv[1:]]))
         """,
     )
 

@@ -355,7 +355,8 @@ profile = "strict"
 Run `gardenia repo init` to stamp the selected blocks and `gardenia repo check --strict`
 to check repository policy. Alternatively, `gardenia repo init --tool hotgate --save-config`
 adds the plugin to the existing selection. `--tools` replaces the list and `--no-tools`
-clears it. With no explicit list, fresh profiles select `agrein`, `agroute`, and `agcoord`;
+clears it. With no explicit list, fresh profiles select `agrein`, `agroute`, and `agcoord`
+on Linux (or `agrein` and `agroute` on Windows and macOS unless `--with-agcoord` is passed);
 `tools = []` opts out of all plugin blocks. Selecting `agcoord` requires `agc`; omit it
 for direct gates. Choose only one of `agroute` and `howhard`.
 

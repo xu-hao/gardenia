@@ -203,6 +203,7 @@ def test_repo_init_preserves_surrounding_prose_and_passes_strict_check(tmp_path:
         ["repo", "init", "--repo", str(repo), "--gate", "bash scripts/check", "--save-config", "--json"],
         cwd=tmp_path,
         env=env,
+        platform="linux",
     )
     assert init_proc.returncode == 0, init_proc.stderr
     updated = (repo / "AGENTS.md").read_text(encoding="utf-8")
@@ -217,7 +218,7 @@ def test_repo_init_preserves_surrounding_prose_and_passes_strict_check(tmp_path:
     assert (repo / "gardenia.toml").is_file()
 
     # Check passes strictly with zero findings.
-    chk = run_cli(["repo", "check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env)
+    chk = run_cli(["repo", "check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert chk.returncode == 0, chk.stdout + chk.stderr
     data = json.loads(chk.stdout)
     assert data["ok"] is True
@@ -374,7 +375,12 @@ def test_repo_init_stamps_builtin_blocks_offline_and_follows_profile_changes(tmp
     agents = repo / "AGENTS.md"
     agents.write_text("# Rules\n\nKeep me.\n", encoding="utf-8")
 
-    first = run_cli(["repo", "init", "--repo", str(repo), "--save-config", "--no-register", "--json"], cwd=tmp_path, env=env)
+    first = run_cli(
+        ["repo", "init", "--repo", str(repo), "--save-config", "--no-register", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
+    )
     assert first.returncode == 0, first.stderr
     data = json.loads(first.stdout)
     assert data["sibling_blocks"] == ["agrein", "agroute", "agcoord"]
@@ -453,7 +459,7 @@ def test_repo_tools_selection_round_trips_and_cleans_all_builtins(tmp_path: Path
     def initialize(*flags: str) -> dict:
         proc = run_cli(
             ["repo", "init", "--repo", str(repo), "--save-config", "--no-register", "--json", *flags],
-            cwd=tmp_path, env=env,
+            cwd=tmp_path, env=env, platform="linux",
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
         result = json.loads(proc.stdout)
@@ -496,7 +502,7 @@ def test_repo_tool_flags_are_consistent_for_init_and_render(tmp_path: Path) -> N
     ]
     for command in ("init", "render"):
         for flags, expected in cases:
-            proc = run_cli(["repo", command, "--repo", str(repo), "--json", *flags], cwd=tmp_path, env=env)
+            proc = run_cli(["repo", command, "--repo", str(repo), "--json", *flags], cwd=tmp_path, env=env, platform="linux")
             assert proc.returncode == 0, proc.stdout + proc.stderr
             assert json.loads(proc.stdout)["profile"]["tools"] == expected
         for flags in (
@@ -504,7 +510,7 @@ def test_repo_tool_flags_are_consistent_for_init_and_render(tmp_path: Path) -> N
             ["--tools", ""], ["--tools", "agrein,"], ["--tools", "agroute,howhard"],
             ["--routing", "agroute"], ["--agcoord", "auto"],
         ):
-            proc = run_cli(["repo", command, "--repo", str(repo), *flags], cwd=tmp_path, env=env)
+            proc = run_cli(["repo", command, "--repo", str(repo), *flags], cwd=tmp_path, env=env, platform="linux")
             assert proc.returncode == 2, (flags, proc.stdout, proc.stderr)
 
 
@@ -566,7 +572,7 @@ def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(
 
     for target in (repo, wt):
         root = target.resolve()
-        chk = run_cli(["repo", "check", "--repo", str(target), "--json"], cwd=tmp_path, env=env)
+        chk = run_cli(["repo", "check", "--repo", str(target), "--json"], cwd=tmp_path, env=env, platform="linux")
         assert chk.returncode == 0, chk.stdout + chk.stderr
         data = json.loads(chk.stdout)
         assert data["ok"] is True
@@ -583,7 +589,7 @@ def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(
         assert all("never deletes" in f["message"] for f in findings)
 
         # --strict treats the warnings as failures, and the human report shows them.
-        strict = run_cli(["repo", "check", "--repo", str(target), "--strict"], cwd=tmp_path, env=env)
+        strict = run_cli(["repo", "check", "--repo", str(target), "--strict"], cwd=tmp_path, env=env, platform="linux")
         assert strict.returncode == 1
         assert "[repo][warning] agrein-toml:" in strict.stdout
         assert "[repo][warning] agrein-store:" in strict.stdout

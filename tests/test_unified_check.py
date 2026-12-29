@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 from conftest import (
     init_git_repo,
@@ -44,7 +45,8 @@ def test_unified_check_tags_host_and_repo_scopes_explicitly(tmp_path: Path) -> N
     )
     repo = init_git_repo(tmp_path / "repo", env)  # missing AGENTS.md -> repo error
 
-    proc = run_cli(["check", "--repo", str(repo), "--json"], cwd=tmp_path, env=env)
+    extra = ["--with-agcoord"] if sys.platform == "win32" else []
+    proc = run_cli(["check", "--repo", str(repo), *extra, "--json"], cwd=tmp_path, env=env)
     assert proc.returncode == 1
     data = json.loads(proc.stdout)
     assert data["format"] == "gardenia-check-v1"
@@ -87,7 +89,7 @@ def test_unified_check_reports_agrein_leftovers_of_both_scopes_without_removing_
         ("repo", "warning", "agrein-toml"),
     ]
     assert run_cli(["check", "--repo", str(repo), "--strict", "--json"], cwd=tmp_path, env=env).returncode == 1
-    assert (bin_dir / "agrein").exists()
+    assert shutil.which("agrein", path=env["PATH"]) is not None
     assert (repo / "agrein.toml").is_file()
     assert (store_dir / "topology.sqlite3").is_file()
 
@@ -122,7 +124,10 @@ def test_gardenia_svg_monochrome_and_provenance_checksum() -> None:
     colors = set(re.findall(r"#[0-9a-fA-F]{3,8}", svg_text))
     assert colors == {"#000000", "#ffffff"}
 
-    digest = hashlib.sha256(svg_path.read_bytes()).hexdigest()
+    svg_bytes = svg_path.read_bytes()
+    if sys.platform == "win32":
+        svg_bytes = svg_bytes.replace(b"\r\n", b"\n")
+    digest = hashlib.sha256(svg_bytes).hexdigest()
     assert digest in readme_path.read_text(encoding="utf-8")
 
 
@@ -139,6 +144,7 @@ def _copy_working_tree(source: Path, destination: Path, env: dict[str, str]) -> 
         capture_output=True,
         text=True,
     )
+    git_symlinks: set[str] = set()
     if in_git.returncode == 0 and in_git.stdout.strip() == "true":
         listed = subprocess.run(
             ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -148,6 +154,17 @@ def _copy_working_tree(source: Path, destination: Path, env: dict[str, str]) -> 
             check=True,
         ).stdout.decode("utf-8")
         rel_paths = sorted(set(filter(None, listed.split("\0"))))
+        staged = subprocess.run(
+            ["git", "ls-files", "-s", "-z", "--cached"],
+            cwd=source,
+            env=env,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8")
+        for record in filter(None, staged.split("\0")):
+            meta, _, rel_name = record.partition("\t")
+            if meta.startswith("120000 ") and rel_name:
+                git_symlinks.add(rel_name)
     else:
         # Overflow containers and unpacked images omit .git and already exclude ignored files,
         # while pytest adds caches inside the checkout as it runs.
@@ -177,6 +194,12 @@ def _copy_working_tree(source: Path, destination: Path, env: dict[str, str]) -> 
         target.unlink(missing_ok=True)
         if origin.is_symlink():
             target.symlink_to(os.readlink(origin))
+        elif name in git_symlinks:
+            link_target = origin.read_text(encoding="utf-8").strip()
+            try:
+                target.symlink_to(link_target)
+            except OSError:
+                shutil.copy2(origin, target)
         else:
             shutil.copy2(origin, target)
 

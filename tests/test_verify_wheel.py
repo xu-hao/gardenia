@@ -231,6 +231,7 @@ def test_installed_wheel_render_receives_isolated_env(tmp_path: Path) -> None:
     env["PIP_NO_INDEX"] = "1"
     env["HOMEDRIVE"] = "Z:"
     env["HOMEPATH"] = r"\Users\leaked"
+    env["PYTHONPATH"] = str(tmp_path / "leaked-pythonpath")
     env["GARDENIA_LEAKED_TEST_VAR"] = "must-not-leak"
 
     result = subprocess.run([sys.executable, str(SCRIPT)], cwd=checkout, env=env, capture_output=True, text=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 from conftest import (
@@ -14,13 +15,16 @@ from conftest import (
     install_installer_shim,
     make_isolated_env,
     make_python_shim,
+    remove_shim,
     run_cli,
+    shim_command_name,
 )
 import pytest
 
 from gardenia.cli import main as cli_main
 import gardenia.host as host_mod
 from gardenia.host import check_host
+from gardenia.models import which_executable
 
 
 def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
@@ -34,7 +38,7 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["format"] == "gardenia-check-v1"
@@ -59,7 +63,7 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
         "binary": "tmux",
         "min_version": None,
         "installed": True,
-        "path": str(bin_dir / "tmux"),
+        "path": which_executable("tmux", env),
         "version": None,
         "status": "ok",
         "reason": None,
@@ -88,7 +92,7 @@ def test_host_check_takes_codex_versions_from_plugin_list_not_the_cache(tmp_path
 
     # Codex is asked for its plugin list and its version, and for nothing else.
     calls = [json.loads(line)["argv"] for line in log_file.read_text(encoding="utf-8").splitlines()]
-    codex_calls = {tuple(argv[1:]) for argv in calls if Path(argv[0]).name == "codex"}
+    codex_calls = {tuple(argv[1:]) for argv in calls if shim_command_name(argv[0]) == "codex"}
     assert codex_calls == {("plugin", "list", "--json", "--disable", "remote_plugin"), ("--version",)}
 
 
@@ -124,7 +128,7 @@ def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path
         },
     )
 
-    non_strict = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+    non_strict = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert non_strict.returncode == 0
     payload = json.loads(non_strict.stdout)
     warnings = [f for f in payload["findings"] if f["severity"] == "warning"]
@@ -136,7 +140,7 @@ def test_host_check_detects_cli_vs_plugin_version_drift_and_strict_mode(tmp_path
     assert any("claude plugin marketplace update portula" in f["remediation"] for f in warnings)
     assert any("codex plugin marketplace upgrade agroute" in f["remediation"] for f in warnings)
 
-    strict = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env)
+    strict = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert strict.returncode == 1
     assert json.loads(strict.stdout)["ok"] is False
 
@@ -156,7 +160,7 @@ def test_host_check_reports_missing_and_outdated_clis_and_invalid_agroute_config
     bad_cfg.parent.mkdir(parents=True, exist_ok=True)
     bad_cfg.write_text("[agents.agy\nbroken toml\n", encoding="utf-8")
 
-    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert proc.returncode == 1
     data = json.loads(proc.stdout)
     assert data["ok"] is False
@@ -199,7 +203,7 @@ def test_host_check_rejects_cli_just_below_required_minimum(
     # Every other CLI and plugin is healthy, so the single old CLI alone must fail the check.
     install_healthy_host_shims(bin_dir, home, **{shim_kwarg: installed_version})
 
-    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert proc.returncode == 1, proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
     assert data["ok"] is False
@@ -218,7 +222,7 @@ def test_host_check_rejects_cli_just_below_required_minimum(
 def test_host_check_skips_agcoord_on_non_linux_unless_requested(tmp_path: Path) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     install_healthy_host_shims(bin_dir, home)
-    (bin_dir / "agc").unlink()
+    remove_shim(bin_dir, "agc")
 
     mac = check_host(env=env, platform="darwin", strict=True)
     assert mac["ok"] is True
@@ -275,7 +279,7 @@ def test_host_check_skips_portula_plugins_wherever_the_portula_cli_is_skipped(tm
         ],
         codex_versions={"agrein": "0.9.0", **healthy},
     )
-    (bin_dir / "portula").unlink()
+    remove_shim(bin_dir, "portula")
 
     for with_agcoord in (False, True):
         extra = ["--with-agcoord"] if with_agcoord else []
@@ -295,7 +299,7 @@ def test_host_check_skips_portula_plugins_wherever_the_portula_cli_is_skipped(tm
     assert "portula=missing" not in human
 
     # Where the portula CLI is expected, the same host is missing its plugins.
-    linux = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+    linux = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux").stdout)
     missing = {f["component"] for f in linux["findings"] if f["severity"] == "error" and "is not installed" in f["message"]}
     assert {"codex:portula", "claude:portula", "agy:portula"} <= missing
 
@@ -304,7 +308,7 @@ def test_host_check_admission_only_broker_is_info_not_error(tmp_path: Path) -> N
     env, home, bin_dir = make_isolated_env(tmp_path)
     install_healthy_host_shims(bin_dir, home, broker_mode="admission-only")
 
-    proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert data["host"]["broker"]["mode"] == "admission-only"
@@ -317,11 +321,11 @@ def test_host_check_bounds_agc_broker_probe_with_limit_1_and_30s_timeout(tmp_pat
     log_file = tmp_path / "calls.jsonl"
     install_healthy_host_shims(bin_dir, home, broker_mode="cgroup-v2", log_path=log_file)
 
-    proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
     calls = [
-        [Path(entry["argv"][0]).name, *entry["argv"][1:]]
+        [shim_command_name(entry["argv"][0]), *entry["argv"][1:]]
         for line in log_file.read_text(encoding="utf-8").splitlines()
         for entry in (json.loads(line),)
     ]
@@ -340,6 +344,7 @@ def test_host_check_broker_probe_timeout_emits_non_destructive_remediation(
     log_file = tmp_path / "timeout_calls.jsonl"
     install_healthy_host_shims(bin_dir, home, broker_mode="timeout", log_path=log_file)
 
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 3.0)
     monkeypatch.setattr("os.environ", dict(env))
 
@@ -363,7 +368,7 @@ def test_host_check_broker_probe_timeout_emits_non_destructive_remediation(
     assert "agc host install" not in finding["remediation"]
 
     calls = [
-        [Path(entry["argv"][0]).name, *entry["argv"][1:]]
+        [shim_command_name(entry["argv"][0]), *entry["argv"][1:]]
         for line in log_file.read_text(encoding="utf-8").splitlines()
         for entry in (json.loads(line),)
     ]
@@ -385,7 +390,7 @@ def test_host_check_reports_agc_client_and_broker_on_different_minor_lines_as_er
     install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
     install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0")
 
-    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
@@ -402,7 +407,7 @@ def test_host_check_reports_agc_client_and_broker_on_different_minor_lines_as_er
     assert "gardenia host setup --upgrade --broker enforced" in finding["remediation"]
     assert "agc host install --user" not in finding["remediation"]
 
-    human = run_cli(["host", "check"], cwd=tmp_path, env=env)
+    human = run_cli(["host", "check"], cwd=tmp_path, env=env, platform="linux")
     assert human.returncode == 1
     assert "version-mismatch" in human.stdout
 
@@ -412,7 +417,7 @@ def test_host_check_reports_broker_version_for_matching_agc_client(tmp_path: Pat
     install_healthy_host_shims(bin_dir, home, agc_ver="0.14.1")
     install_agcoord_pair(bin_dir, tmp_path, client_ver="0.14.1", broker_ver="0.14.0")
 
-    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
@@ -426,7 +431,7 @@ def test_host_check_recovers_enforcement_mode_of_broker_a_skewed_agc_client_cann
     install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
     install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0")
 
-    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux").stdout)
 
     assert data["host"]["broker"]["reason"] == "version-mismatch"
     assert data["host"]["broker"]["mode"] == "cgroup-v2"
@@ -440,7 +445,7 @@ def test_host_check_reads_broker_version_from_client_refusal_when_broker_cannot_
     install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
     install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0", discovery="config-fails")
 
-    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
@@ -454,7 +459,7 @@ def test_host_check_names_pipx_remediation_for_version_mismatch_on_pipx_host(tmp
     install_healthy_host_shims(bin_dir, home, agc_ver="0.15.0")
     install_agcoord_pair(bin_dir, tmp_path, client_ver="0.15.0", broker_ver="0.14.0", installers=("pipx",))
 
-    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+    data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux").stdout)
 
     finding = next(f for f in data["findings"] if f["component"] == "agcoord-broker")
     assert "pipx install --force 'agcoord>=0.14.0,<0.15.0'" in finding["remediation"]
@@ -546,7 +551,13 @@ def test_host_check_reports_leftover_agrein_cli_with_the_removal_that_host_setup
 ) -> None:
     log_path = tmp_path / "installers.jsonl"
     env, bin_dir = _leftover_agrein_host(tmp_path, installers=installers, log_path=log_path)
-    path = str(bin_dir / "agrein")
+    path = which_executable("agrein", env)
+    assert path is not None
+    expected_remediation = (
+        "gardenia host setup  # runs: uv tool uninstall agrein; if ($LASTEXITCODE -eq 0) { pipx uninstall agrein }"
+        if sys.platform == "win32" and owners == ["uv", "pipx"]
+        else remediation.format(path=path)
+    )
 
     proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env)
 
@@ -573,9 +584,9 @@ def test_host_check_reports_leftover_agrein_cli_with_the_removal_that_host_setup
     assert f"Leftover host CLI 'agrein' 0.8.0 found at {path}" in finding["message"]
     assert "plugin-only" in finding["message"]
     assert "still runs it" not in finding["message"]
-    assert finding["remediation"] == remediation.format(path=path)
+    assert finding["remediation"] == expected_remediation
     # Reporting only asks the installers what they list; nothing is removed.
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
     logged = [json.loads(line)["argv"][1:] for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert all(argv in (["tool", "list"], ["list", "--json"]) for argv in logged)
 
@@ -604,7 +615,7 @@ def test_host_check_names_the_clients_whose_agrein_plugin_still_runs_the_leftove
     )
     human = run_cli(["host", "check"], cwd=tmp_path, env=env).stdout
     assert "    agrein plugin still runs it on: codex (0.8.0), claude (0.8.0), agy (0.8.0)" in human
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_check_keeps_the_leftover_cli_while_a_project_scoped_agrein_plugin_still_runs_it(
@@ -647,7 +658,7 @@ def test_host_check_keeps_the_leftover_cli_while_a_project_scoped_agrein_plugin_
     )
     human = run_cli(["host", "check"], cwd=tmp_path, env=env).stdout
     assert f"    agrein plugin still runs it on: claude (project 0.8.0 in {project})" in human
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_check_lists_every_scope_of_the_agrein_plugin_and_names_each_copy_setup_cannot_refresh(
@@ -783,7 +794,7 @@ def test_host_check_keeps_the_leftover_cli_while_a_codex_agrein_plugin_from_anot
     )
     human = run_cli(["host", "check"], cwd=tmp_path, env=env).stdout
     assert "    agrein plugin still runs it on: codex (user 0.8.0 as agrein@fork)" in human
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_check_keeps_the_leftover_cli_when_the_only_codex_agrein_plugin_is_from_another_marketplace(
@@ -872,7 +883,7 @@ def test_host_check_allows_removing_the_leftover_cli_when_a_codex_agrein_plugin_
 def test_host_check_does_not_count_codex_copies_when_codex_is_not_on_path(tmp_path: Path) -> None:
     env, bin_dir = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
     add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0")
-    (bin_dir / "codex").unlink()
+    remove_shim(bin_dir, "codex")
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
@@ -1046,7 +1057,7 @@ def test_host_check_does_not_inspect_codex_when_codex_is_not_on_path(tmp_path: P
         installers={"uv": {"agrein": "0.8.0"}},
         agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
     )
-    (bin_dir / "codex").unlink()
+    remove_shim(bin_dir, "codex")
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
@@ -1063,7 +1074,7 @@ def test_host_check_ignores_codex_copies_while_codex_is_off_path(tmp_path: Path,
         installers={"uv": {"agrein": "0.8.0"}},
         agrein_client_vers={"codex": codex_version, "claude": "0.9.0", "agy": "0.9.0"},
     )
-    (bin_dir / "codex").unlink()
+    remove_shim(bin_dir, "codex")
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
@@ -1084,7 +1095,7 @@ def test_host_check_lists_each_clients_plugins_once_for_the_plugin_check_and_the
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     logged = [json.loads(line)["argv"] for line in log_path.read_text(encoding="utf-8").splitlines()]
-    listed = [Path(argv[0]).name for argv in logged if argv[1:4] == ["plugin", "list", "--json"]]
+    listed = [shim_command_name(argv[0]) for argv in logged if argv[1:4] == ["plugin", "list", "--json"]]
     assert sorted(listed) == ["agy", "claude", "codex"]
 
 
@@ -1095,8 +1106,8 @@ def test_host_check_cannot_assess_a_claude_or_agy_that_is_not_on_path(tmp_path: 
         installers={"uv": {"agrein": "0.8.0"}},
         agrein_client_vers={"codex": "0.9.0", "claude": "0.8.0", "agy": "0.8.0"},
     )
-    (bin_dir / "claude").unlink()
-    (bin_dir / "agy").unlink()
+    remove_shim(bin_dir, "claude")
+    remove_shim(bin_dir, "agy")
 
     data = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
 
@@ -1295,7 +1306,7 @@ def test_portula_companion_findings(tmp_path: Path, platform: str, enabled: bool
         codex_versions={"agrein": "0.12.0", "agcoord": "0.10.1", "portula": "0.4.0", "howhard": "7.3.3"},
         codex_enabled={"portula": enabled, "howhard": False},
     )
-    (bin_dir / "agr").unlink()
+    remove_shim(bin_dir, "agr")
     report = check_host(env=env, platform=platform, clients=["codex"])
     assert report["host"]["clis"]["portula"]["requires_tools"] == ["agroute", "howhard"]
     plugins = report["host"]["clients"]["codex"]["plugins"]
@@ -1321,7 +1332,7 @@ def test_host_check_linux_tmux_present_vs_missing(tmp_path: Path) -> None:
         "binary": "tmux",
         "min_version": None,
         "installed": True,
-        "path": str(bin_dir / "tmux"),
+        "path": which_executable("tmux", env),
         "version": None,
         "status": "ok",
         "reason": None,
@@ -1330,7 +1341,7 @@ def test_host_check_linux_tmux_present_vs_missing(tmp_path: Path) -> None:
     assert "Multiplexer tmux: ok (-)" in ok_human
 
     # Removing tmux fails Linux host check with an error finding.
-    (bin_dir / "tmux").unlink()
+    remove_shim(bin_dir, "tmux")
     missing_proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert missing_proc.returncode == 1, missing_proc.stdout + missing_proc.stderr
     missing_data = json.loads(missing_proc.stdout)
@@ -1368,8 +1379,8 @@ def test_host_check_darwin_skips_portula_and_multiplexer_with_zero_findings(tmp_
         ],
         codex_versions=healthy,
     )
-    (bin_dir / "agc").unlink()
-    (bin_dir / "portula").unlink()
+    remove_shim(bin_dir, "agc")
+    remove_shim(bin_dir, "portula")
 
     proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env, platform="darwin")
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1403,7 +1414,7 @@ def test_host_check_windows_zellij_multiplexer_matrix(
 ) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     install_healthy_host_shims(bin_dir, home, tmux_installed=False, zellij_ver=None)
-    (bin_dir / "agc").unlink()
+    remove_shim(bin_dir, "agc")
     if zellij_body is not None:
         make_python_shim(bin_dir, "zellij", zellij_body)
 
@@ -1431,7 +1442,7 @@ def test_host_check_release_ls_remote_remediation_quotes_for_windows_powershell(
 
     env, home, bin_dir = make_isolated_env(tmp_path)
     install_healthy_host_shims(bin_dir, home)
-    (bin_dir / "agc").unlink()
+    remove_shim(bin_dir, "agc")
     bad_url = r"file:///C:/O'Brien repos/agrein"
     cfg = tmp_path / "host.toml"
     cfg.write_text('plugin_channel = "release"\n', encoding="utf-8")

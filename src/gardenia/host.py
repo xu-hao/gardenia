@@ -10,6 +10,7 @@ import math
 import ntpath
 import os
 from pathlib import Path, PureWindowsPath
+import posixpath
 import re
 import shutil
 import tempfile
@@ -62,9 +63,11 @@ from gardenia.models import (
     normalize_windows_env,
     outside_repo_cwd,
     parse_version,
+    rmtree_force,
     run_cmd,
     temp_root,
     version_lt,
+    which_executable,
 )
 from gardenia.params import (
     ParamSchema,
@@ -174,6 +177,8 @@ def _resolve_local_source(
             else:
                 parts = PureWindowsPath(str(path)).parts
                 path = config_dir.joinpath(*parts) if parts else config_dir
+    elif str(path).startswith("/"):
+        return posixpath.normpath(str(path))
     elif not path.is_absolute():
         path = config_dir / path
     return os.path.normpath(os.path.abspath(path))
@@ -452,13 +457,7 @@ def parse_clients_arg(raw: str | None) -> list[str] | None:
 
 
 def _which(binary: str, env: Mapping[str, str], *, platform: str | None = None) -> str | None:
-    if is_windows(platform):
-        win_env = normalize_windows_env(env, platform=platform)
-        raw_path = win_env.get("PATH", "")
-        if os.name != "nt" and ";" not in raw_path and ":" in raw_path and not WINDOWS_DRIVE_PATH_RE.match(raw_path):
-            win_env["PATH"] = raw_path.replace(":", ";")
-        return _resolve_windows_executable(binary, win_env)
-    return shutil.which(binary, path=env.get("PATH"))
+    return which_executable(binary, env, platform=platform)
 
 
 def _tool_applies(spec: CliSpec, *, platform: str, with_agcoord: bool) -> bool:
@@ -1818,6 +1817,7 @@ def _host_snippet_targets(
         home=_effective_home(env, platform=platform),
         listings=listings,
         resolve=partial(_host_snippet_body, inventory=inventory),
+        platform=platform,
     )
 
 
@@ -2825,12 +2825,11 @@ def setup_host(
                     continue
                 for clone, install, pkg in staged_actions:
                     if action is clone:
-                        tmp = staging_dirs.enter_context(
-                            tempfile.TemporaryDirectory(
-                                prefix=f"gardenia-agy-{pkg}-",
-                                dir=_staging_temp_dir(effective_env, platform=effective_platform),
-                            )
+                        tmp = tempfile.mkdtemp(
+                            prefix=f"gardenia-agy-{pkg}-",
+                            dir=_staging_temp_dir(effective_env, platform=effective_platform),
                         )
+                        staging_dirs.callback(rmtree_force, tmp)
                         stage = str(Path(tmp) / "repo")
                         assert clone.command is not None and install.command is not None
                         clone.command[-1] = stage

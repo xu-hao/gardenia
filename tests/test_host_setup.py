@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tomllib
 from typing import Any
 
@@ -21,7 +22,9 @@ from conftest import (
     logged_calls,
     make_isolated_env,
     make_python_shim,
+    remove_shim,
     run_cli,
+    shim_command_name,
     UNREADABLE_PLUGIN_LISTS,
     unreadable_plugin_list_command,
 )
@@ -31,7 +34,7 @@ from gardenia import clients as clients_mod
 from gardenia.cli import main as cli_main
 import gardenia.host as host_mod
 from gardenia.host import setup_host
-from gardenia.models import SUPPORTED_CLIENTS, GardeniaError
+from gardenia.models import SUPPORTED_CLIENTS, GardeniaError, which_executable
 
 
 # A fake codex whose plugin list is readable and empty: a fresh host, with no plugin installed yet.
@@ -56,7 +59,7 @@ def _read_logged_commands(log_path: Path) -> list[list[str]]:
     out: list[list[str]] = []
     for line in log_path.read_text(encoding="utf-8").splitlines():
         argv = json.loads(line)["argv"]
-        out.append([Path(argv[0]).name, *argv[1:]])
+        out.append([shim_command_name(argv[0]), *argv[1:]])
     return out
 
 
@@ -97,6 +100,7 @@ def test_host_setup_dry_run_plans_without_mutating(tmp_path: Path) -> None:
         ],
         cwd=tmp_path,
         env=env,
+        platform="linux",
     )
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
@@ -124,7 +128,7 @@ def test_host_setup_preserves_enforced_cgroup_v2_broker_and_refuses_user_downgra
     install_healthy_host_shims(bin_dir, home, broker_mode="cgroup-v2", log_path=log_path)
 
     # --broker auto (even with --upgrade) must NEVER call agc host install --user!
-    proc_auto = run_cli(["host", "setup", "--broker", "auto", "--upgrade", "--json"], cwd=tmp_path, env=env)
+    proc_auto = run_cli(["host", "setup", "--broker", "auto", "--upgrade", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert proc_auto.returncode == 0, proc_auto.stderr
     cmds = _read_logged_commands(log_path)
     assert not any(c[:3] == ["agc", "host", "install"] for c in cmds)
@@ -141,7 +145,7 @@ def test_host_setup_preserves_enforced_cgroup_v2_broker_and_refuses_user_downgra
 
     # --broker user must refuse with exit 2 BEFORE executing any mutations!
     log_path.unlink()
-    proc_refuse = run_cli(["host", "setup", "--broker", "user", "--upgrade", "--json"], cwd=tmp_path, env=env)
+    proc_refuse = run_cli(["host", "setup", "--broker", "user", "--upgrade", "--json"], cwd=tmp_path, env=env, platform="linux")
     assert proc_refuse.returncode == 2
     refused_payload = json.loads(proc_refuse.stdout)
     assert refused_payload["ok"] is False
@@ -152,7 +156,12 @@ def test_host_setup_preserves_enforced_cgroup_v2_broker_and_refuses_user_downgra
 
     # --broker enforced --upgrade runs agc host upgrade --download.
     log_path.unlink()
-    proc_enf = run_cli(["host", "setup", "--broker", "enforced", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc_enf = run_cli(
+        ["host", "setup", "--broker", "enforced", "--upgrade", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
+    )
     assert proc_enf.returncode == 0, proc_enf.stderr
     enf_cmds = _read_logged_commands(log_path)
     assert ["agc", "host", "upgrade", "--download"] in enf_cmds
@@ -164,7 +173,7 @@ def test_host_setup_pipx_fallback_and_reserve_config_overwrite_safety(tmp_path: 
     _install_logging_installer(bin_dir, "pipx", log_path)
     install_healthy_host_shims(bin_dir, home, broker_mode="unreachable", log_path=log_path)
     # Remove howhard so pipx install howhard is triggered.
-    (bin_dir / "howhard").unlink()
+    remove_shim(bin_dir, "howhard")
 
     proc = run_cli(
         [
@@ -182,6 +191,7 @@ def test_host_setup_pipx_fallback_and_reserve_config_overwrite_safety(tmp_path: 
         ],
         cwd=tmp_path,
         env=env,
+        platform="linux",
     )
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
@@ -203,6 +213,7 @@ def test_host_setup_pipx_fallback_and_reserve_config_overwrite_safety(tmp_path: 
         ["host", "setup", "--clients", "agy", "--reserve-pct", "10", "--json"],
         cwd=tmp_path,
         env=env,
+        platform="linux",
     )
     assert proc_refuse.returncode == 2
     assert tomllib.loads(cfg_path.read_text(encoding="utf-8"))["agents"]["agy"]["host_reserve_pct"] == 5
@@ -212,6 +223,7 @@ def test_host_setup_pipx_fallback_and_reserve_config_overwrite_safety(tmp_path: 
         ["host", "setup", "--clients", "agy", "--reserve-pct", "10", "--overwrite-config", "--json"],
         cwd=tmp_path,
         env=env,
+        platform="linux",
     )
     assert proc_overwrite.returncode == 0, proc_overwrite.stderr
     assert tomllib.loads(cfg_path.read_text(encoding="utf-8"))["agents"]["agy"]["host_reserve_pct"] == 10
@@ -227,6 +239,7 @@ def test_host_setup_refuses_broker_mutation_on_probe_timeout_unless_skip_or_forc
     _install_logging_installer(bin_dir, "uv", log_path)
     install_healthy_host_shims(bin_dir, home, broker_mode="timeout", log_path=log_path)
 
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(host_mod, "BROKER_PROBE_TIMEOUT_SECONDS", 3.0)
     monkeypatch.setattr("os.environ", dict(env))
 
@@ -451,7 +464,7 @@ def test_host_setup_installs_or_upgrades_portula_cli_and_refreshes_drifted_portu
     missing_log = tmp_path / "missing.jsonl"
     _install_logging_installer(bin_missing, "uv", missing_log)
     install_healthy_host_shims(bin_missing, home_missing, log_path=missing_log)
-    (bin_missing / "portula").unlink()
+    remove_shim(bin_missing, "portula")
 
     res_missing = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env_missing)
     assert res_missing.returncode == 0, res_missing.stderr
@@ -508,7 +521,7 @@ def test_host_setup_refreshes_installed_plugins_when_linked_cli_changes(
     # Every client has the portula plugin at 0.1.0, so it never drifts from the pre-setup CLI.
     install_healthy_host_shims(bin_dir, home, portula_ver="0.1.0", log_path=log_path)
     if not cli_present:
-        (bin_dir / "portula").unlink()
+        remove_shim(bin_dir, "portula")
     args = ["host", "setup", "--clients", "agy,claude,codex", "--json"]
 
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
@@ -540,7 +553,7 @@ def test_host_setup_keeps_disabled_claude_plugin_disabled_when_linked_cli_change
         ],
         log_path=log_path,
     )
-    (bin_dir / "portula").unlink()
+    remove_shim(bin_dir, "portula")
 
     proc = run_cli(["host", "setup", "--clients", "claude", "--json"], cwd=tmp_path, env=env)
     assert proc.returncode == 0, proc.stderr
@@ -677,7 +690,7 @@ def test_host_setup_refreshes_agrein_plugin_then_uninstalls_leftover_agrein_cli(
     assert (actions[-1]["component"], actions[-1]["command"], actions[-1]["status"]) == ("agrein", uninstall, "planned")
     assert "leftover agrein CLI 0.8.0" in actions[-1]["description"]
     assert not any(c in planned_cmds for c in _read_logged_commands(log_path))
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
     log_path.unlink()
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
@@ -707,35 +720,39 @@ def test_host_setup_refreshes_agrein_plugin_but_leaves_leftover_cli_that_no_inst
 ) -> None:
     # uv is present and lists other tools, but not agrein: something else installed this CLI.
     env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"howhard": "7.3.3"}})
+    agrein_path = which_executable("agrein", env)
+    assert agrein_path is not None
 
     planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
     assert planned.returncode == 0, planned.stderr
     actions = json.loads(planned.stdout)["actions"]
     assert [a["command"] for a in actions if a["kind"] == "command"] == _AGREIN_REFRESH_COMMANDS
     assert (actions[-1]["component"], actions[-1]["kind"], actions[-1]["status"]) == ("agrein", "skip", "skipped")
-    assert str(bin_dir / "agrein") in actions[-1]["description"]
+    assert agrein_path in actions[-1]["description"]
     assert "neither uv nor pipx lists it" in actions[-1]["description"]
 
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stderr
     assert not any(c[1:3] == ["tool", "uninstall"] or c[:2] == ["pipx", "uninstall"] for c in _read_logged_commands(log_path))
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_keeps_leftover_agrein_cli_when_the_plugin_refresh_fails(tmp_path: Path) -> None:
     env, bin_dir, log_path = _leftover_agrein_host(tmp_path, installers={"uv": {"agrein": "0.8.0"}})
     # The very first refresh command fails; every other call reaches the healthy fake.
-    real_agy = bin_dir / "agy"
-    real_agy.rename(bin_dir / "agy-real")
+    real_agy_script = bin_dir / ("agy.py" if (bin_dir / "agy.py").exists() else "agy")
+    saved_agy = bin_dir / "agy-real.py"
+    real_agy_script.rename(saved_agy)
+    remove_shim(bin_dir, "agy")
     make_python_shim(
         bin_dir,
         "agy",
         f"""
-        import os, sys
+        import subprocess, sys
         if sys.argv[1:] == ["plugin", "uninstall", "agrein"]:
             sys.stderr.write("agy: plugin is in use\\n")
             sys.exit(1)
-        os.execv({str(bin_dir / "agy-real")!r}, ["agy", *sys.argv[1:]])
+        sys.exit(subprocess.call([sys.executable, {str(saved_agy)!r}, *sys.argv[1:]]))
         """,
         log_path=log_path,
     )
@@ -754,7 +771,7 @@ def test_host_setup_keeps_leftover_agrein_cli_when_the_plugin_refresh_fails(tmp_
     )
     assert [a["status"] for a in data["actions"] if a["status"] == "failed"] == ["failed"]
     assert ["uv", "tool", "uninstall", "agrein"] not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_keeps_leftover_agrein_cli_while_a_client_outside_clients_runs_the_old_plugin(
@@ -764,6 +781,8 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_client_outside_clients_run
     env, bin_dir, log_path = _leftover_agrein_host(
         tmp_path, installers={"uv": {"agrein": "0.8.0"}}, agrein_disabled=("claude",)
     )
+    agrein_path = which_executable("agrein", env)
+    assert agrein_path is not None
     args = ["host", "setup", "--clients", "agy", "--json"]
 
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
@@ -774,7 +793,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_client_outside_clients_run
     assert [a["command"] for a in actions if a["kind"] == "command"] == _AGY_AGREIN_REFRESH
     keep = actions[-1]
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
-    assert str(bin_dir / "agrein") in keep["description"]
+    assert agrein_path in keep["description"]
     assert "the installed agrein plugin on codex (0.8.0), claude (0.8.0) still runs it" in keep["description"]
     assert "'gardenia host setup --upgrade --clients codex,claude'" in keep["description"]
 
@@ -782,7 +801,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_client_outside_clients_run
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == _AGY_AGREIN_REFRESH
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_removes_leftover_agrein_cli_in_the_run_that_refreshes_the_left_out_clients(tmp_path: Path) -> None:
@@ -866,7 +885,7 @@ def test_host_setup_keeps_leftover_agrein_cli_when_a_left_out_agrein_plugin_is_o
     assert f"the installed agrein plugin on claude ({label}) still runs it" in actions[-1]["description"]
     assert "'gardenia host setup --upgrade --clients claude'" in actions[-1]["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 @pytest.mark.parametrize("scope", ["project", "local"])
@@ -884,6 +903,8 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_project_or_local_scoped_ag
             {"version": "0.8.0", "scope": scope, "projectPath": str(project)},
         ],
     )
+    agrein_path = which_executable("agrein", env)
+    assert agrein_path is not None
 
     planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
 
@@ -894,7 +915,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_project_or_local_scoped_ag
     keep = actions[-1]
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
     assert keep["description"] == (
-        f"Keeping agrein CLI 0.8.0 at {bin_dir / 'agrein'}: the installed agrein plugin on claude "
+        f"Keeping agrein CLI 0.8.0 at {agrein_path}: the installed agrein plugin on claude "
         f"({scope} 0.8.0 in {project}) still runs it. To remove it, run "
         f"'claude plugin update agrein@agrein --scope {scope}' "
         f"(or 'claude plugin uninstall agrein@agrein --scope {scope}') in {project}; then run "
@@ -904,7 +925,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_project_or_local_scoped_ag
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == []
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_refreshes_the_user_scoped_agrein_plugin_but_keeps_the_cli_for_a_project_copy_it_cannot_refresh(
@@ -936,7 +957,7 @@ def test_host_setup_refreshes_the_user_scoped_agrein_plugin_but_keeps_the_cli_fo
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == _AGREIN_REFRESH_COMMANDS[2:4]
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_names_every_project_and_local_agrein_copy_it_cannot_refresh(tmp_path: Path) -> None:
@@ -1039,7 +1060,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_an_agrein_plugin_from_anothe
         "then run 'gardenia host setup'."
     ) in keep["description"]
     assert _agrein_commands(_read_logged_commands(log_path)) == []
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 _CODEX_FORK_STEP = (
@@ -1058,6 +1079,8 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_codex_agrein_plugin_from_a
         installers={"uv": {"agrein": "0.8.0"}},
         agrein_client_vers={"codex": None, "claude": "0.9.0", "agy": "0.9.0"},
     )
+    agrein_path = which_executable("agrein", env)
+    assert agrein_path is not None
     add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0")
 
     planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
@@ -1070,7 +1093,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_codex_agrein_plugin_from_a
     keep = actions[-1]
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
     assert keep["description"] == (
-        f"Keeping agrein CLI 0.8.0 at {bin_dir / 'agrein'}: the installed agrein plugin on codex "
+        f"Keeping agrein CLI 0.8.0 at {agrein_path}: the installed agrein plugin on codex "
         f"(user 0.8.0 as agrein@fork) still runs it. To remove it, {_CODEX_FORK_STEP}; then run "
         "'gardenia host setup'. Setup removes the CLI once no installed agrein plugin runs it."
     )
@@ -1078,7 +1101,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_codex_agrein_plugin_from_a
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_refreshes_the_codex_agrein_plugin_but_keeps_the_cli_for_a_copy_from_another_marketplace(
@@ -1105,7 +1128,7 @@ def test_host_setup_refreshes_the_codex_agrein_plugin_but_keeps_the_cli_for_a_co
     live = run_cli(_LEFTOVER_ARGS, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == _AGREIN_REFRESH_COMMANDS[4:]
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 @pytest.mark.parametrize(
@@ -1143,7 +1166,7 @@ def test_host_setup_keeps_leftover_agrein_cli_when_a_codex_agrein_plugin_from_an
     assert keep["kind"] == "skip"
     assert clause in keep["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_keeps_leftover_agrein_cli_when_a_refresh_exits_zero_but_a_legacy_copy_stays_listed(
@@ -1167,7 +1190,7 @@ def test_host_setup_keeps_leftover_agrein_cli_when_a_refresh_exits_zero_but_a_le
     assert (keep["kind"], keep["status"]) == ("skip", "skipped")
     assert "after this run's refreshes, the installed agrein plugin on claude (0.8.0) still runs it" in keep["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_removes_leftover_agrein_cli_when_a_codex_agrein_plugin_from_another_marketplace_is_plugin_only(
@@ -1297,7 +1320,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_n
     # Setup installs, updates and enables nothing for the unscoped copy, and keeps the CLI.
     assert _claude_plugin_changes(logged) == []
     assert _UNINSTALL_AGREIN not in logged
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 @pytest.mark.parametrize(
@@ -1343,7 +1366,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_claude_agrein_plugin_has_a
     assert f"the installed agrein plugin on claude ({label}) still runs it." in keep["description"]
     assert f"To remove it, {step}; then run 'gardenia host setup'." in keep["description"]
     assert _agrein_commands(_read_logged_commands(log_path)) == []
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_removes_leftover_agrein_cli_while_codex_is_off_path(tmp_path: Path) -> None:
@@ -1353,7 +1376,7 @@ def test_host_setup_removes_leftover_agrein_cli_while_codex_is_off_path(tmp_path
         installers={"uv": {"agrein": "0.8.0"}},
         agrein_client_vers={"codex": "0.8.0", "claude": "0.9.0", "agy": "0.9.0"},
     )
-    (bin_dir / "codex").unlink()
+    remove_shim(bin_dir, "codex")
     args = ["host", "setup", "--json"]
 
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
@@ -1379,7 +1402,7 @@ def test_host_setup_removes_leftover_agrein_cli_when_codex_off_path_has_no_old_a
         installers={"uv": {"agrein": "0.8.0"}},
         agrein_client_vers={"codex": codex_version, "claude": "0.9.0", "agy": "0.9.0"},
     )
-    (bin_dir / "codex").unlink()
+    remove_shim(bin_dir, "codex")
     args = ["host", "setup", "--json"]
 
     planned = run_cli([*args, "--dry-run"], cwd=tmp_path, env=env)
@@ -1418,7 +1441,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_the_host_config_leaves_an_ol
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == _AGY_AGREIN_REFRESH
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 @pytest.mark.parametrize("clients", ["agy", "claude"])
@@ -1479,7 +1502,7 @@ def test_host_setup_uninstalls_leftover_agrein_cli_without_refreshing_plugin_onl
     plugin_steps = [a for a in actions if a["component"] in ("agy:agrein", "claude:agrein", "codex:agrein")]
     assert [a["status"] for a in plugin_steps] == ["skipped"] * 3
     assert all("(0.9.0) is up to date" in a["description"] for a in plugin_steps)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_leaves_agrein_cli_alone_when_host_config_defines_that_tool(tmp_path: Path) -> None:
@@ -1499,7 +1522,7 @@ def test_host_setup_leaves_agrein_cli_alone_when_host_config_defines_that_tool(t
     # The configured tool is the host's own: it is checked like any CLI, and nothing is retired.
     assert [a["command"] for a in actions if a["kind"] == "command"] == []
     assert any(a["component"] == "agrein" and "already satisfies >= 0.8.0" in a["description"] for a in actions)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_does_not_compare_agrein_plugin_version_with_any_cli(tmp_path: Path) -> None:
@@ -1544,14 +1567,16 @@ def _agcoord_pair_host(
 
 
 def _agc_reaches_broker(bin_dir: Path, env: dict[str, str]) -> bool:
+    agc_exe = which_executable("agc", env)
+    assert agc_exe is not None
     proc = subprocess.run(
-        [str(bin_dir / "agc"), "--json", "list", "--limit", "1"], env=env, capture_output=True, text=True, check=False
+        [agc_exe, "--json", "list", "--limit", "1"], env=env, capture_output=True, text=True, check=False
     )
     return proc.returncode == 0
 
 
 def _broker_errors(tmp_path: Path, env: dict[str, str]) -> list[dict[str, str]]:
-    check = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env).stdout)
+    check = json.loads(run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux").stdout)
     return [f for f in check["findings"] if f["component"] == "agcoord-broker" and f["severity"] == "error"]
 
 
@@ -1568,7 +1593,10 @@ def test_host_setup_upgrade_keeps_agc_client_on_preserved_broker_minor_line(
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
 
     proc = run_cli(
-        ["host", "setup", "--upgrade", "--installer", installer, "--clients", "agy", "--json"], cwd=tmp_path, env=env
+        ["host", "setup", "--upgrade", "--installer", installer, "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1587,7 +1615,10 @@ def test_host_setup_upgrade_moves_agc_client_to_new_minor_when_same_run_upgrades
     env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
 
     proc = run_cli(
-        ["host", "setup", "--upgrade", "--broker", "enforced", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+        ["host", "setup", "--upgrade", "--broker", "enforced", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1602,7 +1633,7 @@ def test_host_setup_returns_skewed_agc_client_to_running_broker_minor_line(tmp_p
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0")
     assert not _agc_reaches_broker(bin_dir, env)
 
-    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _agc_reaches_broker(bin_dir, env)
@@ -1630,7 +1661,9 @@ def test_host_setup_refuses_agc_client_change_it_cannot_keep_on_broker_minor_lin
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(f'[[tools]]\nname = "agcoord"\n{tool_override}\n', encoding="utf-8")
 
-    proc = run_cli(["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux"
+    )
 
     assert proc.returncode == 2, proc.stdout + proc.stderr
     error = json.loads(proc.stdout)["error"]
@@ -1650,7 +1683,9 @@ def test_host_setup_upgrade_leaves_unpinnable_agc_client_already_on_broker_minor
         '[[tools]]\nname = "agcoord"\ninstall_target = "git+https://example.invalid/agcoord.git"\n', encoding="utf-8"
     )
 
-    proc = run_cli(["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux"
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _agc_reaches_broker(bin_dir, env)
@@ -1670,7 +1705,9 @@ def test_host_setup_upgrade_holds_agc_client_to_its_own_line_when_reachable_brok
 ) -> None:
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1", discovery=discovery)
 
-    proc = run_cli(["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(
+        ["host", "setup", "--upgrade", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux"
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _agc_reaches_broker(bin_dir, env)
@@ -1687,7 +1724,10 @@ def test_host_setup_upgrade_holds_agc_client_to_its_own_line_when_skipped_broker
     )
 
     proc = run_cli(
-        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1702,7 +1742,10 @@ def test_host_setup_refuses_agc_client_change_when_neither_client_nor_broker_lin
     )
 
     proc = run_cli(
-        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
     )
 
     assert proc.returncode == 2, proc.stdout + proc.stderr
@@ -1716,7 +1759,10 @@ def test_host_setup_upgrade_with_broker_skip_keeps_agc_client_on_broker_minor_li
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
 
     proc = run_cli(
-        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+        ["host", "setup", "--upgrade", "--broker", "skip", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1728,7 +1774,10 @@ def test_host_setup_upgrade_with_broker_user_moves_agc_client_and_user_broker_to
     env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1", broker_mode="admission-only")
 
     proc = run_cli(
-        ["host", "setup", "--upgrade", "--broker", "user", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+        ["host", "setup", "--upgrade", "--broker", "user", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1741,7 +1790,12 @@ def test_host_setup_upgrade_with_broker_user_moves_agc_client_and_user_broker_to
 def test_host_setup_returns_skewed_agc_client_to_broker_minor_line_with_pipx(tmp_path: Path) -> None:
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0")
 
-    proc = run_cli(["host", "setup", "--installer", "pipx", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(
+        ["host", "setup", "--installer", "pipx", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _agc_reaches_broker(bin_dir, env)
@@ -1752,7 +1806,7 @@ def test_host_setup_moves_agc_client_older_than_broker_up_to_broker_minor_line(t
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.13.2")
     assert not _agc_reaches_broker(bin_dir, env)
 
-    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _agc_reaches_broker(bin_dir, env)
@@ -1766,9 +1820,11 @@ def test_host_setup_installs_missing_agc_client_unconstrained_because_no_broker_
     tmp_path: Path,
 ) -> None:
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.14.1")
-    (bin_dir / "agc").unlink()
+    remove_shim(bin_dir, "agc")
 
-    proc = run_cli(["host", "setup", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(
+        ["host", "setup", "--broker", "skip", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux"
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert ["uv", "tool", "install", "agcoord"] in _read_logged_commands(log_path)
@@ -1778,7 +1834,10 @@ def test_host_setup_upgrades_enforced_broker_and_skewed_agc_client_together(tmp_
     env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0")
 
     proc = run_cli(
-        ["host", "setup", "--upgrade", "--broker", "enforced", "--clients", "agy", "--json"], cwd=tmp_path, env=env
+        ["host", "setup", "--upgrade", "--broker", "enforced", "--clients", "agy", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="linux",
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1797,7 +1856,9 @@ def test_host_setup_refuses_broker_user_over_broker_a_skewed_agc_client_cannot_r
 ) -> None:
     env, _bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0", discovery=discovery)
 
-    proc = run_cli(["host", "setup", "--broker", "user", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(
+        ["host", "setup", "--broker", "user", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux"
+    )
 
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert expected_in_error in json.loads(proc.stdout)["error"]
@@ -1808,7 +1869,7 @@ def test_host_setup_refuses_broker_user_over_broker_a_skewed_agc_client_cannot_r
 def test_host_setup_returns_skewed_agc_client_using_broker_version_from_client_refusal(tmp_path: Path) -> None:
     env, bin_dir, log_path = _agcoord_pair_host(tmp_path, client_ver="0.15.0", discovery="config-fails")
 
-    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env)
+    proc = run_cli(["host", "setup", "--clients", "agy", "--json"], cwd=tmp_path, env=env, platform="linux")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _agc_reaches_broker(bin_dir, env)
@@ -1846,6 +1907,8 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_nameless_codex_agrein_fork
         installers={"uv": {"agrein": "0.8.0"}},
         agrein_client_vers={"codex": None, "claude": "0.9.0", "agy": "0.9.0"},
     )
+    agrein_path = which_executable("agrein", env)
+    assert agrein_path is not None
     add_codex_plugin(tmp_path / "home", "agrein@fork", version="0.8.0", named=False)
 
     planned = run_cli([*_LEFTOVER_ARGS, "--dry-run"], cwd=tmp_path, env=env)
@@ -1855,7 +1918,7 @@ def test_host_setup_keeps_leftover_agrein_cli_while_a_nameless_codex_agrein_fork
     keep = json.loads(planned.stdout)["actions"][-1]
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
     assert keep["description"] == (
-        f"Keeping agrein CLI 0.8.0 at {bin_dir / 'agrein'}: the installed agrein plugin on codex "
+        f"Keeping agrein CLI 0.8.0 at {agrein_path}: the installed agrein plugin on codex "
         f"(user 0.8.0 as agrein@fork) still runs it. To remove it, {_CODEX_FORK_STEP}; then run "
         "'gardenia host setup'. Setup removes the CLI once no installed agrein plugin runs it."
     )
@@ -1912,7 +1975,7 @@ def test_host_setup_keeps_leftover_agrein_cli_when_codex_lists_a_malformed_entry
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
     assert "the agrein plugin on codex could not be read, so it may still run it" in keep["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def _append_listed_entry(home: Path, client: str, entry: Any) -> None:
@@ -1987,7 +2050,7 @@ def test_host_setup_keeps_the_leftover_cli_when_codex_relists_an_unusable_identi
     assert (keep["component"], keep["kind"], keep["status"]) == ("agrein", "skip", "skipped")
     assert "the agrein plugin on codex could not be read, so it may still run it" in keep["description"]
     assert _UNINSTALL_AGREIN not in _read_logged_commands(log_path)
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 @pytest.mark.parametrize("client", ["codex", "claude", "agy"])
@@ -2341,7 +2404,7 @@ def test_host_setup_keeps_retired_cli_for_a_disabled_codex_copy(tmp_path: Path) 
     live = run_cli(args, cwd=tmp_path, env=env)
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == []
-    assert (bin_dir / "agrein").exists()
+    assert which_executable("agrein", env) is not None
 
 
 def test_host_setup_windows_installs_portula_skips_agcoord_and_writes_appdata_reserves(tmp_path: Path) -> None:
@@ -2405,7 +2468,7 @@ def test_host_setup_windows_failed_action_formats_powershell_recovery_via_cli(tm
     env["APPDATA"] = str(appdata)
     install_healthy_host_shims(bin_dir, home)
     install_installer_shim(bin_dir, "uv")
-    (bin_dir / "agc").unlink()
+    remove_shim(bin_dir, "agc")
 
     plugin_dir = tmp_path / "O'Brien plugins" / "demo"
     plugin_dir.mkdir(parents=True)

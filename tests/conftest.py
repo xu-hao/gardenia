@@ -45,7 +45,13 @@ def _write_windows_cmd_wrapper(path: Path, command: str) -> Path:
 def remove_shim(bin_dir: Path, name: str) -> None:
     """Remove a shim (or wrapper) from ``bin_dir`` across POSIX and Windows."""
 
-    for candidate in (bin_dir / name, bin_dir / f"{name}.cmd", bin_dir / f"{name}.py"):
+    for candidate in (
+        bin_dir / name,
+        bin_dir / f"{name}.cmd",
+        bin_dir / f"{name}.bat",
+        bin_dir / f"{name}.exe",
+        bin_dir / f"{name}.py",
+    ):
         candidate.unlink(missing_ok=True)
 
 
@@ -552,15 +558,18 @@ def set_plugin_list_mode(home: Path, client: str, *, plain: str = "list", flag: 
     plugin_list_behavior_path(home, client).write_text(json.dumps({"flag": flag, "plain": plain}), encoding="utf-8")
 
 
-def _shim_command_name(argv0: str) -> str:
+def shim_command_name(argv0: str) -> str:
     """Normalize an argv[0] path to its shim command name across POSIX and Windows."""
 
     name = argv0.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
     lower = name.lower()
-    for suffix in (".py", ".cmd", ".exe"):
+    for suffix in (".py", ".cmd", ".bat", ".exe"):
         if lower.endswith(suffix):
             return name[: -len(suffix)]
     return name
+
+
+_shim_command_name = shim_command_name
 
 
 def logged_calls(log_path: Path, client: str) -> list[list[str]]:

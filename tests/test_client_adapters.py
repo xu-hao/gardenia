@@ -612,7 +612,7 @@ def test_codex_cache_is_not_read_through_a_marketplace_or_version_that_is_not_on
         "plugins/cache/a\\b/agrein/0.9.0",
         "plugins/cache/agrein/agrein/0.9.0/extra",
     ):
-        (codex_home / planted).mkdir(parents=True)
+        (codex_home / planted).mkdir(parents=True, exist_ok=True)
     entry = {"pluginId": "agrein@agrein", "name": "agrein", "marketplaceName": marketplace, "version": version}
     path, env, home = _codex(tmp_path, json.dumps({"installed": [{**entry, "installed": True, "enabled": True}], "available": []}))
     env["CODEX_HOME"] = str(codex_home)
