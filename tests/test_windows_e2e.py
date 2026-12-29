@@ -856,6 +856,314 @@ def test_rmtree_force_concurrent_link_replacement_preserves_external_target(
         assert not (ro_ext.stat().st_mode & stat.S_IWRITE)
 
 
+def test_rmtree_force_post_open_directory_replacement_preserves_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify object-bound directory deletion preserves any directory swapped in after open/scan."""
+
+    if os.name != "nt":
+        # 1. Child directory replaced after being opened and emptied, before parent rmdir runs.
+        tree = tmp_path / "post-open-child-tree"
+        victim = tree / "victim-child"
+        victim.mkdir(parents=True)
+        (victim / "inside.txt").write_text("ephemeral\n", encoding="utf-8")
+        moved_child = tmp_path / "moved-aside-child"
+        real_unlink = os.unlink
+        child_swapped = False
+
+        def swap_child_after_unlink(target: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal child_swapped
+            real_unlink(target, *args, **kwargs)
+            if not child_swapped and os.fspath(target) == "inside.txt":
+                child_swapped = True
+                os.rename(victim, moved_child)
+                victim.mkdir()
+                (victim / "keep-after-swap.txt").write_text("keep\n", encoding="utf-8")
+                (victim / "keep-after-swap.txt").unlink()  # leave replacement empty so naive rmdir would succeed!
+
+        with monkeypatch.context() as mp:
+            mp.setattr(models_mod.os, "unlink", swap_child_after_unlink)
+            rmtree_force(tree)
+
+        assert child_swapped is True
+        assert victim.is_dir(), "Replacement empty child directory was unlinked despite inode mismatch"
+        assert moved_child.is_dir()
+
+        # 2. Root directory replaced after being opened and emptied, before parent rmdir runs.
+        root_tree = tmp_path / "post-open-root-tree"
+        root_tree.mkdir()
+        (root_tree / "inside-root.txt").write_text("ephemeral\n", encoding="utf-8")
+        moved_root = tmp_path / "moved-aside-root"
+        root_swapped = False
+
+        def swap_root_after_unlink(target: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal root_swapped
+            real_unlink(target, *args, **kwargs)
+            if not root_swapped and os.fspath(target) == "inside-root.txt":
+                root_swapped = True
+                os.rename(root_tree, moved_root)
+                root_tree.mkdir()  # brand-new empty directory at root_tree path
+
+        with monkeypatch.context() as mp:
+            mp.setattr(models_mod.os, "unlink", swap_root_after_unlink)
+            rmtree_force(root_tree)
+
+        assert root_swapped is True
+        assert root_tree.is_dir(), "Replacement empty root directory was unlinked despite inode mismatch"
+        assert moved_root.is_dir()
+    else:
+        # On Windows, active directory handles omit FILE_SHARE_DELETE (preventing concurrent rename/swap)
+        # and mark deletion directly via SetFileInformationByHandle prior to CloseHandle (zero os.rmdir window).
+        win_tree = tmp_path / "post-open-win-tree"
+        win_victim = win_tree / "win-victim"
+        win_victim.mkdir(parents=True)
+        (win_victim / "inside.txt").write_text("ephemeral\n", encoding="utf-8")
+        ro_subdir = win_tree / "ro-subdir"
+        ro_subdir.mkdir()
+        ro_file = ro_subdir / "ro.txt"
+        ro_file.write_text("ro\n", encoding="utf-8")
+        ro_file.chmod(stat.S_IREAD)
+        ro_subdir.chmod(stat.S_IREAD)
+        ext_dir = tmp_path / "win-ext-keep"
+        ext_dir.mkdir()
+        (ext_dir / "keep.txt").write_text("untouched\n", encoding="utf-8")
+        junc = win_tree / "junc"
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(junc), str(ext_dir)],
+            check=True,
+            capture_output=True,
+        )
+
+        moved_win = tmp_path / "moved-aside-win"
+        real_unlink = os.unlink
+        real_rmdir = os.rmdir
+        rename_blocked = False
+        rmdir_calls: list[str] = []
+
+        def check_pinned_on_unlink(target: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal rename_blocked
+            real_unlink(target, *args, **kwargs)
+            if not rename_blocked and str(target).endswith("inside.txt"):
+                try:
+                    os.rename(win_victim, moved_win)
+                except PermissionError:
+                    rename_blocked = True
+
+        def spy_rmdir(target: Any, *args: Any, **kwargs: Any) -> None:
+            rmdir_calls.append(os.fspath(target))
+            real_rmdir(target, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(models_mod.os, "unlink", check_pinned_on_unlink)
+            mp.setattr(models_mod.os, "rmdir", spy_rmdir)
+            rmtree_force(win_tree)
+
+        assert rename_blocked is True
+        assert rmdir_calls == []
+        assert not win_tree.exists()
+        assert not moved_win.exists()
+        assert (ext_dir / "keep.txt").read_text(encoding="utf-8") == "untouched\n"
+
+    # Portable Win32 struct ABI and handle-lifecycle order check on all platforms:
+    # SetFileInformationByHandle (FileBasicInfo=0 -> FileDispositionInfoEx=21 -> FileDispositionInfo=4)
+    # runs strictly BEFORE CloseHandle, never touches FileBasicInfo on reparse points, and never calls os.rmdir.
+    assert ctypes.sizeof(models_mod._FileDispositionInfo) == 1
+    assert ctypes.sizeof(models_mod._FileDispositionInfoEx) == 4
+    assert ctypes.sizeof(models_mod._FileBasicInfo) == 40
+
+    win_events: list[tuple[str, int, int]] = []
+
+    class FakeWinK32:
+        def SetFileInformationByHandle(self, handle: int, cls_id: int, buf: Any, size: int) -> int:
+            win_events.append(("set_info", handle, cls_id))
+            if cls_id == 21:
+                return 0  # exercise fallback from FileDispositionInfoEx (21) to FileDispositionInfo (4)
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            win_events.append(("close", handle, 0))
+            return 1
+
+    class _EmptyScandir:
+        def __enter__(self) -> _EmptyScandir:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+        def __iter__(self) -> Any:
+            return iter(())
+
+    fake_k32 = FakeWinK32()
+    # Read-only directory (0x11 = DIRECTORY | READONLY): clears READONLY (0), tries Ex (21), sets Disposition (4), then closes.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            models_mod,
+            "_open_windows_delete_nofollow_handle",
+            lambda target, *, share: (fake_k32, 777, 0x00000010 | 0x00000001),
+        )
+        mp.setattr(models_mod.os, "scandir", lambda p: _EmptyScandir())
+        mp.setattr(
+            models_mod.os,
+            "rmdir",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("os.rmdir must not be called")),
+        )
+        models_mod._rmtree_walk_windows("C:\\synthetic\\ro-dir")
+
+    assert win_events == [
+        ("set_info", 777, 0),
+        ("set_info", 777, 21),
+        ("set_info", 777, 4),
+        ("close", 777, 0),
+    ]
+
+    # Reparse point with READONLY bit (0x411): must NOT call FileBasicInfo (0), only disposition before close.
+    win_events.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            models_mod,
+            "_open_windows_delete_nofollow_handle",
+            lambda target, *, share: (fake_k32, 888, 0x00000400 | 0x00000010 | 0x00000001),
+        )
+        models_mod._rmtree_walk_windows("C:\\synthetic\\reparse-dir")
+
+    assert win_events == [
+        ("set_info", 888, 21),
+        ("set_info", 888, 4),
+        ("close", 888, 0),
+    ]
+
+
+def test_rmtree_force_mode_000_without_procfs_handles_fallback_or_fails_closed_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify unavailable /proc/self/fd tries safe AT_SYMLINK_NOFOLLOW chmod or fails closed without following links."""
+
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        # Probe whether the current OS kernel/libc supports non-following dir_fd chmod on directories.
+        probe_parent = tmp_path / "probe-parent"
+        probe_parent.mkdir()
+        probe_dir = probe_parent / "probe-d"
+        probe_dir.mkdir(mode=0o000)
+        parent_fd = os.open(probe_parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        kernel_nofollow_dir_chmod = False
+        try:
+            os.chmod("probe-d", 0o700, dir_fd=parent_fd, follow_symlinks=False)
+            kernel_nofollow_dir_chmod = True
+        except (NotImplementedError, ValueError, OSError):
+            probe_dir.chmod(0o700)
+        finally:
+            os.close(parent_fd)
+
+        real_chmod = os.chmod
+        unsafe_following_calls: list[Any] = []
+
+        # Case A: /proc/self/fd is unmounted/inaccessible on an O_PATH host, while OS dir_fd nofollow chmod is untouched.
+        tree_a = tmp_path / "noproc-tree-a"
+        sub_a = tree_a / "mode000-a"
+        sub_a.mkdir(parents=True)
+        (sub_a / "payload.txt").write_text("a\n", encoding="utf-8")
+        sub_a.chmod(0o000)
+
+        def chmod_no_procfs(target: Any, mode: int, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> None:
+            path_str = os.fspath(target) if not isinstance(target, int) else str(target)
+            if path_str.startswith("/proc/self/fd/"):
+                raise FileNotFoundError(errno.ENOENT, "procfs unavailable", path_str)
+            if follow_symlinks and not isinstance(target, int):
+                unsafe_following_calls.append(path_str)
+            if dir_fd is not None:
+                real_chmod(target, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+            else:
+                real_chmod(target, mode, follow_symlinks=follow_symlinks)
+
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(models_mod.os, "chmod", chmod_no_procfs)
+                rmtree_force(tree_a)
+            assert unsafe_following_calls == []
+            if kernel_nofollow_dir_chmod:
+                assert not tree_a.exists()
+        finally:
+            if sub_a.exists():
+                real_chmod(sub_a, 0o700)
+
+        # Case B: Both /proc/self/fd AND AT_SYMLINK_NOFOLLOW fchmodat are unavailable (older Linux container without /proc),
+        # including an external symlink target to prove fail-closed never falls back to symlink-following chmod.
+        ext_target = tmp_path / "ext-noproc-target"
+        ext_target.mkdir(mode=0o751)
+        (ext_target / "keep.txt").write_text("safe\n", encoding="utf-8")
+
+        tree_b = tmp_path / "noproc-tree-b"
+        sub_b = tree_b / "mode000-b"
+        sub_b.mkdir(parents=True)
+        (sub_b / "payload.txt").write_text("b\n", encoding="utf-8")
+        (tree_b / "sibling.txt").write_text("sibling\n", encoding="utf-8")
+        (tree_b / "ext-link").symlink_to(ext_target, target_is_directory=True)
+        sub_b.chmod(0o000)
+
+        def chmod_neither_supported(
+            target: Any, mode: int, *, dir_fd: int | None = None, follow_symlinks: bool = True
+        ) -> None:
+            path_str = os.fspath(target) if not isinstance(target, int) else str(target)
+            if path_str.startswith("/proc/self/fd/"):
+                raise FileNotFoundError(errno.ENOENT, "procfs unavailable", path_str)
+            if not follow_symlinks:
+                raise NotImplementedError("AT_SYMLINK_NOFOLLOW unavailable without procfs")
+            if not isinstance(target, int):
+                unsafe_following_calls.append(path_str)
+                raise AssertionError(f"Unsafe symlink-following chmod called on {path_str}")
+            real_chmod(target, mode)
+
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(models_mod.os, "chmod", chmod_neither_supported)
+                rmtree_force(tree_b)
+            assert unsafe_following_calls == []
+            assert not (tree_b / "sibling.txt").exists()
+            assert not (tree_b / "ext-link").is_symlink()
+            assert sub_b.is_dir()
+            assert stat.S_IMODE(ext_target.stat().st_mode) == 0o751
+            assert (ext_target / "keep.txt").read_text(encoding="utf-8") == "safe\n"
+        finally:
+            if sub_b.exists():
+                real_chmod(sub_b, 0o700)
+
+    # Portable seam verification on all OSes (including Windows): _open_dir_nofollow_posix closes O_PATH fd
+    # and fails closed without ever calling a following chmod when /proc/self/fd and nofollow chmod fail.
+    closed_fds: list[int] = []
+    following_chmod_attempts: list[Any] = []
+
+    class FakeDirStat:
+        st_mode = stat.S_IFDIR | 0o000
+        st_dev = 1
+        st_ino = 42
+
+    def fake_open(name: Any, flags: int, *, dir_fd: int | None = None) -> int:
+        opath_bit = getattr(models_mod.os, "O_PATH", 0x200000)
+        if flags & opath_bit:
+            return 99
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    def fake_chmod(target: Any, mode: int, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> None:
+        if str(target).startswith("/proc/self/fd/"):
+            raise FileNotFoundError(errno.ENOENT, "no procfs")
+        if not follow_symlinks:
+            raise NotImplementedError("nofollow unsupported")
+        following_chmod_attempts.append(target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(models_mod.os, "O_PATH", getattr(os, "O_PATH", 0x200000), raising=False)
+        mp.setattr(models_mod.os, "open", fake_open)
+        mp.setattr(models_mod.os, "fstat", lambda fd: FakeDirStat())
+        mp.setattr(models_mod.os, "stat", lambda *a, **kw: FakeDirStat())
+        mp.setattr(models_mod.os, "chmod", fake_chmod)
+        mp.setattr(models_mod.os, "close", lambda fd: closed_fds.append(fd))
+        assert models_mod._open_dir_nofollow_posix("locked", dir_fd=10) is None
+
+    assert closed_fds == [99]
+    assert following_chmod_attempts == []
+
+
 def _terminate_pid_best_effort(pid: int) -> None:
     if pid <= 0:
         return
