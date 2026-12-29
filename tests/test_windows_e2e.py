@@ -620,6 +620,19 @@ def test_rmtree_force_cleans_mode_0400_and_0600_unsearchable_directories(tmp_pat
                     d.chmod(0o700)
         assert not unsearchable_tree.exists()
 
+    # Also verify zero file-descriptor leaks across deep multi-directory removals.
+    deep_root = tmp_path / "fd-leak-check"
+    for idx in range(50):
+        sub = deep_root / f"d-{idx}" / "inner"
+        sub.mkdir(parents=True)
+        (sub / "f.txt").write_text("x\n", encoding="utf-8")
+    proc_fd = Path("/proc/self/fd")
+    fds_before = len(list(proc_fd.iterdir())) if proc_fd.is_dir() else None
+    rmtree_force(deep_root)
+    assert not deep_root.exists()
+    if fds_before is not None:
+        assert len(list(proc_fd.iterdir())) == fds_before
+
 
 def test_rmtree_force_trailing_separator_root_links_preserve_external_target(tmp_path: Path) -> None:
     """Verify trailing '/' or '/.' on a root symlink or Windows junction never traverses into the target."""

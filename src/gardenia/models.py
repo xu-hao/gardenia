@@ -563,14 +563,8 @@ def _rmtree_fd_posix(dir_fd: int) -> None:
         if (st.st_mode & 0o700) != 0o700:
             with contextlib.suppress(OSError):
                 os.fchmod(dir_fd, stat.S_IMODE(st.st_mode) | 0o700)
-        dup_fd = os.dup(dir_fd)
+        scandir_it = os.scandir(dir_fd)
     except OSError:
-        return
-
-    try:
-        scandir_it = os.scandir(dup_fd)
-    except OSError:
-        os.close(dup_fd)
         return
 
     with scandir_it:
