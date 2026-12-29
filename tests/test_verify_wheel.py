@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import io
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tarfile
+from types import ModuleType
 import zipfile
 
 import pytest
@@ -124,7 +126,70 @@ def test_refuses_an_archive_with_files_that_others_cannot_read(
     result = run_check(checkout, tmp_path)
 
     assert result.returncode != 0, result.stdout
-    refusal = f"Files in dist/{archive.format(v=version)} that others cannot read: "
+    refusal = f"Files in {Path('dist') / archive.format(v=version)} that others cannot read: "
     lines = [line for line in result.stderr.splitlines() if refusal in line]
     assert len(lines) == 1, result.stderr
     assert member.format(v=version) in lines[0].split(refusal, 1)[1].split(", ")
+
+
+def _load_verify_wheel_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("gardenia_verify_wheel", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_venv_executables_resolve_portably(tmp_path: Path) -> None:
+    mod = _load_verify_wheel_module()
+    venv_dir = tmp_path / "venv"
+
+    assert mod.venv_executables(venv_dir, platform="linux") == (
+        venv_dir / "bin" / "python",
+        venv_dir / "bin" / "gardenia",
+    )
+    assert mod.venv_executables(venv_dir, platform="win32") == (
+        venv_dir / "Scripts" / "python.exe",
+        venv_dir / "Scripts" / "gardenia.exe",
+    )
+
+
+def test_isolated_render_env_is_hermetic_on_posix_and_windows(tmp_path: Path) -> None:
+    mod = _load_verify_wheel_module()
+    posix_home = tmp_path / "posix-home"
+    assert mod.isolated_render_env(posix_home, platform="linux") == {
+        "HOME": str(posix_home),
+        "PATH": str(posix_home),
+    }
+
+    win_home = tmp_path / "win-home"
+    base_env = {
+        "SYSTEMROOT": r"C:\Windows",
+        "COMSPEC": r"C:\Windows\System32\cmd.exe",
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+        "HOMEDRIVE": "C:",
+        "HOMEPATH": r"\Users\real",
+        "USERPROFILE": r"C:\Users\real",
+        "APPDATA": r"C:\Users\real\AppData\Roaming",
+        "LOCALAPPDATA": r"C:\Users\real\AppData\Local",
+        "TEMP": r"C:\Users\real\AppData\Local\Temp",
+        "TMP": r"C:\Users\real\AppData\Local\Temp",
+    }
+    env = mod.isolated_render_env(win_home, platform="win32", base_env=base_env)
+
+    assert env == {
+        "HOME": str(win_home),
+        "PATH": str(win_home),
+        "USERPROFILE": str(win_home),
+        "APPDATA": str(win_home / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(win_home / "AppData" / "Local"),
+        "TEMP": str(win_home / "Temp"),
+        "TMP": str(win_home / "Temp"),
+        "SYSTEMROOT": r"C:\Windows",
+        "COMSPEC": r"C:\Windows\System32\cmd.exe",
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+    }
+    assert "HOMEDRIVE" not in env and "HOMEPATH" not in env and "WINDIR" not in env
+    assert (win_home / "AppData" / "Roaming").is_dir()
+    assert (win_home / "AppData" / "Local").is_dir()
+    assert (win_home / "Temp").is_dir()
