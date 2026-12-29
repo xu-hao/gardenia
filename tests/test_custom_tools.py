@@ -178,7 +178,9 @@ def _non_info(findings: list[dict]) -> list[dict]:
 def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> None:
     env, home, _ = make_isolated_env(tmp_path)
     assert effective_host_config_path(env) == home / ".config" / "gardenia" / "config.toml"
-    assert effective_host_config_path({"HOME": str(home)}) == home / ".config" / "gardenia" / "config.toml"
+    assert effective_host_config_path({"HOME": str(home)}, platform="linux") == (
+        home / ".config" / "gardenia" / "config.toml"
+    )
     assert effective_host_config_path({**env, "XDG_CONFIG_HOME": str(tmp_path / "xdg")}) == (
         tmp_path / "xdg" / "gardenia" / "config.toml"
     )
@@ -453,7 +455,13 @@ def test_host_setup_upgrades_configured_tool(
 ) -> None:
     host = _hotgate_host(tmp_path, config=f'[[tools]]\nname = "hotgate"\ninstall_target = "{target}"\n')
     res = setup_host(
-        clients=[], installer=installer, broker="skip", upgrade=True, dry_run=True, env=_with_uv(host.env)
+        clients=[],
+        installer=installer,
+        broker="skip",
+        upgrade=True,
+        dry_run=True,
+        env=_with_uv(host.env),
+        platform="linux",
     )
     assert [a["command"] for a in res["actions"] if a["component"] == "hotgate"] == [expected]
 

@@ -782,7 +782,7 @@ def test_repos_upgrade_cargo_and_pyproject_venv_paths(tmp_path: Path) -> None:
             bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
             bin_dir.mkdir(parents=True, exist_ok=True)
             marker = bin_dir / "venv-tool"
-            marker.write_text("#!/usr/bin/env bash\\necho venv-active\\n", encoding="utf-8")
+            marker.write_text("#!/usr/bin/env bash\\necho venv-active\\n", encoding="utf-8", newline="\\n")
             marker.chmod(marker.stat().st_mode | stat.S_IXUSR)
             py = bin_dir / ("python.exe" if sys.platform == "win32" else "python")
             if sys.platform == "win32":
@@ -813,7 +813,7 @@ def test_repos_upgrade_cargo_and_pyproject_venv_paths(tmp_path: Path) -> None:
         '[project]\nname = "demo"\nversion = "0.1.0"\n\n[project.optional-dependencies]\ntest = ["pytest"]\n',
         encoding="utf-8",
     )
-    run_cli(["repo", "init", "--repo", str(py_repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(py_repo), "--gate", "bash scripts/check", "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(py_repo, env, "add", "-A")
     _git(py_repo, env, "commit", "-m", "Init py repo")
 
@@ -981,7 +981,7 @@ def test_repos_upgrade_uv_seed_multi_extras_and_dependency_groups(tmp_path: Path
             else:
                 py.symlink_to(sys.executable)
             pip_marker = vbin / "pip"
-            pip_marker.write_text("#!/usr/bin/env bash\\necho pip-seeded\\n", encoding="utf-8")
+            pip_marker.write_text("#!/usr/bin/env bash\\necho pip-seeded\\n", encoding="utf-8", newline="\\n")
             pip_marker.chmod(pip_marker.stat().st_mode | stat.S_IXUSR)
             sys.exit(0)
         if sys.argv[1:3] == ["pip", "install"]:
@@ -1012,7 +1012,7 @@ def test_repos_upgrade_uv_seed_multi_extras_and_dependency_groups(tmp_path: Path
     )
     (multi_repo / "docs").mkdir(parents=True, exist_ok=True)
     (multi_repo / "docs" / "requirements.txt").write_text("alabaster>=1\n", encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(multi_repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(multi_repo), "--gate", "bash scripts/check", "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(multi_repo, env, "add", "-A")
     _git(multi_repo, env, "commit", "-m", "Init multi-extra repo")
 
@@ -1028,7 +1028,7 @@ def test_repos_upgrade_uv_seed_multi_extras_and_dependency_groups(tmp_path: Path
     )
     (dev_docs_repo / "docs").mkdir(parents=True, exist_ok=True)
     (dev_docs_repo / "docs" / "requirements.txt").write_text("sphinx>=8\n", encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(dev_docs_repo), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(dev_docs_repo), "--gate", "bash scripts/check", "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(dev_docs_repo, env, "add", "-A")
     _git(dev_docs_repo, env, "commit", "-m", "Init dev-only repo")
 
@@ -1115,14 +1115,14 @@ def test_repos_upgrade_pep735_dependency_groups_without_project(tmp_path: Path) 
     )
     (agrein_like / "docs").mkdir(parents=True, exist_ok=True)
     (agrein_like / "docs" / "requirements.txt").write_text("sphinx>=8\nfuro\n", encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(agrein_like), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(agrein_like), "--gate", "bash scripts/check", "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(agrein_like, env, "add", "-A")
     _git(agrein_like, env, "commit", "-m", "Init PEP 735 tool repo")
 
     empty_no_project = init_git_repo(tmp_path / "empty-no-project", env)
     write_executable(empty_no_project / "scripts" / "check", "#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n")
     (empty_no_project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8")
-    run_cli(["repo", "init", "--repo", str(empty_no_project), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(empty_no_project), "--gate", "bash scripts/check", "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(empty_no_project, env, "add", "-A")
     _git(empty_no_project, env, "commit", "-m", "Init empty tool pyproject")
 
@@ -1171,7 +1171,7 @@ def test_repos_upgrade_pep735_dependency_groups_without_project(tmp_path: Path) 
         'dev = [{include-group = "a"}]\n',
         encoding="utf-8",
     )
-    run_cli(["repo", "init", "--repo", str(cyclic), "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
+    run_cli(["repo", "init", "--repo", str(cyclic), "--gate", "bash scripts/check", "--tools", "agrein,agroute", "--save-config", "--no-register"], cwd=tmp_path, env=env)
     _git(cyclic, env, "add", "-A")
     _git(cyclic, env, "commit", "-m", "Init cyclic dependency groups")
 
@@ -1493,7 +1493,7 @@ def _install_venv_uv_shim(bin_dir: Path, log_path: Path, *, install_debris: bool
             vbin = pathlib.Path(sys.argv[3]) / ("Scripts" if sys.platform == "win32" else "bin")
             vbin.mkdir(parents=True, exist_ok=True)
             marker = vbin / "venv-tool"
-            marker.write_text("#!/usr/bin/env bash\\necho venv-active\\n", encoding="utf-8")
+            marker.write_text("#!/usr/bin/env bash\\necho venv-active\\n", encoding="utf-8", newline="\\n")
             marker.chmod(marker.stat().st_mode | stat.S_IXUSR)
             py = vbin / ("python.exe" if sys.platform == "win32" else "python")
             if sys.platform == "win32":

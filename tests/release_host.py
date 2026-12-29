@@ -37,6 +37,7 @@ STATE = {"claude": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR"), "codex
 
 # Building the parser takes longer than most runs here.
 _parser = functools.cache(cli.build_parser)
+_REAL_GIT = shutil.which("git") or "git"
 
 
 class Refused(Exception):
@@ -46,7 +47,13 @@ class Refused(Exception):
 def git(repository: Path, *arguments: str) -> None:
     identity = {f"GIT_{who}_{what}": "test@example.com" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}
     env = {**os.environ, **identity, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    subprocess.run(["git", *arguments], cwd=repository, env=env, check=True, capture_output=True)
+    subprocess.run(
+        [_REAL_GIT, "-c", "core.symlinks=true", "-c", "core.longpaths=true", *arguments],
+        cwd=repository,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
 
 
 def marketplace(source: Any, *, name: str = "demo", plugin: str = "demo", **further: Any) -> dict[str, Any]:
@@ -119,7 +126,8 @@ class ReleaseHost:
         example_uri = (root / "git/git.example.com").as_uri() + "/"
         port_uri = (root / "git/port-8443").as_uri() + "/"
         (self.home / ".gitconfig").write_text(
-            f'[url "{github_uri}"]\n  insteadOf = https://github.com/\n'
+            "[core]\n  symlinks = true\n  longpaths = true\n"
+            + f'[url "{github_uri}"]\n  insteadOf = https://github.com/\n'
             + f'[url "{example_uri}"]\n  insteadOf = https://git.example.com/\n'
             + "  insteadOf = git@git.example.com:\n  insteadOf = ssh://git@git.example.com/\n"
             + f'[url "{port_uri}"]\n  insteadOf = https://git.example.com:8443/\n',
@@ -263,8 +271,16 @@ class ReleaseHost:
     def _run(self, argv: list[str], *, cwd: str | None, env: dict[str, str], **options: Any) -> subprocess.CompletedProcess[str]:
         name, arguments = os.path.basename(argv[0]), argv[1:]
         line = shlex.join([name, *arguments])
+        unquoted_line = " ".join([name, *arguments])
         client = self._client_in(name, env, Path(cwd or os.getcwd()))
-        fault = next((start for start, times in client.faults.items() if line.startswith(start) and times > 0), None)
+        fault = next(
+            (
+                start
+                for start, times in client.faults.items()
+                if (line.startswith(start) or unquoted_line.startswith(start)) and times > 0
+            ),
+            None,
+        )
         if fault is not None:
             client.faults[fault] -= 1
         if name == "git":
@@ -335,15 +351,16 @@ class ReleaseHost:
         """The marketplace file that the client reads in a directory. It fails on a directory without one."""
 
         names = (CLAUDE_FILE,) if self.client == "claude" else (CODEX_FILE, CLAUDE_FILE)
-        found = next((directory / name for name in names if (directory / name).is_file()), None)
-        if found is None:
+        found_rel = next((name for name in names if (directory / name).is_file()), None)
+        if found_rel is None:
             raise Refused(f"no marketplace file in {directory}")
+        found = directory / found_rel
         catalog = json.loads(found.read_text(encoding="utf-8"))
         if self.client == "claude":
             owner = catalog.get("owner")
             named = isinstance(owner, dict) and isinstance(owner.get("name"), str) and owner["name"] != ""
             if not named or not isinstance(owner.get("email", ""), str):
-                raise Refused(f"Invalid schema: {found} owner: Invalid input")
+                raise Refused(f"Invalid schema: {directory}/{found_rel} owner: Invalid input")
         return catalog
 
     def _clone(self, source: str, ref: str | None = None) -> Path:

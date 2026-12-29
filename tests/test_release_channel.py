@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sys
 import tempfile
 from typing import Any, Callable
 from unittest import mock
@@ -490,8 +491,18 @@ def test_any_other_marketplace_is_an_ordinary_source(new_host: NewHost, client: 
 def test_another_repository_is_a_refresh_even_with_the_same_version(new_host: NewHost, client: str) -> None:
     host = on_release(new_host(client))
     first = "https://git.example.com/team/demo.git"
-    for path, name in (("git.example.com/team/demo", "a-"), ("git.example.com/team/Demo", "b-"), ("port-8443/team/Demo", "c-")):
-        make_repository(host.root / f"git/{path}.git", "v0.10.0", prefix=name)
+    make_repository(host.root / "git/git.example.com/team/demo.git", "v0.10.0", prefix="a-")
+    upper_repo = host.root / "git/git.example.com/team/Demo.git"
+    if upper_repo.exists():
+        upper_repo = host.root / "git/git.example.com-case/team/Demo.git"
+        gitconfig = host.home / ".gitconfig"
+        gitconfig.write_text(
+            gitconfig.read_text(encoding="utf-8")
+            + f'[url "{upper_repo.as_uri()}"]\n  insteadOf = https://git.example.com/team/Demo.git\n',
+            encoding="utf-8",
+        )
+    make_repository(upper_repo, "v0.10.0", prefix="b-")
+    make_repository(host.root / "git/port-8443/team/Demo.git", "v0.10.0", prefix="c-")
 
     for source, content in (
         (first, "a-v0.10.0"),
@@ -523,7 +534,9 @@ def test_a_tag_that_was_moved_is_a_refresh(new_host: NewHost, client: str) -> No
 @pytest.mark.parametrize("client", CLIENTS)
 def test_the_same_release_at_another_address_is_nothing_new(new_host: NewHost, client: str, source: str) -> None:
     host = on_release(new_host(client))
-    (host.root / "git/github.com/Example-Owner").symlink_to("example-owner", target_is_directory=True)
+    owner_alias = host.root / "git/github.com/Example-Owner"
+    if not owner_alias.exists():
+        owner_alias.symlink_to("example-owner", target_is_directory=True)
     shutil.copytree(host.repository, host.root / "git/git.example.com/mirror/demo.git")
     host.configure("release", f'source = "{source}"')
 
@@ -890,7 +903,7 @@ def test_a_release_has_to_serve_every_client_that_gets_the_plugin(new_host: NewH
 def test_a_marketplace_file_that_cannot_be_looked_up_is_missing(new_host: NewHost) -> None:
     host = new_host("codex")
     commit(host.repository, "0.11.0", "v0.11.0", folder="plugins/demo", files={CLAUDE_FILE: None})
-    (host.repository / CLAUDE_FILE).symlink_to("x" * 300)
+    (host.repository / CLAUDE_FILE).symlink_to("x" * (180 if sys.platform == "win32" else 300))
     git(host.repository, "add", "-A")
     git(host.repository, "commit", "-qm", "a link to a name that is too long")
     git(host.repository, "tag", "v0.11.0")

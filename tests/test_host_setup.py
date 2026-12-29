@@ -2463,7 +2463,7 @@ def test_host_setup_windows_failed_action_formats_powershell_recovery_via_cli(tm
     env, home, bin_dir = make_isolated_env(tmp_path)
     env.pop("XDG_CONFIG_HOME", None)
     appdata = home / "AppData" / "Roaming"
-    appdata.mkdir(parents=True)
+    appdata.mkdir(parents=True, exist_ok=True)
     env["USERPROFILE"] = str(home)
     env["APPDATA"] = str(appdata)
     install_healthy_host_shims(bin_dir, home)

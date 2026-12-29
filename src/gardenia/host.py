@@ -167,6 +167,8 @@ def release_checkouts(env: Mapping[str, str], *, platform: str | None = None) ->
 def _resolve_local_source(
     value: str, *, config_dir: Path, env: Mapping[str, str], platform: str | None = None
 ) -> str:
+    if not is_windows(platform) and value.startswith("/"):
+        return posixpath.normpath(value)
     path = _expand_user(value, env, platform=platform)
     if is_windows(platform):
         if PureWindowsPath(str(path)).is_absolute():

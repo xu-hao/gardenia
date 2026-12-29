@@ -24,12 +24,13 @@ def _no_codex_home_from_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def write_executable(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    path.write_text(content, encoding="utf-8", newline="\n")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
 
 
 _WINDOWS_RUNTIME_ENV_KEYS = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+_REAL_GIT = shutil.which("git")
 
 
 def _escape_batch(value: str) -> str:
@@ -64,9 +65,9 @@ def make_isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
     bin_dir.mkdir(parents=True, exist_ok=True)
 
     # Expose only git inside bin_dir so real agrein/howhard/agr/agc/portula/agy/claude/codex/uv/pipx never leak.
-    git_real = shutil.which("git")
+    git_real = shutil.which("git") or _REAL_GIT
     assert git_real is not None, "git must be installed on the test machine"
-    if sys.platform == "win32":
+    if os.name == "nt":
         git_cmd = bin_dir / "git.cmd"
         if not git_cmd.exists():
             _write_windows_cmd_wrapper(git_cmd, f'"{_escape_batch(git_real)}" %*')
@@ -85,7 +86,7 @@ def make_isolated_env(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
-    if sys.platform == "win32":
+    if os.name == "nt":
         appdata = home / "AppData" / "Roaming"
         localappdata = home / "AppData" / "Local"
         temp_dir = tmp_path / "tmp"
@@ -117,7 +118,7 @@ def make_python_shim(bin_dir: Path, name: str, body: str, *, log_path: Path | No
             "    _fh.write(_json.dumps({'argv': _sys.argv}) + '\\n')\n"
         )
     script = header + textwrap.dedent(body).lstrip()
-    if sys.platform == "win32":
+    if os.name == "nt":
         bin_dir.mkdir(parents=True, exist_ok=True)
         script_path = bin_dir / f"{name}.py"
         script_path.write_text(script, encoding="utf-8")

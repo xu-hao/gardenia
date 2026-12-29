@@ -646,6 +646,7 @@ def run_subprocess_bounded(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             errors=errors,
             **run_kwargs,
         ) as proc:
@@ -667,6 +668,7 @@ def run_subprocess_bounded(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors=errors,
         timeout=timeout,
         check=False,

@@ -6,6 +6,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 
 import pytest
@@ -583,9 +584,11 @@ def test_repo_check_reports_agrein_leftovers_as_deletable_without_deleting_them(
         ]
         toml_finding, store_finding = findings
         assert f"{root / 'agrein.toml'} is a leftover" in toml_finding["message"]
-        assert f"git -C {root} rm agrein.toml" in toml_finding["remediation"]
+        assert f"git -C {shlex.quote(str(root))} rm agrein.toml" in toml_finding["remediation"]
         assert f"{(repo / '.git' / 'agrein').resolve()} is leftover agrein state" in store_finding["message"]
-        assert store_finding["remediation"].startswith(f"rm -rf {(repo / '.git' / 'agrein').resolve()}")
+        assert store_finding["remediation"].startswith(
+            f"rm -rf {shlex.quote(str((repo / '.git' / 'agrein').resolve()))}"
+        )
         assert all("never deletes" in f["message"] for f in findings)
 
         # --strict treats the warnings as failures, and the human report shows them.
@@ -831,8 +834,8 @@ def test_repo_check_claude_md_import_file_placeholder_and_unrelated_diagnostics(
 
     # 3. Bare "AGENTS.md" Git 120000 symlink placeholder emits actionable warning when claude_symlink = true,
     #    and reports status without warning when claude_symlink = false or in stealth mode.
-    for raw in ("AGENTS.md", "AGENTS.md\n", "AGENTS.md\r\n"):
-        claude_path.write_text(raw, encoding="utf-8")
+    for raw in (b"AGENTS.md", b"AGENTS.md\n", b"AGENTS.md\r\n"):
+        claude_path.write_bytes(raw)
         ph = check_repo(repo, strict=True, env=env)
         assert ph["ok"] is False
         assert ph["repo"]["tracked"]["claude_md"]["status"] == "git_symlink_placeholder"

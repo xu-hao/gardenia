@@ -30,10 +30,10 @@ from test_unified_check import _copy_working_tree
 
 from gardenia import __version__
 from gardenia.cli import main as cli_main
-from gardenia.host import check_host, setup_host
+from gardenia.host import _resolve_local_source, check_host, setup_host
 from gardenia.host_snippets import inspect_host_snippets
 import gardenia.models as models_mod
-from gardenia.models import CommandResult, PluginSpec, outside_repo_cwd, rmtree_force, which_executable
+from gardenia.models import CommandResult, PluginSpec, outside_repo_cwd, rmtree_force, run_cmd, which_executable
 import gardenia.releases as releases_mod
 from gardenia.repo import RepoProfile, check_repo, init_repo, render_managed_block, render_repo
 from gardenia.repos import effective_log_dir, effective_repos_config_path, effective_worktree_root
@@ -443,4 +443,12 @@ def test_portability_regressions_rmtree_force_outside_cwd_hook_scrub_and_mixed_c
     populated_env = {"PATH": str(hermetic_bin), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
     resolved_agr = which_executable("agr", populated_env, platform="win32")
     assert resolved_agr is not None
-    assert Path(resolved_agr).name.lower() == ("agr.cmd" if sys.platform == "win32" else "agr")
+    assert Path(resolved_agr).name.lower() == ("agr.cmd" if os.name == "nt" else "agr")
+
+    # 7. run_cmd enforces UTF-8 decoding (even on cp1252 Windows locales) and POSIX local sources stay POSIX.
+    make_python_shim(hermetic_bin, "bad-utf8", 'import sys\nsys.stdout.buffer.write(b"ok\\n\\xff\\n")\n')
+    with pytest.raises(UnicodeDecodeError):
+        run_cmd(["bad-utf8"], env=populated_env)
+    assert _resolve_local_source("/srv/checkouts/p", config_dir=tmp_path, env=populated_env, platform="linux") == (
+        "/srv/checkouts/p"
+    )
