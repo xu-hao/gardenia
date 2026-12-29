@@ -422,6 +422,14 @@ def _format_host_human(host: dict[str, Any]) -> list[str]:
     broker = host["broker"]
     broker_detail = broker.get("reason") or broker["mode"] or broker["status"]
     lines.append(f"  AGCoord broker: {broker['status']} ({broker_detail})")
+    mux = host.get("multiplexer")
+    if isinstance(mux, dict):
+        if mux["status"] == "skipped":
+            mux_detail = mux.get("reason") or "skipped"
+            lines.append(f"  Multiplexer: {mux['status']} ({mux_detail})")
+        else:
+            mux_detail = mux.get("version") or mux.get("reason") or "-"
+            lines.append(f"  Multiplexer {mux['binary']}: {mux['status']} ({mux_detail})")
     channels = [
         f"{pkg}={info['channel']}" + (f" ({info['wanted_tag'] or 'unknown'})" if info["channel"] == RELEASE_CHANNEL else "")
         for pkg, info in host["plugins"].items()

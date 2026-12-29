@@ -2342,3 +2342,105 @@ def test_host_setup_keeps_retired_cli_for_a_disabled_codex_copy(tmp_path: Path) 
     assert live.returncode == 0, live.stdout + live.stderr
     assert _agrein_commands(_read_logged_commands(log_path)) == []
     assert (bin_dir / "agrein").exists()
+
+
+def test_host_setup_windows_installs_portula_skips_agcoord_and_writes_appdata_reserves(tmp_path: Path) -> None:
+    env, posix_home, bin_dir = make_isolated_env(tmp_path)
+    win_home = tmp_path / "win-home"
+    appdata = win_home / "AppData" / "Roaming"
+    appdata.mkdir(parents=True)
+    env.pop("XDG_CONFIG_HOME", None)
+    env["USERPROFILE"] = str(win_home)
+    env["APPDATA"] = str(appdata)
+    env["HOME"] = str(posix_home)
+
+    log_path = tmp_path / "calls.jsonl"
+    _install_logging_installer(bin_dir, "uv", log_path)
+    for client in ("agy", "claude"):
+        make_python_shim(
+            bin_dir,
+            client,
+            """
+            import sys
+            if sys.argv[1:4] == ["plugin", "list", "--json"]:
+                print("[]")
+            """,
+            log_path=log_path,
+        )
+    make_python_shim(bin_dir, "codex", _EMPTY_CODEX_LIST, log_path=log_path)
+
+    planned = run_cli(
+        ["host", "setup", "--clients", "agy,claude,codex", "--reserve-pct", "7.5", "--dry-run", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="win32",
+    )
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    planned_cmds = _planned_commands(planned.stdout)
+    assert ["uv", "tool", "install", "portula"] in planned_cmds
+    assert ["uv", "tool", "install", "agcoord"] not in planned_cmds
+    assert ["agy", "plugin", "install", "https://github.com/xu-hao/portula"] in planned_cmds
+    assert ["claude", "plugin", "install", "portula@portula", "--scope", "user"] in planned_cmds
+    assert ["codex", "plugin", "add", "portula@portula"] in planned_cmds
+
+    live = run_cli(
+        ["host", "setup", "--clients", "agy,claude,codex", "--reserve-pct", "7.5", "--json"],
+        cwd=tmp_path,
+        env=env,
+        platform="win32",
+    )
+    assert live.returncode == 0, live.stdout + live.stderr
+    agroute_cfg = appdata / "agroute" / "config.toml"
+    assert agroute_cfg.is_file()
+    assert not (posix_home / ".config" / "agroute" / "config.toml").exists()
+    assert tomllib.loads(agroute_cfg.read_text(encoding="utf-8"))["agents"]["agy"]["host_reserve_pct"] == 7.5
+
+
+def test_host_setup_windows_failed_action_formats_powershell_recovery_via_cli(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    env.pop("XDG_CONFIG_HOME", None)
+    appdata = home / "AppData" / "Roaming"
+    appdata.mkdir(parents=True)
+    env["USERPROFILE"] = str(home)
+    env["APPDATA"] = str(appdata)
+    install_healthy_host_shims(bin_dir, home)
+    install_installer_shim(bin_dir, "uv")
+    (bin_dir / "agc").unlink()
+
+    plugin_dir = tmp_path / "O'Brien plugins" / "demo"
+    plugin_dir.mkdir(parents=True)
+    cfg = appdata / "gardenia" / "config.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        f'[[plugins]]\nname = "demo"\nsource = {json.dumps(str(plugin_dir))}\nclients = ["agy"]\n',
+        encoding="utf-8",
+    )
+
+    agy_state = home / "fake-agy-plugin-list.json"
+    make_python_shim(
+        bin_dir,
+        "agy",
+        f"""
+        import json, sys
+        from pathlib import Path
+        args = sys.argv[1:]
+        if "--version" in args:
+            print("1.6.1")
+            sys.exit(0)
+        if args[:2] == ["plugin", "list"]:
+            state = json.loads(Path({str(agy_state)!r}).read_text(encoding="utf-8"))
+            print(json.dumps(state["plugins"]))
+            sys.exit(0)
+        if args[:2] == ["plugin", "install"]:
+            print("simulated install failure", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
+        """,
+    )
+
+    proc = run_cli(["host", "setup", "--clients", "agy", "--broker", "skip"], cwd=tmp_path, env=env, platform="win32")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    expected = str(plugin_dir).replace("'", "''")
+    assert f"$ agy plugin install '{expected}'" in proc.stdout
+    assert "This step failed. Run 'gardenia host setup' again, or run what is left:" in proc.stdout
+    assert "'\"'\"'" not in proc.stdout

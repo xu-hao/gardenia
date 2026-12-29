@@ -55,6 +55,15 @@ def test_host_check_clean_enforced_linux_host(tmp_path: Path) -> None:
     assert data["host"]["clis"]["agroute"]["status"] == "ok"
     assert data["host"]["broker"]["mode"] == "cgroup-v2"
     assert data["host"]["broker"]["enforced"] is True
+    assert data["host"]["multiplexer"] == {
+        "binary": "tmux",
+        "min_version": None,
+        "installed": True,
+        "path": str(bin_dir / "tmux"),
+        "version": None,
+        "status": "ok",
+        "reason": None,
+    }
     assert data["host"]["agroute_config"]["valid"] is True
     assert data["host"]["agroute_config"]["agents"]["agy"]["host_reserve_credit_usd"] == 20.0
     assert data["host"]["agroute_config"]["agents"]["agy"]["plan"] == "ultra-200"
@@ -217,14 +226,39 @@ def test_host_check_skips_agcoord_on_non_linux_unless_requested(tmp_path: Path) 
     assert mac["host"]["clis"]["agcoord"]["status"] == "skipped"
     assert mac["host"]["clis"]["agcoord"]["reason"] == "platform-unsupported"
     assert mac["host"]["broker"]["status"] == "skipped"
-    # portula runs on Linux only, and --with-agcoord concerns AGCoord alone.
+    # portula runs on Linux and Windows (not macOS), and --with-agcoord concerns AGCoord alone.
     assert mac["host"]["clis"]["portula"]["status"] == "skipped"
     assert mac["host"]["clis"]["portula"]["reason"] == "platform-unsupported"
+    assert mac["host"]["multiplexer"] == {
+        "binary": None,
+        "min_version": None,
+        "installed": False,
+        "path": None,
+        "version": None,
+        "status": "skipped",
+        "reason": "platform-unsupported",
+    }
 
     mac_forced = check_host(env=env, platform="darwin", with_agcoord=True)
     assert mac_forced["ok"] is False
     assert mac_forced["host"]["clis"]["agcoord"]["status"] == "missing"
     assert mac_forced["host"]["clis"]["portula"]["status"] == "skipped"
+    assert mac_forced["host"]["multiplexer"]["status"] == "skipped"
+
+    # On Windows, agcoord stays skipped (unless --with-agcoord) while portula and zellij are active.
+    win = check_host(env=env, platform="win32", strict=True)
+    assert win["ok"] is True, win["findings"]
+    assert win["host"]["clis"]["agcoord"]["status"] == "skipped"
+    assert win["host"]["clis"]["agcoord"]["reason"] == "platform-unsupported"
+    assert win["host"]["broker"]["status"] == "skipped"
+    assert win["host"]["clis"]["portula"]["status"] == "ok"
+    assert win["host"]["multiplexer"]["binary"] == "zellij"
+    assert win["host"]["multiplexer"]["status"] == "ok"
+
+    win_forced = check_host(env=env, platform="win32", with_agcoord=True)
+    assert win_forced["ok"] is False
+    assert win_forced["host"]["clis"]["agcoord"]["status"] == "missing"
+    assert win_forced["host"]["clis"]["portula"]["status"] == "ok"
 
 
 def test_host_check_skips_portula_plugins_wherever_the_portula_cli_is_skipped(tmp_path: Path) -> None:
@@ -1250,7 +1284,10 @@ def test_host_check_keeps_the_leftover_cli_while_a_nameless_codex_agrein_fork_pl
     assert "The installed agrein plugin on codex (user 0.8.0 as agrein@fork) still runs it." in finding["message"]
 
 
-@pytest.mark.parametrize("platform, enabled", [("linux", True), ("linux", False), ("darwin", True)])
+@pytest.mark.parametrize(
+    "platform, enabled",
+    [("linux", True), ("linux", False), ("win32", True), ("win32", False), ("darwin", True)],
+)
 def test_portula_companion_findings(tmp_path: Path, platform: str, enabled: bool) -> None:
     env, home, bin_dir = make_isolated_env(tmp_path)
     install_healthy_host_shims(
@@ -1264,8 +1301,148 @@ def test_portula_companion_findings(tmp_path: Path, platform: str, enabled: bool
     plugins = report["host"]["clients"]["codex"]["plugins"]
     assert plugins["portula"]["requires_plugins"] == ["agroute", "howhard"]
     findings = {f["component"]: f for f in report["findings"]}
-    assert ("'portula' requires the 'agroute' CLI" in findings["agroute"]["message"]) == (platform == "linux")
+    portula_active = platform in ("linux", "win32")
+    assert ("'portula' requires the 'agroute' CLI" in findings["agroute"]["message"]) == portula_active
     for name in ("agroute", "howhard"):
         finding = findings[f"codex:{name}"]
         assert finding["remediation"]
-        assert (f"'portula' requires the '{name}' plugin" in finding["message"]) == (platform == "linux" and enabled)
+        assert (f"'portula' requires the '{name}' plugin" in finding["message"]) == (portula_active and enabled)
+
+
+def test_host_check_linux_tmux_present_vs_missing(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home)
+
+    ok_proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env, platform="linux")
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    ok_data = json.loads(ok_proc.stdout)
+    assert ok_data["ok"] is True
+    assert ok_data["host"]["multiplexer"] == {
+        "binary": "tmux",
+        "min_version": None,
+        "installed": True,
+        "path": str(bin_dir / "tmux"),
+        "version": None,
+        "status": "ok",
+        "reason": None,
+    }
+    ok_human = run_cli(["host", "check"], cwd=tmp_path, env=env, platform="linux").stdout
+    assert "Multiplexer tmux: ok (-)" in ok_human
+
+    # Removing tmux fails Linux host check with an error finding.
+    (bin_dir / "tmux").unlink()
+    missing_proc = run_cli(["host", "check", "--json"], cwd=tmp_path, env=env, platform="linux")
+    assert missing_proc.returncode == 1, missing_proc.stdout + missing_proc.stderr
+    missing_data = json.loads(missing_proc.stdout)
+    assert missing_data["ok"] is False
+    assert missing_data["host"]["multiplexer"] == {
+        "binary": "tmux",
+        "min_version": None,
+        "installed": False,
+        "path": None,
+        "version": None,
+        "status": "missing",
+        "reason": "not-on-path",
+    }
+    assert [(f["scope"], f["severity"], f["component"]) for f in missing_data["findings"]] == [
+        ("host", "error", "multiplexer")
+    ]
+    assert "tmux" in missing_data["findings"][0]["message"]
+    assert "tmux" in missing_data["findings"][0]["remediation"]
+    missing_human = run_cli(["host", "check"], cwd=tmp_path, env=env, platform="linux").stdout
+    assert "Multiplexer tmux: missing (not-on-path)" in missing_human
+
+
+def test_host_check_darwin_skips_portula_and_multiplexer_with_zero_findings(tmp_path: Path) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    healthy = {"agrein": "0.9.0", "agcoord": "0.10.1", "howhard": "7.3.3", "agroute": "0.18.1"}
+    install_healthy_host_shims(
+        bin_dir,
+        home,
+        tmux_installed=False,
+        zellij_ver=None,
+        agy_plugins=[{"name": name, "enabled": True, "version": ver} for name, ver in healthy.items()],
+        claude_plugins=[
+            {"id": f"{name}@{name}", "version": ver, "scope": "user", "enabled": True}
+            for name, ver in healthy.items()
+        ],
+        codex_versions=healthy,
+    )
+    (bin_dir / "agc").unlink()
+    (bin_dir / "portula").unlink()
+
+    proc = run_cli(["host", "check", "--strict", "--json"], cwd=tmp_path, env=env, platform="darwin")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["ok"] is True
+    assert data["findings"] == []
+    assert data["host"]["clis"]["portula"]["status"] == "skipped"
+    assert data["host"]["multiplexer"]["status"] == "skipped"
+    assert data["host"]["multiplexer"]["reason"] == "platform-unsupported"
+
+    human = run_cli(["host", "check"], cwd=tmp_path, env=env, platform="darwin").stdout
+    assert "Multiplexer: skipped (platform-unsupported)" in human
+
+
+@pytest.mark.parametrize(
+    ("zellij_body", "expected_status", "expected_reason", "expected_ok"),
+    [
+        pytest.param(None, "missing", "not-on-path", False, id="missing"),
+        pytest.param('import sys\nprint("fail", file=sys.stderr)\nsys.exit(1)\n', "error", "version-probe-failed", False, id="probe-failed"),
+        pytest.param('print("zellij dev")\n', "error", "version-probe-failed", False, id="unreadable"),
+        pytest.param('print("zellij 0.43.9")\n', "outdated", "below-min-version", False, id="outdated"),
+        pytest.param('print("zellij 0.44.0")\n', "ok", None, True, id="valid"),
+    ],
+)
+def test_host_check_windows_zellij_multiplexer_matrix(
+    tmp_path: Path,
+    zellij_body: str | None,
+    expected_status: str,
+    expected_reason: str | None,
+    expected_ok: bool,
+) -> None:
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home, tmux_installed=False, zellij_ver=None)
+    (bin_dir / "agc").unlink()
+    if zellij_body is not None:
+        make_python_shim(bin_dir, "zellij", zellij_body)
+
+    report = check_host(env=env, platform="win32", strict=True)
+    assert report["ok"] is expected_ok
+    mux = report["host"]["multiplexer"]
+    assert mux["binary"] == "zellij"
+    assert mux["min_version"] == "0.44.0"
+    assert mux["status"] == expected_status
+    assert mux["reason"] == expected_reason
+    mux_findings = [f for f in report["findings"] if f["component"] == "multiplexer"]
+    if expected_ok:
+        assert mux_findings == []
+    else:
+        assert len(mux_findings) == 1
+        assert mux_findings[0]["scope"] == "host"
+        assert mux_findings[0]["severity"] == "error"
+        assert "0.44.0" in mux_findings[0]["remediation"]
+
+
+def test_host_check_release_ls_remote_remediation_quotes_for_windows_powershell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gardenia.releases import Release
+
+    env, home, bin_dir = make_isolated_env(tmp_path)
+    install_healthy_host_shims(bin_dir, home)
+    (bin_dir / "agc").unlink()
+    bad_url = r"file:///C:/O'Brien repos/agrein"
+    cfg = tmp_path / "host.toml"
+    cfg.write_text('plugin_channel = "release"\n', encoding="utf-8")
+    env["GARDENIA_HOST_CONFIG"] = str(cfg)
+    monkeypatch.setattr(
+        host_mod,
+        "read_release",
+        lambda _src, _env: Release(bad_url, reason="could not read tags"),
+    )
+
+    report = check_host(clients=["codex"], env=env, platform="win32")
+    finding = next(f for f in report["findings"] if f["component"] == "plugin:agrein")
+    assert finding["remediation"] == "git ls-remote --tags 'file:///C:/O''Brien repos/agrein'"
+    assert "'\"'\"'" not in finding["remediation"]
