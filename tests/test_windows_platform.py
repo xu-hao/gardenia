@@ -189,6 +189,12 @@ def test_shell_quoting_and_outside_repo_cwd() -> None:
 
     win_cmd = format_shell_command(argv, platform="win32")
     assert win_cmd == r"claude plugin marketplace add 'C:\Program Files\O''Brien\plugin' agrein@agrein"
+    quoted_exe_cmd = format_shell_command(
+        [r"C:\Program Files\O'Brien\agy.exe", "plugin", "install", r"C:\my plugins\demo"],
+        platform="win32",
+    )
+    assert quoted_exe_cmd == r"& 'C:\Program Files\O''Brien\agy.exe' plugin install 'C:\my plugins\demo'"
+    assert format_shell_command([], platform="win32") == ""
     assert quote_shell_arg("", platform="win32") == "''"
     assert quote_shell_arg(r"C:\Users\alice\.codex", platform="win32") == r"C:\Users\alice\.codex"
     assert quote_shell_arg("a&b|c$d", platform="win32") == "'a&b|c$d'"
@@ -221,46 +227,73 @@ def test_quote_cmd_arg_and_prepare_windows_cmd_argv() -> None:
     assert r'"C:\Program Files\tool.cmd"' in cmdline
 
 
-def test_run_cmd_windows_path_pathext_and_batch_dispatch_simulated(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_cmd_windows_path_pathext_and_batch_dispatch_simulated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(models_mod.sys, "platform", "win32")
-    calls: list[tuple[Any, dict[str, Any]]] = []
+    # Ambient PATHEXT includes .EXE, while env["PATHEXT"] will restrict to .CMD.
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    only_exe_dir = tmp_path / "only-exe"
+    only_exe_dir.mkdir()
+    exe_file = only_exe_dir / "tool.exe"
+    exe_file.write_text("", encoding="utf-8")
+    exe_file.chmod(0o755)
 
-    def fake_which(cmd: str, mode: int = os.F_OK | os.X_OK, path: str | None = None) -> str | None:
-        assert path == r"C:\custom\bin"
-        if cmd == "missing":
-            return None
-        if cmd == "tool.CMD":
-            return r"C:\custom\bin\tool.CMD"
-        if cmd == "native":
-            return r"C:\custom\bin\native.exe"
-        return None
+    both_dir = tmp_path / "both"
+    both_dir.mkdir()
+    for name in ("tool.exe", "tool.cmd", "native.exe"):
+        entry = both_dir / name
+        entry.write_text("", encoding="utf-8")
+        entry.chmod(0o755)
+
+    calls: list[tuple[Any, dict[str, Any]]] = []
 
     def fake_subprocess_run(args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((args, kwargs))
         return subprocess.CompletedProcess(args=args, returncode=0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(models_mod.shutil, "which", fake_which)
     monkeypatch.setattr(models_mod.subprocess, "run", fake_subprocess_run)
 
-    # Missing executable never calls subprocess.run (never leaks parent PATH).
-    missing = run_cmd(["missing", "--version"], env={"PATH": r"C:\custom\bin"})
-    assert missing.ok is False and missing.missing is True and calls == []
+    # Excluded .exe must NEVER be resolved when env["PATHEXT"] == ".CMD", even if ambient os.environ["PATHEXT"] has .EXE.
+    excluded = run_cmd(["tool", "--version"], env={"PATH": str(only_exe_dir), "PATHEXT": ".CMD"})
+    assert excluded.ok is False and excluded.missing is True and calls == []
 
-    # Custom PATHEXT resolves .CMD and uses cmd.exe /d /s /c wrapper string.
+    # Matching .cmd in both_dir resolves ahead of .exe when env["PATHEXT"] == ".CMD;.EXE" and uses cmd.exe wrapper.
     res_cmd = run_cmd(
         ["tool", "a b", "x&y%OS%"],
-        env={"PATH": r"C:\custom\bin", "PATHEXT": ".CMD;.EXE", "COMSPEC": r"C:\Windows\System32\cmd.exe"},
+        env={"PATH": str(both_dir), "PATHEXT": ".CMD;.EXE", "COMSPEC": r"C:\Windows\System32\cmd.exe"},
     )
     assert res_cmd.ok is True
     assert isinstance(calls[-1][0], str)
-    assert calls[-1][0].startswith(r'C:\Windows\System32\cmd.exe /d /s /c "C:\custom\bin\tool.CMD ')
+    assert calls[-1][0].startswith(f'C:\\Windows\\System32\\cmd.exe /d /s /c "{both_dir / "tool.cmd"} ')
     assert calls[-1][1]["executable"] == r"C:\Windows\System32\cmd.exe"
 
-    # Native .exe resolves against PATH and invokes list directly.
-    res_exe = run_cmd(["native", "--version"], env={"PATH": r"C:\custom\bin"})
+    # When PATHEXT is omitted from env, default .COM;.EXE;.BAT;.CMD resolves native.exe cleanly.
+    res_exe = run_cmd(["native", "--version"], env={"PATH": str(both_dir)})
     assert res_exe.ok is True
-    assert calls[-1][0] == [r"C:\custom\bin\native.exe", "--version"]
+    assert calls[-1][0] == [str(both_dir / "native.exe"), "--version"]
     assert "executable" not in calls[-1][1]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only native PATHEXT isolation test")
+def test_run_cmd_windows_pathext_excludes_ambient_extensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    only_exe_dir = tmp_path / "only-exe"
+    only_exe_dir.mkdir()
+    shutil.copy2(sys.executable, only_exe_dir / "tool.exe")
+
+    excluded = run_cmd(["tool", "-c", "print('ran')"], env={"PATH": str(only_exe_dir), "PATHEXT": ".CMD"})
+    assert excluded.ok is False
+    assert excluded.missing is True
+
+    both_dir = tmp_path / "both"
+    both_dir.mkdir()
+    shutil.copy2(sys.executable, both_dir / "tool.exe")
+    (both_dir / "tool.cmd").write_text("@echo off\r\necho from-cmd\r\n", encoding="utf-8")
+
+    selected = run_cmd(["tool"], env={**os.environ, "PATH": str(both_dir), "PATHEXT": ".CMD"})
+    assert selected.ok is True, selected.stderr
+    assert selected.stdout.strip() == "from-cmd"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only native .cmd/.bat launcher execution test")
@@ -322,7 +355,10 @@ def test_clients_windows_roots_and_refusal_stripping(tmp_path: Path, monkeypatch
     source_dir.mkdir()
     plugin = PluginSpec(name="demo", source=str(source_dir))
 
+    seen_cwds: list[Any] = []
+
     def fake_run_cmd(command: list[str], **kwargs: Any) -> CommandResult:
+        seen_cwds.append(kwargs.get("cwd"))
         if command[1:4] == ["plugin", "marketplace", "list"]:
             return CommandResult(
                 ok=True,
@@ -342,11 +378,14 @@ def test_clients_windows_roots_and_refusal_stripping(tmp_path: Path, monkeypatch
             )
         return CommandResult(ok=True, returncode=0, stdout="", stderr="")
 
+    monkeypatch.setattr(models_mod.sys, "platform", "win32")
     monkeypatch.setattr(clients_mod, "run_cmd", fake_run_cmd)
     monkeypatch.setattr(ADAPTERS["claude"], "_trial_marker", lambda *_a, **_kw: True)
     monkeypatch.setattr(ADAPTERS["claude"], "_trial_commands", lambda _p: [["claude", "plugin", "marketplace", "add", str(source_dir)]])
     refused = ADAPTERS["claude"]._refusal_in(trial, plugin, {})
     assert refused == "bad file.json and settings.json"
+    expected_cwd = outside_repo_cwd(platform="win32")
+    assert seen_cwds and all(cwd == expected_cwd for cwd in seen_cwds)
 
 
 def test_clients_powershell_remediation_vs_posix_identity() -> None:
@@ -438,6 +477,25 @@ def test_clients_powershell_remediation_parses_cleanly() -> None:
         assert proc.returncode == 0, f"{script!r} failed PowerShell parse: {proc.stderr} {proc.stdout}"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only PowerShell execution verification")
+def test_format_shell_command_executes_in_powershell_with_quoted_exe(tmp_path: Path) -> None:
+    ps = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if ps is None:
+        pytest.skip("powershell not found")
+    tool_dir = tmp_path / "Program Files" / "O'Brien"
+    tool_dir.mkdir(parents=True)
+    launcher = tool_dir / "echo args.cmd"
+    launcher.write_text(
+        f'@echo off\r\n"{sys.executable}" -c "import json, sys; print(json.dumps(sys.argv[1:]))" %*\r\n',
+        encoding="utf-8",
+    )
+    formatted = format_shell_command([str(launcher), "hello world", r"C:\my plugins\demo"], platform="win32")
+    assert formatted.startswith("& '")
+    proc = subprocess.run([ps, "-NoProfile", "-Command", formatted], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == ["hello world", r"C:\my plugins\demo"]
+
+
 def test_cli_format_actions_human_windows_and_posix() -> None:
     actions = [
         {
@@ -446,14 +504,27 @@ def test_cli_format_actions_human_windows_and_posix() -> None:
             "description": "Install Antigravity plugin 'demo'.",
             "command": [r"C:\Program Files\O'Brien\agy.exe", "plugin", "install", r"C:\my plugins\demo"],
             "recovery": [
-                r"'C:\Program Files\O''Brien\agy.exe' plugin install 'C:\my plugins\demo'",
-                r"'C:\Program Files\O''Brien\agy.exe' plugin disable demo",
+                r"& 'C:\Program Files\O''Brien\agy.exe' plugin install 'C:\my plugins\demo'",
+                r"& 'C:\Program Files\O''Brien\agy.exe' plugin disable demo",
             ],
         }
     ]
     win_lines = cli_mod._format_actions_human("Host setup", actions, dry_run=False, platform="win32")
-    assert "$ 'C:\\Program Files\\O''Brien\\agy.exe' plugin install 'C:\\my plugins\\demo'" in win_lines[1]
+    assert "$ & 'C:\\Program Files\\O''Brien\\agy.exe' plugin install 'C:\\my plugins\\demo'" in win_lines[1]
     assert "another setup run would leave the plugin enabled:" in win_lines[2]
+
+    # Also test &'...' (without space after &) and double-quoted trailing-backslash recovery line.
+    no_space_actions = [
+        {
+            "status": "failed",
+            "component": "agy:demo",
+            "description": "Install Antigravity plugin 'demo'.",
+            "command": ["agy", "plugin", "install", "demo"],
+            "recovery": [r"&'C:\Program Files\agy.exe' plugin disable demo"],
+        }
+    ]
+    no_space_lines = cli_mod._format_actions_human("Host setup", no_space_actions, dry_run=False, platform="win32")
+    assert "another setup run would leave the plugin enabled:" in no_space_lines[2]
 
     # Also test double-quoted trailing-backslash recovery line (would fail shlex.split posix=True).
     trailing_actions = [

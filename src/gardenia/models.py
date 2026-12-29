@@ -381,7 +381,13 @@ def format_shell_command(argv: Sequence[str], *, platform: str | None = None) ->
 
     if not is_windows(platform):
         return shlex.join(argv)
-    return " ".join(quote_shell_arg(arg, platform=platform) for arg in argv)
+    if not argv:
+        return ""
+    quoted = [quote_shell_arg(arg, platform=platform) for arg in argv]
+    formatted = " ".join(quoted)
+    if quoted[0] != argv[0]:
+        return f"& {formatted}"
+    return formatted
 
 
 def outside_repo_cwd(*, platform: str | None = None) -> str:
@@ -437,40 +443,68 @@ def _prepare_windows_cmd_argv(argv: Sequence[str], *, comspec: str = "cmd.exe") 
     return f'{quote_cmd_arg(comspec)} /d /s /c "{inner}"'
 
 
+_WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+
+def _is_windows_executable_file(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.F_OK | os.X_OK)
+
+
 def _resolve_windows_executable(
     command: str,
     env: Mapping[str, str],
     *,
     cwd: str | os.PathLike[str] | None = None,
 ) -> str | None:
-    """Resolve ``command`` against ``env['PATH']`` (and ``env['PATHEXT']`` if overridden)."""
+    """Resolve ``command`` against ``env['PATH']`` and ``env['PATHEXT']`` without reading ambient process env."""
+
+    if not command:
+        return None
+    cwd_str = os.fspath(cwd) if cwd is not None else ""
+    use_nt_target = (
+        os.name == "nt"
+        or "\\" in command
+        or bool(WINDOWS_DRIVE_PATH_RE.match(command))
+        or "\\" in cwd_str
+        or bool(WINDOWS_DRIVE_PATH_RE.match(cwd_str))
+    )
+    target_mod = ntpath if use_nt_target else os.path
 
     target = command
-    if cwd is not None and ntpath.dirname(command) and not ntpath.isabs(command):
-        target = ntpath.join(os.fspath(cwd), command)
-    search_path = env.get("PATH", "")
-    if "PATHEXT" in env and env["PATHEXT"] != os.environ.get("PATHEXT"):
-        exts = [ext for ext in env["PATHEXT"].split(";") if ext]
-        suffix = ntpath.splitext(target)[1].upper()
-        if any(suffix == ext.upper() for ext in exts):
-            candidates = [target, *(f"{target}{ext}" for ext in exts)]
-        else:
-            candidates = [*(f"{target}{ext}" for ext in exts), target]
-        if ntpath.dirname(target):
-            for candidate in candidates:
-                found = shutil.which(candidate, path=search_path)
-                if found is not None:
-                    return found
+    if cwd is not None and target_mod.dirname(command) and not target_mod.isabs(command):
+        target = target_mod.join(cwd_str, command)
+
+    dirname, bare = target_mod.split(target)
+    if dirname:
+        search_dirs = [dirname]
+    else:
+        search_path = env.get("PATH", "")
+        if not search_path:
             return None
-        for directory in search_path.split(";"):
-            if not directory:
-                continue
-            for candidate in candidates:
-                found = shutil.which(candidate, path=directory)
-                if found is not None:
-                    return found
-        return None
-    return shutil.which(target, path=search_path)
+        search_dirs = [directory for directory in search_path.split(";") if directory]
+
+    pathext_raw = env["PATHEXT"] if "PATHEXT" in env else _WINDOWS_DEFAULT_PATHEXT
+    exts = [ext for ext in pathext_raw.split(";") if ext]
+    suffix = target_mod.splitext(bare)[1].upper()
+    ext_candidates = [f"{bare}{ext}" for ext in exts]
+    if os.name != "nt":
+        ext_candidates = list(dict.fromkeys(c for ext in exts for c in (f"{bare}{ext}", f"{bare}{ext.lower()}")))
+    if any(suffix == ext.upper() for ext in exts):
+        candidates = [bare, *ext_candidates]
+    else:
+        candidates = [*ext_candidates, bare]
+
+    for directory in search_dirs:
+        join_fn = (
+            ntpath.join
+            if os.name == "nt" or "\\" in directory or bool(WINDOWS_DRIVE_PATH_RE.match(directory))
+            else os.path.join
+        )
+        for candidate in candidates:
+            full = join_fn(directory, candidate)
+            if _is_windows_executable_file(full):
+                return full
+    return None
 
 
 def run_cmd(

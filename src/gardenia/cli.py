@@ -553,7 +553,12 @@ def _split_windows_command(command: str) -> list[str]:
 
 def _is_plugin_disable_command(command: str, *, platform: str | None = None) -> bool:
     if is_windows(platform):
-        return _split_windows_command(command)[1:3] == ["plugin", "disable"]
+        tokens = _split_windows_command(command)
+        if tokens and tokens[0] == "&":
+            tokens = tokens[1:]
+        elif tokens and tokens[0].startswith("&"):
+            tokens = [tokens[0][1:], *tokens[1:]]
+        return tokens[1:3] == ["plugin", "disable"]
     try:
         return shlex.split(command)[1:3] == ["plugin", "disable"]
     except ValueError:
