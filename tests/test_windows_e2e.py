@@ -1044,7 +1044,8 @@ def test_rmtree_force_mode_000_without_procfs_handles_fallback_or_fails_closed_s
         probe_parent = tmp_path / "probe-parent"
         probe_parent.mkdir()
         probe_dir = probe_parent / "probe-d"
-        probe_dir.mkdir(mode=0o000)
+        probe_dir.mkdir()
+        probe_dir.chmod(0o000)
         parent_fd = os.open(probe_parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         kernel_nofollow_dir_chmod = False
         try:
@@ -1090,7 +1091,8 @@ def test_rmtree_force_mode_000_without_procfs_handles_fallback_or_fails_closed_s
         # Case B: Both /proc/self/fd AND AT_SYMLINK_NOFOLLOW fchmodat are unavailable (older Linux container without /proc),
         # including an external symlink target to prove fail-closed never falls back to symlink-following chmod.
         ext_target = tmp_path / "ext-noproc-target"
-        ext_target.mkdir(mode=0o751)
+        ext_target.mkdir()
+        ext_target.chmod(0o751)
         (ext_target / "keep.txt").write_text("safe\n", encoding="utf-8")
 
         tree_b = tmp_path / "noproc-tree-b"
