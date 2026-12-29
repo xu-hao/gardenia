@@ -183,6 +183,20 @@ def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> Non
     override = {**env, "GARDENIA_HOST_CONFIG": "~/custom.toml"}
     assert effective_host_config_path(override) == home / "custom.toml"
 
+    win_home = tmp_path / "win-home"
+    win_base = {"USERPROFILE": str(win_home), "HOME": str(home)}
+    assert effective_host_config_path(win_base, platform="win32") == win_home / "AppData" / "Roaming" / "gardenia" / "config.toml"
+    assert effective_host_config_path({**win_base, "APPDATA": str(tmp_path / "roaming")}, platform="win32") == (
+        tmp_path / "roaming" / "gardenia" / "config.toml"
+    )
+    assert effective_host_config_path(
+        {**win_base, "APPDATA": str(tmp_path / "roaming"), "XDG_CONFIG_HOME": str(tmp_path / "xdg")},
+        platform="win32",
+    ) == (tmp_path / "xdg" / "gardenia" / "config.toml")
+    assert effective_host_config_path(
+        {**win_base, "GARDENIA_HOST_CONFIG": r"~\win-custom.toml"}, platform="win32"
+    ) == (win_home / "win-custom.toml")
+
     config = load_host_config(env)
     assert config.exists is False
     assert config.tools == BUILTIN_TOOLS
@@ -198,7 +212,12 @@ def test_host_config_path_precedence_and_builtin_defaults(tmp_path: Path) -> Non
         "portula": "portula",
     }
     portula = merged.tool("portula")
-    assert portula is not None and (portula.binary, portula.min_version, portula.linux_only) == ("portula", "0.4.0", True)
+    assert portula is not None and (portula.binary, portula.min_version, portula.linux_only, portula.platforms) == (
+        "portula",
+        "0.4.0",
+        False,
+        ("linux", "win32"),
+    )
     assert merged.tool("agrein") is None
     # Only portula's plugin runs its CLI from hooks, so only it is skipped where that CLI is.
     assert {spec.name for spec in merged.plugins if spec.requires_cli} == {"portula"}
@@ -463,9 +482,10 @@ def test_host_check_reports_outdated_tool_missing_plugin_and_respects_client_lis
 def test_linux_only_configured_tool_is_skipped_elsewhere(tmp_path: Path) -> None:
     config = HOTGATE_CONFIG.replace("linux_only = false", "linux_only = true")
     host = _hotgate_host(tmp_path, cli_version=None, config=config)
-    result = check_host(env=host.env, platform="darwin", with_agcoord=True)
-    assert result["host"]["clis"]["hotgate"]["status"] == "skipped"
-    assert result["host"]["clis"]["agcoord"]["status"] == "ok"
+    for platform in ("darwin", "win32"):
+        result = check_host(env=host.env, platform=platform, with_agcoord=True)
+        assert result["host"]["clis"]["hotgate"]["status"] == "skipped"
+        assert result["host"]["clis"]["agcoord"]["status"] == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1254,10 +1274,31 @@ def test_portula_companions_must_cover_its_clients(tmp_path: Path, name: str) ->
 
 def test_portula_companions_must_cover_its_platforms(tmp_path: Path) -> None:
     env, _, _ = make_isolated_env(tmp_path)
+    # Default portula applies on Linux and Windows, so narrowing agroute to linux_only leaves Windows uncovered.
+    _write_config(env, '[[tools]]\nname = "agroute"\nlinux_only = true\n')
+    with pytest.raises(GardeniaError, match="portula.*Linux-only.*agroute"):
+        load_host_config(env)
+
     _write_config(env, '[[tools]]\nname = "portula"\nlinux_only = false\n'
                        '[[tools]]\nname = "agroute"\nlinux_only = true\n')
     with pytest.raises(GardeniaError, match="portula.*Linux-only.*agroute"):
         load_host_config(env)
+
+    # Restricting both portula and agroute to Linux-only is valid and preserves backwards compatibility.
+    _write_config(env, '[[tools]]\nname = "portula"\nlinux_only = true\n'
+                       '[[tools]]\nname = "agroute"\nlinux_only = true\n')
+    narrowed = load_host_config(env)
+    portula = narrowed.tool("portula")
+    assert portula is not None and portula.linux_only is True and portula.applies_on("win32") is False
+
+    # Overriding another field on portula preserves its {linux, win32} applicability.
+    _write_config(env, '[[tools]]\nname = "portula"\nmin_version = "0.5.0"\n')
+    bumped = load_host_config(env).tool("portula")
+    assert bumped is not None and (bumped.min_version, bumped.linux_only, bumped.platforms) == (
+        "0.5.0",
+        False,
+        ("linux", "win32"),
+    )
 
 
 @pytest.mark.parametrize("kind", ["tool", "plugin"])

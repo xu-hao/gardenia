@@ -58,12 +58,33 @@ class CliSpec:
     linux_only: bool = False
     install_target: str = ""
     requires_tools: tuple[str, ...] = ()
+    platforms: tuple[str, ...] | None = None
 
     @property
     def target(self) -> str:
         """Return the ``uv tool install`` / ``pipx install`` argument."""
 
         return self.install_target or self.name
+
+    def supported_platforms(self) -> frozenset[str] | None:
+        """Return the restricted platform set, or None when the tool applies on all platforms."""
+
+        if self.linux_only:
+            return frozenset({"linux"})
+        if self.platforms is None:
+            return None
+        return frozenset(self.platforms)
+
+    def applies_on(self, platform: str) -> bool:
+        """Return True when this tool applies on ``platform`` (ignoring ``--with-agcoord``)."""
+
+        allowed = self.supported_platforms()
+        if allowed is None:
+            return True
+        return any(
+            platform.startswith("linux") if target == "linux" else platform == target
+            for target in allowed
+        )
 
 
 @dataclass(frozen=True)
@@ -102,7 +123,12 @@ BUILTIN_TOOLS: tuple[CliSpec, ...] = (
     CliSpec(name="agroute", binary="agr", min_version="0.18.1", linux_only=False),
     CliSpec(name="agcoord", binary="agc", min_version="0.10.0", linux_only=True),
     CliSpec(
-        name="portula", binary="portula", min_version="0.4.0", linux_only=True, requires_tools=("agroute", "howhard")
+        name="portula",
+        binary="portula",
+        min_version="0.4.0",
+        linux_only=False,
+        platforms=("linux", "win32"),
+        requires_tools=("agroute", "howhard"),
     ),
 )
 

@@ -256,6 +256,8 @@ def install_healthy_host_shims(
     agr_ver: str = "0.18.1",
     agc_ver: str = "0.10.1",
     portula_ver: str = "0.4.0",
+    tmux_installed: bool = True,
+    zellij_ver: str | None = "0.44.0",
     broker_mode: str = "cgroup-v2",
     agy_plugins: list[dict[str, Any]] | None = None,
     claude_plugins: list[dict[str, Any]] | None = None,
@@ -304,6 +306,34 @@ def install_healthy_host_shims(
         """,
         log_path=log_path,
     )
+
+    if tmux_installed:
+        make_python_shim(
+            bin_dir,
+            "tmux",
+            """
+            import sys
+            if "-V" in sys.argv or "--version" in sys.argv:
+                print("tmux 3.4")
+                sys.exit(0)
+            sys.exit(0)
+            """,
+            log_path=log_path,
+        )
+
+    if zellij_ver is not None:
+        make_python_shim(
+            bin_dir,
+            "zellij",
+            f"""
+            import sys
+            if "--version" in sys.argv:
+                print("zellij {zellij_ver}")
+                sys.exit(0)
+            sys.exit(0)
+            """,
+            log_path=log_path,
+        )
 
     make_python_shim(
         bin_dir,

@@ -7,10 +7,10 @@ from dataclasses import dataclass, replace
 from functools import partial
 import json
 import math
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
-import shlex
 import shutil
 import tempfile
 import sys
@@ -26,7 +26,7 @@ from gardenia.host_snippets import (
     restore_prose,
     write_host_snippet,
 )
-from gardenia.models import PACKAGE_TARGET_RE, SCP_SOURCE_RE, classify_source
+from gardenia.models import PACKAGE_TARGET_RE, SCP_SOURCE_RE, WINDOWS_DRIVE_PATH_RE, classify_source
 from gardenia.models import (
     BUILTIN_PLUGINS,
     BUILTIN_TOOLS,
@@ -49,11 +49,20 @@ from gardenia.models import (
     PlannedAction,
     PluginSpec,
     RetiredCliSpec,
+    _resolve_windows_executable,
     compute_ok,
+    config_root,
+    data_root,
+    effective_home,
+    expand_user_path,
     extract_version,
+    format_shell_command,
     is_finite_number,
+    is_windows,
+    outside_repo_cwd,
     parse_version,
     run_cmd,
+    temp_root,
     version_lt,
 )
 from gardenia.params import (
@@ -68,6 +77,7 @@ from gardenia.repo import extract_sibling_block, normalize_snippet, render_sibli
 from gardenia.snippets import BUILTIN_SNIPPETS
 
 BROKER_PROBE_TIMEOUT_SECONDS = 30.0
+WINDOWS_MULTIPLEXER_MIN_VERSION = "0.44.0"
 
 # The installers that put gardenia's CLI tools on a host, in the order they are consulted.
 _INSTALLERS = ("uv", "pipx")
@@ -76,26 +86,23 @@ HOST_CONFIG_KEYS = frozenset({"plugin_channel", "tools", "plugins"})
 HOST_TOOL_KEYS = frozenset({"name", "install_target", "package", "binary", "min_version", "linux_only"})
 HOST_PLUGIN_KEYS = frozenset({"name", "source", "clients", "cli", "channel", "host_snippet", "params"})
 
+
 def _effective_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return dict(os.environ if env is None else env)
 
 
-def _effective_home(env: Mapping[str, str]) -> Path:
-    raw = env.get("HOME")
-    if raw:
-        return Path(raw)
-    return Path.home()
+def _effective_home(env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    return effective_home(env, platform=platform)
 
 
-def effective_agroute_config_path(env: Mapping[str, str] | None = None) -> Path:
-    env = os.environ if env is None else env
-    override = env.get("AGROUTE_USER_CONFIG")
+def effective_agroute_config_path(
+    env: Mapping[str, str] | None = None, *, platform: str | None = None
+) -> Path:
+    effective_env = _effective_env(env)
+    override = effective_env.get("AGROUTE_USER_CONFIG", "").strip()
     if override:
-        return Path(override)
-    xdg = env.get("XDG_CONFIG_HOME")
-    if xdg:
-        return Path(xdg) / "agroute" / "config.toml"
-    return _effective_home(env) / ".config" / "agroute" / "config.toml"
+        return _expand_user(override, effective_env, platform=platform)
+    return config_root(effective_env, platform=platform) / "agroute" / "config.toml"
 
 
 @dataclass(frozen=True)
@@ -129,48 +136,55 @@ class HostConfig:
         }
 
 
-def _expand_user(raw: str, env: Mapping[str, str]) -> Path:
-    """Expand a leading ``~`` against the effective ``HOME`` (never the ambient one)."""
+def _expand_user(raw: str, env: Mapping[str, str], *, platform: str | None = None) -> Path:
+    """Expand a leading ``~`` against the effective home (never the ambient one)."""
 
-    if raw == "~" or raw.startswith("~/"):
-        return _effective_home(env) / raw[2:]
-    return Path(raw)
+    return expand_user_path(raw, env, platform=platform)
 
 
-def effective_host_config_path(env: Mapping[str, str] | None = None) -> Path:
+def effective_host_config_path(
+    env: Mapping[str, str] | None = None, *, platform: str | None = None
+) -> Path:
     """Resolve the host tool and plugin configuration path."""
 
     effective_env = _effective_env(env)
     override = effective_env.get("GARDENIA_HOST_CONFIG", "").strip()
     if override:
-        return _expand_user(override, effective_env)
-    xdg = effective_env.get("XDG_CONFIG_HOME", "").strip()
-    if xdg:
-        return _expand_user(xdg, effective_env) / "gardenia" / "config.toml"
-    return _effective_home(effective_env) / ".config" / "gardenia" / "config.toml"
+        return _expand_user(override, effective_env, platform=platform)
+    return config_root(effective_env, platform=platform) / "gardenia" / "config.toml"
 
 
-def release_checkouts(env: Mapping[str, str]) -> Path:
+def release_checkouts(env: Mapping[str, str], *, platform: str | None = None) -> Path:
     """Return the directory that holds gardenia's checkout of each plugin on the release channel, under its name."""
 
-    xdg = _expand_user(env.get("XDG_DATA_HOME", "").strip(), env)
-    # The XDG Base Directory Specification has a relative path ignored.
-    data_home = xdg if xdg.is_absolute() else _effective_home(env) / ".local" / "share"
-    return data_home / "gardenia" / "releases"
+    return data_root(env, platform=platform) / "gardenia" / "releases"
 
 
-def _resolve_local_source(value: str, *, config_dir: Path, env: Mapping[str, str]) -> str:
-    path = _expand_user(value, env)
-    if not path.is_absolute():
+def _resolve_local_source(
+    value: str, *, config_dir: Path, env: Mapping[str, str], platform: str | None = None
+) -> str:
+    path = _expand_user(value, env, platform=platform)
+    if is_windows(platform):
+        if PureWindowsPath(str(path)).is_absolute():
+            return ntpath.normpath(str(path))
+        if not path.is_absolute():
+            if os.name == "nt":
+                path = config_dir / path
+            else:
+                parts = PureWindowsPath(str(path)).parts
+                path = config_dir.joinpath(*parts) if parts else config_dir
+    elif not path.is_absolute():
         path = config_dir / path
     return os.path.normpath(os.path.abspath(path))
 
 
-def _tool_install_target(value: str, kind: str, *, config_dir: Path, env: Mapping[str, str]) -> str:
+def _tool_install_target(
+    value: str, kind: str, *, config_dir: Path, env: Mapping[str, str], platform: str | None = None
+) -> str:
     """Normalize a configured tool source into a ``uv`` / ``pipx`` install argument."""
 
     if kind == "local":
-        return _resolve_local_source(value, config_dir=config_dir, env=env)
+        return _resolve_local_source(value, config_dir=config_dir, env=env, platform=platform)
     if kind == "github":
         return f"git+https://github.com/{value.removesuffix('.git')}.git"
     if kind == "scp":
@@ -225,6 +239,7 @@ def _parse_tool_entry(
     *,
     path: Path,
     env: Mapping[str, str],
+    platform: str | None = None,
 ) -> CliSpec:
     name = item["name"]
     spec = base or CliSpec(name=name, binary=name, min_version="0.0.0")
@@ -241,7 +256,9 @@ def _parse_tool_entry(
                     f"'{key}' for tool '{name}' must be a PyPI name, git+ssh:// or git+https:// URL, "
                     "GitHub owner/repo, or a local path starting with '/', './', '../', or '~/'.",
                 )
-            changes["install_target"] = _tool_install_target(value, kind, config_dir=path.parent, env=env)
+            changes["install_target"] = _tool_install_target(
+                value, kind, config_dir=path.parent, env=env, platform=platform
+            )
     if "binary" in item:
         binary = _config_string(item, "binary", path)
         if any(char.isspace() for char in binary):
@@ -256,6 +273,8 @@ def _parse_tool_entry(
         if not isinstance(item["linux_only"], bool):
             raise _config_error(path, f"'linux_only' for tool '{name}' must be a boolean.")
         changes["linux_only"] = item["linux_only"]
+        # Explicit linux_only overrides any built-in multi-platform tuple (e.g. portula's {linux, win32}).
+        changes["platforms"] = None
     # Never default a new tool to a public index package that merely shares its name.
     if base is None and "install_target" not in changes:
         raise _config_error(path, f"tool '{name}' requires an 'install_target' (or 'package').")
@@ -275,6 +294,7 @@ def _parse_plugin_entry(
     host_channel: str,
     path: Path,
     env: Mapping[str, str],
+    platform: str | None = None,
 ) -> PluginSpec:
     name = item["name"]
     changes: dict[str, Any] = {"channel": host_channel}
@@ -288,7 +308,7 @@ def _parse_plugin_entry(
                 "starting with '/', './', '../', or '~/'.",
             )
         if kind == "local":
-            value = _resolve_local_source(value, config_dir=path.parent, env=env)
+            value = _resolve_local_source(value, config_dir=path.parent, env=env, platform=platform)
         changes["source"] = value
     elif base is None:
         raise _config_error(path, f"plugin '{name}' requires a 'source'.")
@@ -328,14 +348,14 @@ def _parse_plugin_entry(
     return replace(spec, channel=LOCAL_CHANNEL)
 
 
-def load_host_config(env: Mapping[str, str] | None = None) -> HostConfig:
+def load_host_config(env: Mapping[str, str] | None = None, *, platform: str | None = None) -> HostConfig:
     """Load the host configuration and merge it over the built-in tools and plugins.
 
     An entry named like a built-in overrides only the keys it sets; other entries are appended.
     """
 
     effective_env = _effective_env(env)
-    path = effective_host_config_path(effective_env)
+    path = effective_host_config_path(effective_env, platform=platform)
     if path.is_dir():
         raise _config_error(path, "path is a directory.")
     exists = path.exists()
@@ -353,23 +373,37 @@ def load_host_config(env: Mapping[str, str] | None = None) -> HostConfig:
     tools = {spec.name: spec for spec in BUILTIN_TOOLS}
     user_tools = _config_entries(data, "tools", HOST_TOOL_KEYS, path)
     for item in user_tools:
-        tools[item["name"]] = _parse_tool_entry(item, tools.get(item["name"]), path=path, env=effective_env)
+        tools[item["name"]] = _parse_tool_entry(
+            item, tools.get(item["name"]), path=path, env=effective_env, platform=platform
+        )
 
     host_channel = _config_channel(data.get("plugin_channel", DEFAULT_BRANCH_CHANNEL), "'plugin_channel'", path)
     plugins = {spec.name: replace(spec, channel=host_channel) for spec in BUILTIN_PLUGINS}
     user_plugins = _config_entries(data, "plugins", HOST_PLUGIN_KEYS, path)
     for item in user_plugins:
         plugin = _parse_plugin_entry(
-            item, plugins.get(item["name"]), host_channel=host_channel, path=path, env=effective_env
+            item,
+            plugins.get(item["name"]),
+            host_channel=host_channel,
+            path=path,
+            env=effective_env,
+            platform=platform,
         )
         plugins[plugin.name] = plugin
 
     for tool in tools.values():
+        tool_platforms = tool.supported_platforms()
         for name in tool.requires_tools:
             if name not in tools:
                 raise _config_error(path, f"tool '{tool.name}' requires unknown tool '{name}'.")
-            if tools[name].linux_only and not tool.linux_only:
-                raise _config_error(path, f"tool '{tool.name}' requires Linux-only tool '{name}' outside Linux.")
+            dep_platforms = tools[name].supported_platforms()
+            if dep_platforms is not None and (tool_platforms is None or not tool_platforms <= dep_platforms):
+                if tools[name].linux_only:
+                    raise _config_error(path, f"tool '{tool.name}' requires Linux-only tool '{name}' outside Linux.")
+                raise _config_error(
+                    path,
+                    f"tool '{tool.name}' requires tool '{name}', which is not available on all platforms of '{tool.name}'.",
+                )
 
     for plugin in plugins.values():
         if plugin.cli is not None and plugin.cli not in tools:
@@ -416,12 +450,19 @@ def parse_clients_arg(raw: str | None) -> list[str] | None:
     return deduped
 
 
-def _which(binary: str, env: Mapping[str, str]) -> str | None:
+def _which(binary: str, env: Mapping[str, str], *, platform: str | None = None) -> str | None:
+    if is_windows(platform):
+        raw_path = env.get("PATH", "")
+        if os.name != "nt" and ";" not in raw_path and ":" in raw_path and not WINDOWS_DRIVE_PATH_RE.match(raw_path):
+            env = {**env, "PATH": raw_path.replace(":", ";")}
+        return _resolve_windows_executable(binary, env)
     return shutil.which(binary, path=env.get("PATH"))
 
 
-def _tool_applies(spec: CliSpec, *, is_linux: bool, with_agcoord: bool) -> bool:
-    return not spec.linux_only or is_linux or (with_agcoord and spec.name == "agcoord")
+def _tool_applies(spec: CliSpec, *, platform: str, with_agcoord: bool) -> bool:
+    if with_agcoord and spec.name == "agcoord":
+        return True
+    return spec.applies_on(platform)
 
 
 def _tool_identity(spec: CliSpec) -> dict[str, str]:
@@ -431,12 +472,12 @@ def _tool_identity(spec: CliSpec) -> dict[str, str]:
 def _inspect_cli(
     spec: CliSpec,
     *,
-    is_linux: bool,
+    platform: str,
     with_agcoord: bool,
     env: Mapping[str, str],
     findings: list[Finding],
 ) -> dict[str, Any]:
-    if not _tool_applies(spec, is_linux=is_linux, with_agcoord=with_agcoord):
+    if not _tool_applies(spec, platform=platform, with_agcoord=with_agcoord):
         return {
             **_tool_identity(spec),
             "binary": spec.binary,
@@ -448,15 +489,16 @@ def _inspect_cli(
             "reason": "platform-unsupported",
         }
 
-    path = _which(spec.binary, env)
+    path = _which(spec.binary, env, platform=platform)
     if path is None:
+        install_cmd = format_shell_command(["uv", "tool", "install", spec.target], platform=platform)
         findings.append(
             Finding(
                 scope="host",
                 severity="error",
                 component=spec.name,
                 message=f"Required host CLI '{spec.binary}' ({spec.name} >= {spec.min_version}) was not found on PATH.",
-                remediation=f"uv tool install {spec.target}  # or: gardenia host setup",
+                remediation=f"{install_cmd}  # or: gardenia host setup",
             )
         )
         return {
@@ -475,13 +517,14 @@ def _inspect_cli(
     version = extract_version(combined)
     if not result.ok or version is None:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+        upgrade_cmd = format_shell_command(["uv", "tool", "install", "--upgrade", spec.target], platform=platform)
         findings.append(
             Finding(
                 scope="host",
                 severity="error",
                 component=spec.name,
                 message=f"Could not determine '{spec.binary}' version from '{path} --version': {detail}",
-                remediation=f"uv tool install --upgrade {spec.target}",
+                remediation=upgrade_cmd,
             )
         )
         return {
@@ -497,13 +540,14 @@ def _inspect_cli(
 
     below = version_lt(version, spec.min_version)
     if below:
+        upgrade_cmd = format_shell_command(["uv", "tool", "install", "--upgrade", spec.target], platform=platform)
         findings.append(
             Finding(
                 scope="host",
                 severity="error",
                 component=spec.name,
                 message=f"Host CLI '{spec.binary}' version {version} is below minimum {spec.min_version}.",
-                remediation=f"uv tool install --upgrade {spec.target}  # or: gardenia host setup --upgrade",
+                remediation=f"{upgrade_cmd}  # or: gardenia host setup --upgrade",
             )
         )
         return {
@@ -521,6 +565,189 @@ def _inspect_cli(
         **_tool_identity(spec),
         "binary": spec.binary,
         "min_version": spec.min_version,
+        "installed": True,
+        "path": path,
+        "version": version,
+        "status": "ok",
+        "reason": None,
+    }
+
+
+def _inspect_multiplexer(
+    config: HostConfig,
+    *,
+    platform: str,
+    with_agcoord: bool,
+    env: Mapping[str, str],
+    findings: list[Finding],
+) -> dict[str, Any]:
+    """Verify the platform terminal multiplexer required by ``portula`` (tmux on Linux, zellij >= 0.44.0 on Windows)."""
+
+    portula_spec = config.tool("portula")
+    portula_applies = portula_spec is not None and _tool_applies(
+        portula_spec, platform=platform, with_agcoord=with_agcoord
+    )
+    if not portula_applies or (not platform.startswith("linux") and not is_windows(platform)):
+        return {
+            "binary": None,
+            "min_version": None,
+            "installed": False,
+            "path": None,
+            "version": None,
+            "status": "skipped",
+            "reason": "platform-unsupported",
+        }
+
+    if platform.startswith("linux"):
+        path = _which("tmux", env, platform=platform)
+        if path is None:
+            findings.append(
+                Finding(
+                    scope="host",
+                    severity="error",
+                    component="multiplexer",
+                    message="Required terminal multiplexer 'tmux' (needed by 'portula' on Linux) was not found on PATH.",
+                    remediation=(
+                        "Install tmux with your system package manager (for example: sudo apt-get install -y tmux), "
+                        "then re-run: gardenia host check"
+                    ),
+                )
+            )
+            return {
+                "binary": "tmux",
+                "min_version": None,
+                "installed": False,
+                "path": None,
+                "version": None,
+                "status": "missing",
+                "reason": "not-on-path",
+            }
+        return {
+            "binary": "tmux",
+            "min_version": None,
+            "installed": True,
+            "path": path,
+            "version": None,
+            "status": "ok",
+            "reason": None,
+        }
+
+    # Windows (win32): require native zellij >= 0.44.0 on PATH (no fallback multiplexer).
+    min_version = WINDOWS_MULTIPLEXER_MIN_VERSION
+    path = _which("zellij", env, platform=platform)
+    if path is None:
+        findings.append(
+            Finding(
+                scope="host",
+                severity="error",
+                component="multiplexer",
+                message=(
+                    f"Required native terminal multiplexer 'zellij' (>= {min_version}, "
+                    "needed by 'portula' on Windows) was not found on PATH."
+                ),
+                remediation=(
+                    f"Install native zellij >= {min_version} on Windows "
+                    "(for example: winget install --id zellij-org.zellij or cargo install --locked zellij) "
+                    "and ensure zellij.exe is on PATH, then re-run: gardenia host check"
+                ),
+            )
+        )
+        return {
+            "binary": "zellij",
+            "min_version": min_version,
+            "installed": False,
+            "path": None,
+            "version": None,
+            "status": "missing",
+            "reason": "not-on-path",
+        }
+
+    try:
+        result = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
+    except UnicodeDecodeError as exc:
+        detail = str(exc)
+        probe_cmd = format_shell_command([path, "--version"], platform=platform)
+        findings.append(
+            Finding(
+                scope="host",
+                severity="error",
+                component="multiplexer",
+                message=f"Could not determine native terminal multiplexer 'zellij' version from '{probe_cmd}': {detail}",
+                remediation=(
+                    f"Ensure native zellij >= {min_version} is installed and runnable on PATH "
+                    "(for example: winget upgrade --id zellij-org.zellij or cargo install --locked zellij), "
+                    "then re-run: gardenia host check"
+                ),
+            )
+        )
+        return {
+            "binary": "zellij",
+            "min_version": min_version,
+            "installed": True,
+            "path": path,
+            "version": None,
+            "status": "error",
+            "reason": "version-probe-failed",
+        }
+
+    combined = f"{result.stdout}\n{result.stderr}".strip()
+    version = extract_version(combined)
+    if not result.ok or version is None:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+        probe_cmd = format_shell_command([path, "--version"], platform=platform)
+        findings.append(
+            Finding(
+                scope="host",
+                severity="error",
+                component="multiplexer",
+                message=f"Could not determine native terminal multiplexer 'zellij' version from '{probe_cmd}': {detail}",
+                remediation=(
+                    f"Ensure native zellij >= {min_version} is installed and runnable on PATH "
+                    "(for example: winget upgrade --id zellij-org.zellij or cargo install --locked zellij), "
+                    "then re-run: gardenia host check"
+                ),
+            )
+        )
+        return {
+            "binary": "zellij",
+            "min_version": min_version,
+            "installed": True,
+            "path": path,
+            "version": version,
+            "status": "error",
+            "reason": "version-probe-failed",
+        }
+
+    if version_lt(version, min_version):
+        findings.append(
+            Finding(
+                scope="host",
+                severity="error",
+                component="multiplexer",
+                message=(
+                    f"Native terminal multiplexer 'zellij' version {version} is below minimum "
+                    f"{min_version} required by 'portula' on Windows."
+                ),
+                remediation=(
+                    f"Upgrade native zellij to >= {min_version} "
+                    "(for example: winget upgrade --id zellij-org.zellij or cargo install --locked zellij), "
+                    "then re-run: gardenia host check"
+                ),
+            )
+        )
+        return {
+            "binary": "zellij",
+            "min_version": min_version,
+            "installed": True,
+            "path": path,
+            "version": version,
+            "status": "outdated",
+            "reason": "below-min-version",
+        }
+
+    return {
+        "binary": "zellij",
+        "min_version": min_version,
         "installed": True,
         "path": path,
         "version": version,
@@ -591,7 +818,9 @@ def _uninstall_command(installer: str, package: str) -> list[str]:
     return ["uv", "tool", "uninstall", package] if installer == "uv" else ["pipx", "uninstall", package]
 
 
-def _inspect_leftover_clis(config: HostConfig, *, env: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+def _inspect_leftover_clis(
+    config: HostConfig, *, env: Mapping[str, str], platform: str | None = None
+) -> dict[str, dict[str, Any]]:
     """Find retired CLIs that are still installed and which installers manage them (read-only)."""
 
     leftovers: dict[str, dict[str, Any]] = {}
@@ -599,7 +828,7 @@ def _inspect_leftover_clis(config: HostConfig, *, env: Mapping[str, str]) -> dic
         # A host config that defines a tool of this name manages that CLI itself.
         if config.tool(spec.name) is not None:
             continue
-        path = _which(spec.binary, env)
+        path = _which(spec.binary, env, platform=platform)
         if path is None:
             continue
         probe = run_cmd([path, "--version"], timeout=DEFAULT_TIMEOUT_SECONDS, env=env)
@@ -681,14 +910,20 @@ def _probe_broker_install(agc_path: str, env: Mapping[str, str]) -> tuple[str | 
     return version, enforced, bindings
 
 
-def _version_mismatch_finding(client_version: str, broker_version: str, env: Mapping[str, str]) -> Finding:
+def _version_mismatch_finding(
+    client_version: str,
+    broker_version: str,
+    env: Mapping[str, str],
+    *,
+    platform: str | None = None,
+) -> Finding:
     line = _minor_line(broker_version)
     assert line is not None
-    requirement = f"'agcoord{_minor_line_requirement(line, '0.0.0')}'"
-    if _which("uv", env) is None and _which("pipx", env) is not None:
-        reinstall = f"pipx install --force {requirement}"
+    requirement = f"agcoord{_minor_line_requirement(line, '0.0.0')}"
+    if _which("uv", env, platform=platform) is None and _which("pipx", env, platform=platform) is not None:
+        reinstall = format_shell_command(["pipx", "install", "--force", requirement], platform=platform)
     else:
-        reinstall = f"uv tool install --force {requirement}"
+        reinstall = format_shell_command(["uv", "tool", "install", "--force", requirement], platform=platform)
     return Finding(
         scope="host",
         severity="error",
@@ -707,12 +942,12 @@ def _version_mismatch_finding(client_version: str, broker_version: str, env: Map
 def _inspect_agcoord_broker(
     agc_info: dict[str, Any],
     *,
-    is_linux: bool,
+    platform: str,
     with_agcoord: bool,
     env: Mapping[str, str],
     findings: list[Finding],
 ) -> dict[str, Any]:
-    if not is_linux and not with_agcoord:
+    if not platform.startswith("linux") and not with_agcoord:
         return {
             "status": "skipped",
             "reason": "platform-unsupported",
@@ -755,7 +990,7 @@ def _inspect_agcoord_broker(
         if mismatch and not result.timed_out:
             # The client cannot ask the broker for its bindings, so the enforcement mode comes
             # from the host configuration; None means it could not be determined.
-            findings.append(_version_mismatch_finding(client_version, broker_version, env))
+            findings.append(_version_mismatch_finding(client_version, broker_version, env, platform=platform))
             skewed_mode = None
             if installed_enforced is not None:
                 skewed_mode = "cgroup-v2" if installed_enforced else "admission-only"
@@ -853,7 +1088,7 @@ def _inspect_agcoord_broker(
         )
 
     if mismatch:
-        findings.append(_version_mismatch_finding(client_version, broker_version, env))
+        findings.append(_version_mismatch_finding(client_version, broker_version, env, platform=platform))
 
     return {
         "status": "error" if mismatch else "ok",
@@ -885,6 +1120,8 @@ def _evaluate_client_plugins(
     specs: tuple[PluginSpec, ...],
     releases: Mapping[str, Release] | None = None,
     blocked: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
 ) -> None:
     for spec in specs:
         pkg = spec.name
@@ -900,7 +1137,11 @@ def _evaluate_client_plugins(
                     severity="error",
                     component=f"{client}:{pkg}",
                     message=f"User-scoped plugin '{pkg}' is not installed for client '{client}'.",
-                    remediation="gardenia host setup" if by_setup else ADAPTERS[client].install_remediation(spec),
+                    remediation=(
+                        "gardenia host setup"
+                        if by_setup
+                        else ADAPTERS[client].install_remediation(spec, platform=platform)
+                    ),
                 )
             )
             continue
@@ -939,7 +1180,7 @@ def _evaluate_client_plugins(
                             f"Version drift in client '{client}' for '{pkg}': "
                             f"plugin is {plugin_ver} while host CLI is {cli_ver}."
                         ),
-                        remediation=ADAPTERS[client].upgrade_remediation(spec),
+                        remediation=ADAPTERS[client].upgrade_remediation(spec, platform=platform),
                     )
                 )
 
@@ -969,14 +1210,20 @@ def _channel_problem(spec: PluginSpec, info: Mapping[str, Any], release: Release
 
 
 def _held_to_cli(
-    release: Release, plugin: PluginSpec, config: HostConfig, *, env: Mapping[str, str], is_linux: bool, with_agcoord: bool
+    release: Release,
+    plugin: PluginSpec,
+    config: HostConfig,
+    *,
+    env: Mapping[str, str],
+    platform: str,
+    with_agcoord: bool,
 ) -> Release:
     """Return the newest release that is not above the version which the plugin's linked CLI reports now."""
 
     cli = config.tool(plugin.cli)
-    if cli is None or not release.tags or not _tool_applies(cli, is_linux=is_linux, with_agcoord=with_agcoord):
+    if cli is None or not release.tags or not _tool_applies(cli, platform=platform, with_agcoord=with_agcoord):
         return release
-    path = _which(cli.binary, env)
+    path = _which(cli.binary, env, platform=platform)
     probe = run_cmd([path, "--version"], env=env, errors="replace") if path is not None else None
     limit = release_limit(f"{probe.stdout}\n{probe.stderr}") if probe is not None and probe.ok else None
     if limit is None:
@@ -993,20 +1240,23 @@ def _inspect_client_plugins(
     findings: list[Finding],
     specs: tuple[PluginSpec, ...],
     listings: PluginListings | None = None,
+    platform: str | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """Read specs from one client's plugins (read-only) through its adapter, returning (plugins, error)."""
 
-    return ADAPTERS[client].inspect_plugins(path, env=env, home=home, findings=findings, specs=specs, listings=listings)
+    return ADAPTERS[client].inspect_plugins(
+        path, env=env, home=home, findings=findings, specs=specs, listings=listings, platform=platform
+    )
 
 
 
-def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, is_linux: bool, with_agcoord: bool) -> bool:
+def _plugin_unsupported_here(plugin: PluginSpec, config: HostConfig, *, platform: str, with_agcoord: bool) -> bool:
     """Whether ``plugin`` is skipped because its hooks run a CLI that is skipped as platform-unsupported."""
 
     if not plugin.requires_cli or plugin.cli is None:
         return False
     cli = config.tool(plugin.cli)
-    return cli is not None and not _tool_applies(cli, is_linux=is_linux, with_agcoord=with_agcoord)
+    return cli is not None and not _tool_applies(cli, platform=platform, with_agcoord=with_agcoord)
 
 
 def _copy_status(retired: RetiredCliSpec, version: str | None) -> str:
@@ -1049,6 +1299,7 @@ def _retired_plugin_clients(
     home: Path,
     env: Mapping[str, str],
     listings: PluginListings | None = None,
+    platform: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Report, per client, every installed copy of the retired CLI's plugin and whether it may still call the CLI.
 
@@ -1065,7 +1316,7 @@ def _retired_plugin_clients(
         return {}
     report: dict[str, dict[str, Any]] = {}
     for client in SUPPORTED_CLIENTS:
-        path = _which(client, env)
+        path = _which(client, env, platform=platform)
         if path is None and ADAPTERS[client].needs_binary:
             continue
         copies, error = _plugin_copies(client, path, home=home, env=env, spec=spec, listings=listings)
@@ -1259,7 +1510,13 @@ def _blocker_steps(
     return steps, [client for client in plugins if client in refresh]
 
 
-def _leftover_cli_finding(retired: RetiredCliSpec, entry: Mapping[str, Any], *, config_path: Path) -> Finding:
+def _leftover_cli_finding(
+    retired: RetiredCliSpec,
+    entry: Mapping[str, Any],
+    *,
+    config_path: Path,
+    platform: str | None = None,
+) -> Finding:
     """Report a retired CLI that is still installed, with what ``host setup`` does about it."""
 
     path = entry["path"]
@@ -1270,7 +1527,16 @@ def _leftover_cli_finding(retired: RetiredCliSpec, entry: Mapping[str, Any], *, 
         clause = _blocker_clause(plugin, blockers)
         message += f" {clause[0].upper()}{clause[1:]}."
     if entry["installers"]:
-        commands = " && ".join(shlex.join(_uninstall_command(name, retired.name)) for name in entry["installers"])
+        formatted = [
+            format_shell_command(_uninstall_command(name, retired.name), platform=platform)
+            for name in entry["installers"]
+        ]
+        if is_windows(platform) and len(formatted) > 1:
+            commands = formatted[0]
+            for next_cmd in formatted[1:]:
+                commands = f"{commands}; if ($LASTEXITCODE -eq 0) {{ {next_cmd} }}"
+        else:
+            commands = " && ".join(formatted)
         removal = f"runs: {commands}"
     else:
         removal = f"remove {path} with the tool that installed it (neither uv nor pipx lists it)"
@@ -1353,6 +1619,7 @@ def _recheck_retired_cli(
     *,
     config: HostConfig,
     env: Mapping[str, str],
+    platform: str | None = None,
 ) -> str | None:
     """Re-list the clients once this run's refreshes have run, and return why the CLI stays, or None if none still runs it.
 
@@ -1361,7 +1628,13 @@ def _recheck_retired_cli(
 
     if not retired.plugin:
         return None
-    plugins = _retired_plugin_clients(retired, config=config, home=_effective_home(env), env=env)
+    plugins = _retired_plugin_clients(
+        retired,
+        config=config,
+        home=_effective_home(env, platform=platform),
+        env=env,
+        platform=platform,
+    )
     blockers = _retired_plugin_blockers(retired.plugin, plugins, target_clients=None)
     if not blockers:
         return None
@@ -1376,8 +1649,10 @@ def _recheck_retired_cli(
 def _inspect_agroute_config(
     env: Mapping[str, str],
     findings: list[Finding],
+    *,
+    platform: str | None = None,
 ) -> dict[str, Any]:
-    config_path = effective_agroute_config_path(env)
+    config_path = effective_agroute_config_path(env, platform=platform)
     if not config_path.is_file():
         return {
             "path": str(config_path),
@@ -1525,21 +1800,20 @@ def _host_snippet_targets(
     with_agcoord: bool,
     listings: PluginListings,
 ) -> list[SnippetTarget]:
-    is_linux = platform.startswith("linux")
     specs = tuple(
         replace(spec, host_snippet=False)
-        if _plugin_unsupported_here(spec, config, is_linux=is_linux, with_agcoord=with_agcoord)
+        if _plugin_unsupported_here(spec, config, platform=platform, with_agcoord=with_agcoord)
         else spec
         for spec in config.plugins
         if spec.name in config.user_plugins
     )
-    paths = {client: _which(client, env) for client in clients}
+    paths = {client: _which(client, env, platform=platform) for client in clients}
     inventory = HostInventory(env, platform=platform, config=config, listings=listings)
     return inspect_host_snippets(
         specs,
         clients={client: path for client, path in paths.items() if path is not None},
         env=env,
-        home=_effective_home(env),
+        home=_effective_home(env, platform=platform),
         listings=listings,
         resolve=partial(_host_snippet_body, inventory=inventory),
     )
@@ -1649,20 +1923,19 @@ def check_host(
     env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> dict[str, Any]:
-    """Perform read-only inspection of host CLIs, broker, plugins, and reserve config."""
+    """Perform read-only inspection of host CLIs, broker, multiplexer, plugins, and reserve config."""
 
-    effective_env = absolute_client_homes(_effective_env(env))
     effective_platform = sys.platform if platform is None else platform
-    is_linux = effective_platform.startswith("linux")
-    home = _effective_home(effective_env)
-    config = load_host_config(effective_env)
+    effective_env = absolute_client_homes(_effective_env(env), platform=effective_platform)
+    home = _effective_home(effective_env, platform=effective_platform)
+    config = load_host_config(effective_env, platform=effective_platform)
     findings: list[Finding] = []
 
     clis: dict[str, dict[str, Any]] = {}
     for spec in config.tools:
         clis[spec.name] = _inspect_cli(
             spec,
-            is_linux=is_linux,
+            platform=effective_platform,
             with_agcoord=with_agcoord,
             env=effective_env,
             findings=findings,
@@ -1675,21 +1948,31 @@ def check_host(
             for name in spec.requires_tools:
                 _explain_requirement(findings, name, f"'{spec.name}' requires the '{name}' CLI.")
 
-    leftover_clis = _inspect_leftover_clis(config, env=effective_env)
-
-    cli_versions = {pkg: info.get("version") for pkg, info in clis.items()}
-    broker = _inspect_agcoord_broker(
-        clis["agcoord"],
-        is_linux=is_linux,
+    multiplexer = _inspect_multiplexer(
+        config,
+        platform=effective_platform,
         with_agcoord=with_agcoord,
         env=effective_env,
         findings=findings,
     )
 
-    detected_clients = [name for name in SUPPORTED_CLIENTS if _which(name, effective_env) is not None]
+    leftover_clis = _inspect_leftover_clis(config, env=effective_env, platform=effective_platform)
+
+    cli_versions = {pkg: info.get("version") for pkg, info in clis.items()}
+    broker = _inspect_agcoord_broker(
+        clis["agcoord"],
+        platform=effective_platform,
+        with_agcoord=with_agcoord,
+        env=effective_env,
+        findings=findings,
+    )
+
+    detected_clients = [
+        name for name in SUPPORTED_CLIENTS if _which(name, effective_env, platform=effective_platform) is not None
+    ]
     target_clients = list(clients) if clients is not None else list(detected_clients)
 
-    platform_args = {"is_linux": is_linux, "with_agcoord": with_agcoord}
+    platform_args = {"platform": effective_platform, "with_agcoord": with_agcoord}
     inspected = {client for client in target_clients if client in detected_clients}
     releases = {
         spec.name: _held_to_cli(read_release(spec.source, effective_env), spec, config, env=effective_env, **platform_args)
@@ -1709,11 +1992,11 @@ def check_host(
                     remediation=(
                         "gardenia host setup --upgrade"
                         if release.tags
-                        else f"git ls-remote --tags {shlex.quote(release.url)}"
+                        else format_shell_command(["git", "ls-remote", "--tags", release.url], platform=effective_platform)
                     ),
                 )
             )
-    checkouts = release_checkouts(effective_env)
+    checkouts = release_checkouts(effective_env, platform=effective_platform)
     # What keeps setup from moving a plugin to its channel, by <client>:<plugin>.
     blocked: dict[str, str] = {}
 
@@ -1732,7 +2015,7 @@ def check_host(
         )
 
     for client in target_clients:
-        path = _which(client, effective_env)
+        path = _which(client, effective_env, platform=effective_platform)
         if path is None:
             findings.append(
                 Finding(
@@ -1756,7 +2039,14 @@ def check_host(
         specs = config.plugins_for(client)
         follows_releases = any(spec.channel == RELEASE_CHANNEL or (checkouts / spec.name).is_dir() for spec in specs)
         plugins, err = _inspect_client_plugins(
-            client, path, home=home, env=effective_env, findings=findings, specs=specs, listings=listings
+            client,
+            path,
+            home=home,
+            env=effective_env,
+            findings=findings,
+            specs=specs,
+            listings=listings,
+            platform=effective_platform,
         )
         error_command = ADAPTERS[client].failed_listing_command(path, listings)
         for spec in specs:
@@ -1770,7 +2060,7 @@ def check_host(
         unsupported = {
             spec.name
             for spec in specs
-            if _plugin_unsupported_here(spec, config, is_linux=is_linux, with_agcoord=with_agcoord)
+            if _plugin_unsupported_here(spec, config, platform=effective_platform, with_agcoord=with_agcoord)
         }
         for pkg in unsupported & plugins.keys():
             plugins[pkg] = {**plugins[pkg], "status": "skipped", "reason": "platform-unsupported"}
@@ -1784,7 +2074,9 @@ def check_host(
                         f"marketplace '{spec.name}'. Then run: gardenia host setup"
                     )
             expected = tuple(spec for spec in specs if spec.name not in unsupported)
-            _evaluate_client_plugins(client, plugins, cli_versions, findings, expected, releases, blocked)
+            _evaluate_client_plugins(
+                client, plugins, cli_versions, findings, expected, releases, blocked, platform=effective_platform
+            )
             for spec in expected:
                 info = plugins[spec.name]
                 if info.get("installed") and info.get("enabled"):
@@ -1807,9 +2099,9 @@ def check_host(
         if entry is None:
             continue
         entry["plugins"] = _retired_plugin_clients(
-            retired, config=config, home=home, env=effective_env, listings=listings
+            retired, config=config, home=home, env=effective_env, listings=listings, platform=effective_platform
         )
-        findings.append(_leftover_cli_finding(retired, entry, config_path=config.path))
+        findings.append(_leftover_cli_finding(retired, entry, config_path=config.path, platform=effective_platform))
 
     snippet_targets = _host_snippet_targets(
         config,
@@ -1821,7 +2113,7 @@ def check_host(
     )
     findings.extend(finding for finding in map(_host_snippet_finding, snippet_targets) if finding is not None)
 
-    agroute_config = _inspect_agroute_config(effective_env, findings)
+    agroute_config = _inspect_agroute_config(effective_env, findings, platform=effective_platform)
     ok = compute_ok(findings, strict=strict)
 
     host_data = {
@@ -1831,6 +2123,7 @@ def check_host(
         "clis": clis,
         "leftover_clis": leftover_clis,
         "broker": broker,
+        "multiplexer": multiplexer,
         "plugins": {
             spec.name: {
                 "source": spec.source,
@@ -1860,18 +2153,18 @@ def check_host(
     }
 
 
-def _select_installer(installer: str, env: Mapping[str, str]) -> str:
+def _select_installer(installer: str, env: Mapping[str, str], *, platform: str | None = None) -> str:
     if installer == "auto":
-        if _which("uv", env):
+        if _which("uv", env, platform=platform):
             return "uv"
-        if _which("pipx", env):
+        if _which("pipx", env, platform=platform):
             return "pipx"
         raise GardeniaError(
             "Neither 'uv' nor 'pipx' was found on PATH. Install uv (recommended) or pipx first.",
             exit_code=2,
         )
     if installer in ("uv", "pipx"):
-        if not _which(installer, env):
+        if not _which(installer, env, platform=platform):
             raise GardeniaError(
                 f"Requested installer '{installer}' was not found on PATH.",
                 exit_code=2,
@@ -1931,11 +2224,30 @@ def _skip_component(actions: list[PlannedAction], component: str, reason: str) -
         other.kind = "skip"
 
 
-def _commands_left(actions: list[PlannedAction], component: str, clones: list[PlannedAction]) -> list[str]:
+def _commands_left(
+    actions: list[PlannedAction],
+    component: str,
+    clones: list[PlannedAction],
+    *,
+    platform: str | None = None,
+) -> list[str]:
     """Return the commands that a failed step leaves for one plugin. Its temporary checkout is gone, if it had one."""
 
     steps = [action for action in actions if action.component == component and action.command is not None]
-    return [shlex.join(step.command or []) for step in steps if step.status != "executed" or step in clones]
+    return [
+        format_shell_command(step.command or [], platform=platform)
+        for step in steps
+        if step.status != "executed" or step in clones
+    ]
+
+
+def _staging_temp_dir(env: Mapping[str, str], *, platform: str | None = None) -> str | None:
+    """Return the parent directory for temporary plugin staging checkouts."""
+
+    if is_windows(platform):
+        return str(temp_root(env, platform=platform))
+    raw = env.get("TMPDIR", "").strip()
+    return str(_expand_user(raw, env, platform=platform)) if raw else None
 
 
 def setup_host(
@@ -1966,10 +2278,10 @@ def setup_host(
     if min_remaining_credit is not None and (not is_finite_number(min_remaining_credit) or float(min_remaining_credit) < 0.0):
         raise GardeniaError("--min-remaining-credit must be a non-negative finite number.", exit_code=2)
 
-    effective_env = absolute_client_homes(_effective_env(env))
     effective_platform = sys.platform if platform is None else platform
+    effective_env = absolute_client_homes(_effective_env(env), platform=effective_platform)
     is_linux = effective_platform.startswith("linux")
-    config = load_host_config(effective_env)
+    config = load_host_config(effective_env, platform=effective_platform)
 
     check = check_host(
         clients=clients,
@@ -2029,7 +2341,7 @@ def setup_host(
     write_reserve_config = any(
         val is not None for val in (reserve_pct, host_reserve_credit, min_remaining_credit)
     )
-    reserve_config_path = effective_agroute_config_path(effective_env)
+    reserve_config_path = effective_agroute_config_path(effective_env, platform=effective_platform)
     reserves = state["agroute_config"]
     if validate_existing_config and reserves["valid"] is False and not (write_reserve_config and overwrite_config):
         raise GardeniaError(f"Invalid host agroute config at {reserve_config_path}: {reserves['error']}")
@@ -2044,7 +2356,7 @@ def setup_host(
 
     # 1. Python CLI tools.
     target_specs = [
-        spec for spec in config.tools if _tool_applies(spec, is_linux=is_linux, with_agcoord=with_agcoord)
+        spec for spec in config.tools if _tool_applies(spec, platform=effective_platform, with_agcoord=with_agcoord)
     ]
 
     # The agc client refuses a broker on another minor release line, so unless this run also
@@ -2115,11 +2427,15 @@ def setup_host(
     )
     chosen_installer: str | None = None
     if needs_installer:
-        chosen_installer = _select_installer(installer, effective_env)
+        chosen_installer = _select_installer(installer, effective_env, platform=effective_platform)
     elif installer in ("uv", "pipx"):
         chosen_installer = installer
     else:
-        chosen_installer = "uv" if _which("uv", effective_env) else ("pipx" if _which("pipx", effective_env) else None)
+        chosen_installer = (
+            "uv"
+            if _which("uv", effective_env, platform=effective_platform)
+            else ("pipx" if _which("pipx", effective_env, platform=effective_platform) else None)
+        )
 
     changed_clis: set[str] = set()
     for spec in target_specs:
@@ -2281,7 +2597,7 @@ def setup_host(
 
     # 3. The checkouts of the wanted releases. The clients install from them, so they come before any plugin step.
     releases: dict[str, Release] = check["_releases"]
-    checkouts = release_checkouts(effective_env)
+    checkouts = release_checkouts(effective_env, platform=effective_platform)
     unfetched: dict[str, str | None] = {}
     prepared: dict[tuple[str, bool], str | None] = {}
     # What has to succeed before the first step of a component, by component. It returns why that is not possible, and
@@ -2308,7 +2624,7 @@ def setup_host(
         release = releases[plugin.name]
         if plugin.cli in changed_clis:
             release = _held_to_cli(
-                release, plugin, config, env=effective_env, is_linux=is_linux, with_agcoord=with_agcoord
+                release, plugin, config, env=effective_env, platform=effective_platform, with_agcoord=with_agcoord
             )
             action.description = f"Fetch release {release.tag} of plugin '{plugin.name}' from {release.url}."
         releases[plugin.name] = release
@@ -2366,7 +2682,7 @@ def setup_host(
         client_plugins = client_state.get("plugins", {})
         for plugin in config.plugins_for(client):
             pkg = plugin.name
-            if _plugin_unsupported_here(plugin, config, is_linux=is_linux, with_agcoord=with_agcoord):
+            if _plugin_unsupported_here(plugin, config, platform=effective_platform, with_agcoord=with_agcoord):
                 actions.append(
                     PlannedAction(
                         kind="skip",
@@ -2462,7 +2778,12 @@ def setup_host(
             for removal in removals:
                 if removal.kind == "command":
                     removal_recheck[id(removal)] = partial(
-                        _recheck_retired_cli, retired, leftover, config=config, env=effective_env
+                        _recheck_retired_cli,
+                        retired,
+                        leftover,
+                        config=config,
+                        env=effective_env,
+                        platform=effective_platform,
                     )
             actions.extend(removals)
 
@@ -2473,9 +2794,12 @@ def setup_host(
     # A reinstall replaces a plugin's directory, so keep what surrounds a block that is inside one.
     surrounding: list[tuple[str, Path, str]] = []
     if not dry_run:
+        home = _effective_home(effective_env, platform=effective_platform)
         for item in state["host_snippets"]:
             component = f"{item['client']}:{item['plugin']}"
-            if item["path"] is None or ADAPTERS[item["client"]].instructions_file(effective_env, _effective_home(effective_env)):
+            if item["path"] is None or ADAPTERS[item["client"]].instructions_file(
+                effective_env, home, platform=effective_platform
+            ):
                 continue
             prose = read_surrounding_prose(Path(item["path"]), item["plugin"])
             if prose is not None:
@@ -2495,9 +2819,12 @@ def setup_host(
                     continue
                 for clone, install, pkg in staged_actions:
                     if action is clone:
-                        tmp = staging_dirs.enter_context(tempfile.TemporaryDirectory(
-                            prefix=f"gardenia-agy-{pkg}-", dir=effective_env.get("TMPDIR") or None
-                        ))
+                        tmp = staging_dirs.enter_context(
+                            tempfile.TemporaryDirectory(
+                                prefix=f"gardenia-agy-{pkg}-",
+                                dir=_staging_temp_dir(effective_env, platform=effective_platform),
+                            )
+                        )
                         stage = str(Path(tmp) / "repo")
                         assert clone.command is not None and install.command is not None
                         clone.command[-1] = stage
@@ -2513,7 +2840,7 @@ def setup_host(
                         action.command,
                         timeout=SETUP_COMMAND_TIMEOUT_SECONDS,
                         env=effective_env,
-                        cwd=os.sep if ":" in action.component else None,
+                        cwd=outside_repo_cwd() if ":" in action.component else None,
                     )
                     action.returncode = res.returncode
                     action.stdout = res.stdout.strip()
@@ -2524,7 +2851,9 @@ def setup_host(
                         action.status = "failed"
                         if ":" in action.component:  # <client>:<plugin>
                             clones = [clone for clone, _, _ in staged_actions]
-                            action.recovery = _commands_left(actions, action.component, clones)
+                            action.recovery = _commands_left(
+                                actions, action.component, clones, platform=effective_platform
+                            )
                         ok = False
                         break
                 elif action.component.startswith("release:"):
@@ -2595,9 +2924,9 @@ class HostInventory:
         config: HostConfig | None = None,
         listings: PluginListings | None = None,
     ) -> None:
-        self.env = _effective_env(env)
         self.platform = sys.platform if platform is None else platform
-        self.config = load_host_config(self.env) if config is None else config
+        self.env = absolute_client_homes(_effective_env(env), platform=self.platform)
+        self.config = load_host_config(self.env, platform=self.platform) if config is None else config
         self._listings = listings
         self._clients: dict[str, tuple[dict[str, dict[str, Any]], str | None, list[Finding]]] = {}
         self._clis: dict[tuple[str, bool], tuple[dict[str, Any], list[Finding]]] = {}
@@ -2609,17 +2938,18 @@ class HostInventory:
             findings: list[Finding] = []
             specs = self.config.plugins_for(client)
             adapter = ADAPTERS[client]
-            path = _which(client, self.env)
+            path = _which(client, self.env, platform=self.platform)
             if path is None and adapter.needs_binary:
                 plugins, error = {}, "not-on-path"
             else:
                 plugins, error = adapter.inspect_plugins(
                     path,
                     env=self.env,
-                    home=_effective_home(self.env),
+                    home=_effective_home(self.env, platform=self.platform),
                     findings=findings,
                     specs=specs,
                     listings=self._listings,
+                    platform=self.platform,
                 )
             self._clients[client] = (plugins, error, findings)
         return self._clients[client]
@@ -2630,7 +2960,7 @@ class HostInventory:
             findings: list[Finding] = []
             info = _inspect_cli(
                 spec,
-                is_linux=self.platform.startswith("linux"),
+                platform=self.platform,
                 with_agcoord=with_agcoord,
                 env=self.env,
                 findings=findings,
@@ -2729,10 +3059,11 @@ def resolve_tool_snippets(
     names: tuple[str, ...] | list[str],
     *,
     env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> dict[str, SnippetResolution]:
     """Resolve the ``AGENTS.snippet.md`` for each named tool from this host."""
 
-    inventory = HostInventory(env)
+    inventory = HostInventory(env, platform=platform)
     return {name: inventory.resolve_snippet(name) for name in names}
 
 
@@ -2826,7 +3157,7 @@ def verify_repo_tools(
 
     findings: list[Finding] = []
     config = inventory.config
-    detected = [name for name in SUPPORTED_CLIENTS if _which(name, inventory.env) is not None]
+    detected = [name for name in SUPPORTED_CLIENTS if _which(name, inventory.env, platform=inventory.platform) is not None]
     agents_path = repo_root / "AGENTS.md"
     agents_text = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
 
@@ -2895,7 +3226,7 @@ def verify_repo_tools(
             findings.extend(client_findings)
             if error is None:
                 versions = {spec.name: cli_version} if spec is not None else {}
-                _evaluate_client_plugins(client, plugins, versions, findings, (plugin,))
+                _evaluate_client_plugins(client, plugins, versions, findings, (plugin,), platform=inventory.platform)
 
         if not stealth:
             findings.extend(_sibling_drift_findings(name, inventory, agents_text, (params or {}).get(name, {})))

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -131,14 +132,21 @@ def _join_shell_and(first: str, second: str, *, platform: str | None = None) -> 
     return f"{first} && {second}"
 
 
-def absolute_client_homes(env: Mapping[str, str]) -> dict[str, str]:
+def absolute_client_homes(env: Mapping[str, str], *, platform: str | None = None) -> dict[str, str]:
     """Return env with the clients' own directories made absolute, so that a client finds them from any directory."""
 
-    homes = {
-        name: os.path.abspath(env[name].strip())
-        for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
-        if env.get(name, "").strip()
-    }
+    homes: dict[str, str] = {}
+    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        raw = env.get(name, "").strip()
+        if not raw:
+            continue
+        expanded = expand_user_path(raw, env, platform=platform)
+        if is_windows(platform) and PureWindowsPath(str(expanded)).is_absolute():
+            homes[name] = ntpath.normpath(str(expanded))
+        elif expanded.is_absolute():
+            homes[name] = os.path.normpath(str(expanded))
+        else:
+            homes[name] = os.path.abspath(expanded)
     return {**env, **homes}
 
 
@@ -241,6 +249,7 @@ class ClientAdapter:
         findings: list[Finding],
         specs: Sequence[PluginSpec],
         listings: PluginListings | None = None,
+        platform: str | None = None,
     ) -> tuple[dict[str, dict[str, Any]], str | None]:
         """Return the stack-wide state of each spec (one entry per plugin), and the error that stopped the read."""
 
@@ -1010,16 +1019,18 @@ class CodexAdapter(ClientAdapter):
         findings: list[Finding],
         specs: Sequence[PluginSpec],
         listings: PluginListings | None = None,
+        platform: str | None = None,
     ) -> tuple[dict[str, dict[str, Any]], str | None]:
         entries, error, _command = self.plugin_listing(path, env, findings, listings)
         if entries is None:
             return {}, error
         states: dict[str, dict[str, Any]] = {}
+        codex_home = _codex_home(env, home, platform=platform)
         for spec in specs:
             state = self.plugin_state(entries, spec.name)
             entry = self._stack_entry(entries, spec.name)
             state["install_path"] = (
-                _codex_cache_root(_codex_home(env, home), entry.get("marketplaceName"), spec.name, state["version"])
+                _codex_cache_root(codex_home, entry.get("marketplaceName"), spec.name, state["version"])
                 if entry is not None
                 else None
             )
