@@ -494,7 +494,8 @@ class ClientAdapter:
                 place_str = str(place).rstrip("/\\")
                 prefixes = [f"{place_str}{sep}" for sep in dict.fromkeys((os.sep, "/", "\\"))]
                 if "\\" in place_str:
-                    prefixes.append(f"{place_str.replace('\\', '/')}/")
+                    posix_place = place_str.replace("\\", "/")
+                    prefixes.append(f"{posix_place}/")
                 for prefix in dict.fromkeys(prefixes):
                     said = said.replace(prefix, "")
             return None if result.ok else said
